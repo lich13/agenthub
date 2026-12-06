@@ -406,6 +406,23 @@ pub(crate) fn linux_process_start_ticks(pid: u32) -> Option<u64> {
     }
 }
 
+/// Effective UID of a live process, read as the owner of `/proc/<pid>`.
+/// Only Linux exposes it.
+pub(crate) fn linux_process_owner_uid(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(format!("/proc/{pid}"))
+            .ok()
+            .map(|meta| meta.uid())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 pub fn pid_is_alive(pid: u32) -> bool {
     if pid <= 1 || pid > i32::MAX as u32 {
         return false;
@@ -547,10 +564,13 @@ mod tests {
     fn linux_process_probes_answer_only_on_linux() {
         let pid = std::process::id();
         let ticks = linux_process_start_ticks(pid);
+        let owner = linux_process_owner_uid(pid);
         if cfg!(target_os = "linux") {
             assert!(ticks.is_some());
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            assert_eq!(owner, Some(unsafe { libc::geteuid() }));
         } else {
-            assert_eq!(ticks, None);
+            assert_eq!((ticks, owner), (None, None));
         }
     }
 

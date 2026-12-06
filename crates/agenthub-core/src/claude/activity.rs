@@ -868,6 +868,14 @@ fn process_identity(pid: u32) -> Option<(PathBuf, Vec<String>)> {
     crate::platform::resolve_kernel_process_identity(pid)
 }
 
+/// A non-root service only reads its own account's sessions. Another
+/// account's processes hide their executable and cwd from it, and would
+/// otherwise block every local session as `cwd_unknown`. Root can inspect
+/// every process, and an undetermined owner stays in the list.
+fn owned_by_other_account(service_euid: u32, process_uid: Option<u32>) -> bool {
+    service_euid != 0 && process_uid.is_some_and(|uid| uid != service_euid)
+}
+
 fn collect() -> Option<Vec<Process>> {
     // macOS truncates `comm` paths to 16 characters even with -ww. `ucomm`
     // comes from the native process name, so long CLI installation paths do
@@ -886,6 +894,17 @@ fn collect() -> Option<Vec<Process>> {
         return None;
     }
     let mut processes = parse_process_table(&output.stdout)?;
+    // `cfg!` keeps this glue compiled on every platform; only Linux runs it.
+    if cfg!(target_os = "linux") {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let service_euid = unsafe { libc::geteuid() };
+        processes.retain(|p| {
+            !owned_by_other_account(
+                service_euid,
+                crate::platform::linux_process_owner_uid(p.pid),
+            )
+        });
+    }
     if processes.is_empty() {
         return Some(processes);
     }
@@ -1615,5 +1634,26 @@ mod tests {
             assessment.diagnostics().processes[0].mismatched_fields,
             ["startedAt"]
         );
+    }
+
+    #[test]
+    fn non_root_service_skips_processes_owned_by_other_accounts() {
+        for (service_euid, process_uid, skipped) in [
+            (1000, Some(1001), true),
+            (1000, Some(0), true),
+            (1000, Some(1000), false),
+            // An owner that cannot be read is never proof of another account.
+            (1000, None, false),
+            // Root can inspect every account's processes, so it keeps them all.
+            (0, Some(1001), false),
+            (0, Some(0), false),
+            (0, None, false),
+        ] {
+            assert_eq!(
+                owned_by_other_account(service_euid, process_uid),
+                skipped,
+                "service {service_euid}, process {process_uid:?}"
+            );
+        }
     }
 }
