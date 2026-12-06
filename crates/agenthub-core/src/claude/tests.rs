@@ -1459,6 +1459,71 @@ fn auxiliary_api_metadata_is_not_displayed_or_treated_as_terminal() {
     assert_eq!(parsed.native_events.len(), 1);
 }
 
+#[test]
+fn session_metadata_between_tool_call_and_result_is_discarded() {
+    let rows = |f: &Fixture, metadata: bool| {
+        let mut call = f.row(
+            "a1",
+            Some("u1"),
+            "assistant",
+            json!([{"type":"tool_use","id":"call-1","name":"Bash","input":{"command":"true"}}]),
+        );
+        call["message"]["stop_reason"] = json!("tool_use");
+        let mut rows = vec![f.row("u1", None, "user", json!("Fixture request")), call];
+        if metadata {
+            rows.extend([
+                json!({"type":"session-owner","accountUuid":"account-fixture","organizationUuid":"organization-fixture","via":"login","sessionId":"native-fixture"}),
+                json!({"type":"api-request-route","provider":"anthropic","credential":"login","sessionId":"native-fixture"}),
+                json!({"type":"data-flow-records","v":1,"sessionId":"native-fixture","records":[{"tool_name":"Bash","tool_use_id":"call-1","response_id":"response-fixture"}],"snapshot":true}),
+                json!({"type":"derived-from","v":1,"sessionId":"native-fixture","sessions":[{"type":"claude_code_session","id":"source-fixture","via":"compact"}]}),
+            ]);
+        }
+        rows.push(f.row(
+            "r1",
+            Some("a1"),
+            "user",
+            json!([{"type":"tool_result","tool_use_id":"call-1","content":"Synthetic output"}]),
+        ));
+        rows.push(f.row(
+            "a2",
+            Some("r1"),
+            "assistant",
+            json!([{"type":"text","text":"Final reply"}]),
+        ));
+        rows
+    };
+    let events = |f: &Fixture| -> Vec<Value> {
+        reader::read(&f.file)
+            .unwrap()
+            .events
+            .iter()
+            .map(|event| serde_json::to_value(&**event).unwrap())
+            .collect()
+    };
+    let baseline = Fixture::new();
+    baseline.write(&rows(&baseline, false));
+    let f = Fixture::new();
+    f.write(&rows(&f, true));
+    // The list reads the cold transcript through the summary-only parser.
+    let listed = list_claude_sessions(&f.paths, 10, None)
+        .unwrap()
+        .into_iter()
+        .find(|summary| summary.id == "native-fixture")
+        .expect("fixture summary");
+    assert!(listed.read_error.is_none());
+    assert!(listed.read_warning.is_none(), "{:?}", listed.read_warning);
+    let parsed = reader::read(&f.file).unwrap();
+    assert!(parsed.issues.is_empty(), "{:?}", parsed.issues);
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    assert!(!parsed.events.iter().any(|e| e.kind == "unknown"));
+    assert!(parsed.events.iter().any(|e| e.kind == "tool_call"
+        && e.call_id.as_deref() == Some("call-1")
+        && e.status.as_deref() == Some("completed")));
+    assert_eq!(events(&f), events(&baseline));
+    assert_eq!(parsed.native_events.len(), 1);
+    assert_eq!(parsed.native_events[0].kind, "completion");
+}
+
 fn owned_sidecars(f: &Fixture) -> PathBuf {
     let directory = f.file.with_extension("");
     fs::create_dir_all(directory.join("subagents")).unwrap();

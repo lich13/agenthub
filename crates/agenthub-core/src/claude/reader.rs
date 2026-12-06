@@ -900,9 +900,13 @@ fn is_discarded_telemetry_kind(kind: &str) -> bool {
             | "api-request-shape"
             | "api-request-blob"
             | "api-request"
+            | "api-request-route"
             | "agent-setting"
             | "continued-in"
             | "tools-used"
+            | "session-owner"
+            | "data-flow-records"
+            | "derived-from"
     )
 }
 
@@ -1241,7 +1245,8 @@ impl Parser {
             | "rate_limit_event" | "telemetry" | "heartbeat" | "stream-event" | "last-prompt"
             | "agent-name" | "tag" | "pr-link" | "saved_hook_context" | "mode"
             | "permission-mode" | "api-request-shape" | "api-request-blob" | "api-request"
-            | "agent-setting" | "continued-in" | "tools-used" => {}
+            | "api-request-route" | "agent-setting" | "continued-in" | "tools-used"
+            | "session-owner" | "data-flow-records" | "derived-from" => {}
             _ => {
                 if self.summary_only {
                     self.saw_any_event = true;
