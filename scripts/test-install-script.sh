@@ -110,7 +110,7 @@ if any("/root" in line or "/home/ubuntu" in line or re.search(r"/(?:etc|var/lib|
     raise SystemExit("instance template must not reference another account or the main instance")
 
 update = (root / "deploy/agenthub-webd/update.sh").read_text(encoding="utf-8")
-for marker in ["systemd-run", "ProtectSystem=off", "ProtectHome=off", "--no-enable", "systemctl restart agenthub-webd"]:
+for marker in ["systemd-run", "ProtectSystem=off", "ProtectHome=off", "--no-enable", "systemctl restart agenthub-webd", "systemctl try-restart 'agenthub-webd@*.service'"]:
     if marker not in update:
         raise SystemExit(f"server updater missing isolated restart marker: {marker}")
 
