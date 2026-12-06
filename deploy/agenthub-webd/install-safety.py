@@ -172,6 +172,9 @@ def rollback(transaction):
     transaction = Path(transaction)
     manifest = transaction / "files.json"
     entries = json.loads(manifest.read_text()) if manifest.exists() else []
+    # Owners first: a file replaced during the installation was recorded with its
+    # interim owner, and its backup, restored below, carries the original one.
+    restore_owners(transaction)
     for entry in reversed(entries):
         target = Path(entry["target"])
         if entry["backup"] is None:
@@ -180,7 +183,6 @@ def rollback(transaction):
             target.unlink(missing_ok=True)
         else:
             atomic_copy(transaction / entry["backup"], target)
-    restore_owners(transaction)
 
 
 def account_paths(entries, home):

@@ -287,6 +287,21 @@ fn directory_links_are_never_followed_and_shared_cache_links_remain_protected() 
 }
 
 #[test]
+fn stop_gate_lists_only_the_service_account_for_unprivileged_linux_services() {
+    assert_eq!(
+        dsh_process_listing_args(true, 1000),
+        ["-ww", "-u", "1000", "-o", "command="]
+    );
+    // Root on Linux and every other platform keep the machine-wide listing.
+    for (linux, euid) in [(true, 0), (false, 1000), (false, 0)] {
+        assert_eq!(
+            dsh_process_listing_args(linux, euid),
+            ["-ww", "-axo", "command="]
+        );
+    }
+}
+
+#[test]
 fn dsh_process_recognition_distinguishes_native_runtimes_from_shell_text() {
     for command in [
         "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",

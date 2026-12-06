@@ -480,13 +480,29 @@ fn dsh_command(command: &str) -> bool {
             }))
 }
 
+/// `ps` selection for the stop gate. A Linux service that does not run as root
+/// manages only its own account's DSH data, so another account's DSH must not
+/// block it; every other service keeps the machine-wide view.
+fn dsh_process_listing_args(linux: bool, euid: u32) -> Vec<String> {
+    if linux && euid != 0 {
+        let account = euid.to_string();
+        ["-ww", "-u", account.as_str(), "-o", "command="]
+            .map(str::to_owned)
+            .to_vec()
+    } else {
+        ["-ww", "-axo", "command="].map(str::to_owned).to_vec()
+    }
+}
+
 pub(super) fn ensure_no_running_dsh_process(
     check_err: &'static str,
     running_err: &'static str,
 ) -> Result<()> {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
     let output = Command::new("/bin/ps")
         .env("LC_ALL", "C")
-        .args(["-ww", "-axo", "command="])
+        .args(dsh_process_listing_args(cfg!(target_os = "linux"), euid))
         .output()
         .context(check_err)?;
     ensure!(output.status.success(), "{check_err}");

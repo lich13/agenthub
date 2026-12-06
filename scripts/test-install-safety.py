@@ -401,6 +401,21 @@ class InstallSafetyTests(unittest.TestCase):
             self.assertEqual({identity for identity, _ in seen}, identities)
             self.assertEqual({owner for _, owner in seen}, {current})
 
+    def test_rollback_restores_owners_before_files_so_restored_files_keep_their_original_owner(self) -> None:
+        transaction = self.root / "transaction"
+        transaction.mkdir()
+        target = self.root / "config.toml"
+        target.write_text("before\n", encoding="utf-8")
+        safety.snapshot(transaction, target)
+        order: list[str] = []
+        with (
+            mock.patch.object(safety, "restore_owners", side_effect=lambda _: order.append("owners")),
+            mock.patch.object(safety, "atomic_copy", side_effect=lambda *_: order.append("file")),
+        ):
+            safety.rollback(transaction)
+        # The owner recorded for a replaced file is the interim one; the backup restored last has the original.
+        self.assertEqual(order, ["owners", "file"])
+
     def make_install_fixture(self) -> SimpleNamespace:
         managed = self.root / "managed"
         fixture = SimpleNamespace(
