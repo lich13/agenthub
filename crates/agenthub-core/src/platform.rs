@@ -384,6 +384,28 @@ pub(crate) fn linux_proc_stat_is_dead_or_zombie(stat: &str) -> bool {
         .is_some_and(|after_comm| after_comm.starts_with(['Z', 'X', 'x']))
 }
 
+/// Field 22 (`starttime`) of `/proc/<pid>/stat`: the clock tick since boot at
+/// which the process started. `comm` may contain spaces and parentheses, so
+/// fields are counted after its closing parenthesis.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn linux_proc_stat_start_ticks(stat: &str) -> Option<u64> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    after_comm.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
+/// Kernel start tick of a live process. Only Linux exposes it.
+pub(crate) fn linux_process_start_ticks(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_proc_stat_start_ticks(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 pub fn pid_is_alive(pid: u32) -> bool {
     if pid <= 1 || pid > i32::MAX as u32 {
         return false;
@@ -497,6 +519,39 @@ mod tests {
         assert!(!linux_proc_stat_is_dead_or_zombie(
             "4242 (Z-worker) R 1 4242 4242 0 -1"
         ));
+    }
+
+    #[test]
+    fn linux_proc_stat_start_ticks_reads_field_22_after_comm() {
+        let tail = "S 1 4242 4242 0 -1 4194560 1554 0 0 0 12 7 0 0 20 0 5 0 6094463 123456789 2048";
+        for comm in ["claude", "claude (worker) 1", "7 (8) 9) 10"] {
+            assert_eq!(
+                linux_proc_stat_start_ticks(&format!("4242 ({comm}) {tail}")),
+                Some(6_094_463),
+                "{comm}"
+            );
+        }
+        // Truncated, malformed, or non-numeric records never yield a start tick.
+        for stat in [
+            "",
+            "4242 claude S 1 4242",
+            "4242 (claude) S 1 4242 4242 0 -1 4194560 1554 0 0 0 12 7 0 0 20 0 5 0",
+            "4242 (claude) S 1 4242 4242 0 -1 4194560 1554 0 0 0 12 7 0 0 20 0 5 0 -1 2048",
+            "4242 (claude) S 1 4242 4242 0 -1 4194560 1554 0 0 0 12 7 0 0 20 0 5 0 later 2048",
+        ] {
+            assert_eq!(linux_proc_stat_start_ticks(stat), None, "{stat}");
+        }
+    }
+
+    #[test]
+    fn linux_process_probes_answer_only_on_linux() {
+        let pid = std::process::id();
+        let ticks = linux_process_start_ticks(pid);
+        if cfg!(target_os = "linux") {
+            assert!(ticks.is_some());
+        } else {
+            assert_eq!(ticks, None);
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

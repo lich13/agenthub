@@ -14,6 +14,8 @@ pub(super) enum Ownership {
 struct Process {
     pid: u32,
     started_ms: Option<i64>,
+    /// `/proc/<pid>/stat` start tick; only Linux provides it.
+    start_ticks: Option<u64>,
     cwd: Option<PathBuf>,
     args: Vec<String>,
     files: HashSet<PathBuf>,
@@ -123,6 +125,7 @@ pub(super) fn test_owner_with_status(id: Option<&str>, cwd: &Path, status: Optio
                 processes: Some(vec![Process {
                     pid: 42,
                     started_ms: started_ms(date),
+                    start_ticks: None,
                     cwd: Some(cwd.into()),
                     args: vec!["claude".into()],
                     files: HashSet::new(),
@@ -202,6 +205,24 @@ fn started_ms(value: &str) -> Option<i64> {
     .ok()
     .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt).ok())
     .map(|ts| ts.as_millisecond())
+}
+
+/// Whether a registration's `procStart` names this exact process instance.
+/// Linux registrations store the `/proc/<pid>/stat` start tick as digits;
+/// macOS ones store `ps lstart` text.
+fn proc_start_matches(r: &Registration, p: &Process) -> bool {
+    let registered = r.proc_start.trim();
+    if !registered.is_empty() && registered.bytes().all(|b| b.is_ascii_digit()) {
+        registered
+            .parse::<u64>()
+            .ok()
+            .zip(p.start_ticks)
+            .is_some_and(|(registered, actual)| registered == actual)
+    } else {
+        started_ms(&r.proc_start)
+            .zip(p.started_ms)
+            .is_some_and(|(registered, actual)| registered == actual)
+    }
 }
 
 type ReadonlySnapshotCacheEntry = ((PathBuf, PathBuf), Snapshot, std::time::Instant);
@@ -509,9 +530,8 @@ impl Snapshot {
                                 same_with_canon(cwd, p_can.as_deref(), &r.cwd, r_can)
                             }))
                 } else {
-                    started_ms(&r.proc_start).zip(p.started_ms).is_some_and(
-                        |(registered, actual)| registered == actual && r.started_at >= actual,
-                    )
+                    proc_start_matches(r, p)
+                        && p.started_ms.is_some_and(|actual| r.started_at >= actual)
                 }
             };
             let cwd_verified_for_reg = |r: &Registration, r_can: Option<&Path>| {
@@ -562,8 +582,7 @@ impl Snapshot {
             }
             let mut mismatched = BTreeSet::new();
             for (_, r, r_can) in &registrations {
-                if (!r.proc_start.is_empty() && started_ms(&r.proc_start) != p.started_ms)
-                    || p.started_ms.is_none()
+                if (!r.proc_start.is_empty() && !proc_start_matches(r, p)) || p.started_ms.is_none()
                 {
                     mismatched.insert("procStart");
                 }
@@ -873,6 +892,7 @@ fn collect() -> Option<Vec<Process>> {
     #[cfg(not(target_os = "linux"))]
     let mut missing_cwd_pids = Vec::new();
     for p in &mut processes {
+        p.start_ticks = crate::platform::linux_process_start_ticks(p.pid);
         p.cwd = crate::platform::resolve_kernel_cwd(p.pid);
         if let Some((files, inodes)) = crate::platform::collect_kernel_open_vnodes(p.pid) {
             p.files = files;
@@ -982,6 +1002,7 @@ fn parse_process_table(output: &[u8]) -> Option<Vec<Process>> {
         processes.push(Process {
             pid,
             started_ms: Some(started),
+            start_ticks: None,
             cwd: None,
             args,
             files: HashSet::new(),
@@ -1177,6 +1198,7 @@ mod tests {
         let host = Process {
             pid: 40,
             started_ms: Some(1000),
+            start_ticks: None,
             cwd: Some(parsed.cwd.clone().into()),
             args: vec![
                 "claude".into(),
@@ -1299,6 +1321,7 @@ mod tests {
         let process = Process {
             pid: 42,
             started_ms: started_ms(date),
+            start_ticks: None,
             cwd: None,
             args: vec!["claude".into()],
             files: HashSet::new(),
@@ -1360,6 +1383,7 @@ mod tests {
         let process = Process {
             pid: 42,
             started_ms: Some(1000),
+            start_ticks: None,
             cwd: Some("/fixture/elsewhere".into()),
             args: vec!["claude".into()],
             files: HashSet::new(),
@@ -1393,6 +1417,7 @@ mod tests {
         let owner = Process {
             pid: 5,
             started_ms: Some(1000),
+            start_ticks: None,
             cwd: Some(PathBuf::from(&p.cwd)),
             args: vec!["claude".into(), "--resume".into(), p.id.clone()],
             files: HashSet::new(),
@@ -1472,6 +1497,7 @@ mod tests {
         let proc_in_subdir = Process {
             pid: 42,
             started_ms: started_ms(date),
+            start_ticks: None,
             cwd: Some(subdir_cwd),
             args: vec![
                 "node".into(),
@@ -1514,5 +1540,80 @@ mod tests {
         assert_eq!(assessment.ownership, Ownership::Open);
         assert_eq!(assessment.native_status(), Some("busy"));
         assert!(!assessment.reasons.contains("registry_unverified"));
+    }
+
+    #[test]
+    fn numeric_registry_proc_start_is_verified_against_linux_start_ticks() {
+        let parsed = Parsed {
+            id: "target".into(),
+            cwd: "/fixture/project".into(),
+            ..Default::default()
+        };
+        let file = Path::new("/fixture/target.jsonl");
+        let process = Process {
+            pid: 42,
+            started_ms: Some(1000),
+            start_ticks: Some(6_094_463),
+            cwd: Some(parsed.cwd.clone().into()),
+            args: vec!["claude".into()],
+            files: HashSet::new(),
+            inodes: HashSet::new(),
+            role: ProcessRole::Session,
+        };
+        let registration = Registration {
+            pid: 42,
+            session_id: parsed.id.clone(),
+            cwd: parsed.cwd.clone().into(),
+            proc_start: "6094463".into(),
+            started_at: 1500,
+            pid_domain: pid_domain().unwrap(),
+            status: Some("busy".into()),
+            status_updated_at: None,
+            updated_at: None,
+            file_matches_pid: true,
+        };
+        let assess = |process: Process, registration: Registration| {
+            Snapshot::new(Some(vec![process]), vec![registration]).assess(&parsed, file)
+        };
+        let assessment = assess(process.clone(), registration.clone());
+        assert_eq!(assessment.ownership, Ownership::Open);
+        assert_eq!(assessment.native_status(), Some("busy"));
+        assert_eq!(assessment.reasons, BTreeSet::from(["registered_owner"]));
+        let diagnostics = assessment.diagnostics();
+        assert!(diagnostics.processes[0].registration_verified);
+        assert!(diagnostics.processes[0].mismatched_fields.is_empty());
+
+        // Another start tick is a different process instance on a reused PID,
+        // and a platform without start ticks cannot vouch for a numeric value.
+        for start_ticks in [Some(6_094_464), None] {
+            let assessment = assess(
+                Process {
+                    start_ticks,
+                    ..process.clone()
+                },
+                registration.clone(),
+            );
+            assert_eq!(assessment.ownership, Ownership::Unknown);
+            assert_eq!(assessment.native_status(), None);
+            assert!(assessment.reasons.contains("registry_unverified"));
+            assert!(!assessment.reasons.contains("registered_owner"));
+            let diagnostics = assessment.diagnostics();
+            assert!(!diagnostics.processes[0].registration_verified);
+            assert_eq!(diagnostics.processes[0].mismatched_fields, ["procStart"]);
+        }
+
+        // Matching ticks still require the registration to postdate the process.
+        let assessment = assess(
+            process,
+            Registration {
+                started_at: 999,
+                ..registration
+            },
+        );
+        assert!(assessment.reasons.contains("registry_unverified"));
+        assert_eq!(
+            assessment.diagnostics().processes[0].mismatched_fields,
+            ["startedAt"]
+        );
     }
 }
