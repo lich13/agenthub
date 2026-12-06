@@ -83,13 +83,18 @@ pub struct CodexPathDiscoveryOptions {
     pub home_scan_root: PathBuf,
     pub fallback_codex_home: PathBuf,
     pub fallback_codex_home_source: &'static str,
+    /// Stop automatic discovery at the current account's own `~/.codex`. Set for a
+    /// Linux service that does not run as root, so it never reads another account.
+    pub current_account_only: bool,
 }
 
 impl Default for CodexPathDiscoveryOptions {
     fn default() -> Self {
         let current_user_home = dirs::home_dir();
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        let current_account_only = cfg!(target_os = "linux") && unsafe { libc::geteuid() } != 0;
         let (fallback_codex_home, fallback_codex_home_source) =
-            default_fallback_codex_home(current_user_home.as_deref());
+            default_fallback_codex_home(current_user_home.as_deref(), current_account_only);
         let (root_codex_home, ubuntu_codex_home, home_scan_root) =
             default_linux_codex_discovery_paths(current_user_home.as_deref());
         Self {
@@ -100,6 +105,7 @@ impl Default for CodexPathDiscoveryOptions {
             home_scan_root,
             fallback_codex_home,
             fallback_codex_home_source,
+            current_account_only,
         }
     }
 }
@@ -143,27 +149,29 @@ pub fn resolve_codex_paths_with_options(
             "current user ~/.codex is not a valid Codex home",
         ));
     }
-    candidates.push((
-        options.root_codex_home.clone(),
-        "root",
-        "/root/.codex is not a valid Codex home",
-    ));
-    candidates.push((
-        options.ubuntu_codex_home.clone(),
-        "home_ubuntu",
-        "/home/ubuntu/.codex is not a valid Codex home",
-    ));
-    candidates.extend(
-        scanned_home_codex_dirs(&options.home_scan_root)
-            .into_iter()
-            .map(|path| {
-                (
-                    path,
-                    "home_scan",
-                    "/home/*/.codex is not a valid Codex home",
-                )
-            }),
-    );
+    if !options.current_account_only {
+        candidates.push((
+            options.root_codex_home.clone(),
+            "root",
+            "/root/.codex is not a valid Codex home",
+        ));
+        candidates.push((
+            options.ubuntu_codex_home.clone(),
+            "home_ubuntu",
+            "/home/ubuntu/.codex is not a valid Codex home",
+        ));
+        candidates.extend(
+            scanned_home_codex_dirs(&options.home_scan_root)
+                .into_iter()
+                .map(|path| {
+                    (
+                        path,
+                        "home_scan",
+                        "/home/*/.codex is not a valid Codex home",
+                    )
+                }),
+        );
+    }
 
     let mut selected: Option<(PathBuf, &'static str)> = None;
     for (path, source, invalid_message) in &candidates {
@@ -210,19 +218,17 @@ pub fn resolve_codex_paths_with_options(
     }
 }
 
-fn default_fallback_codex_home(current_user_home: Option<&Path>) -> (PathBuf, &'static str) {
-    #[cfg(target_os = "macos")]
-    {
+fn default_fallback_codex_home(
+    current_user_home: Option<&Path>,
+    current_account_only: bool,
+) -> (PathBuf, &'static str) {
+    if cfg!(target_os = "macos") || current_account_only {
         let path = current_user_home
             .map(|home| home.join(".codex"))
             .unwrap_or_else(|| PathBuf::from(".codex"));
-        (path, "fallback_current_user")
+        return (path, "fallback_current_user");
     }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = current_user_home;
-        (PathBuf::from("/root/.codex"), "fallback_root")
-    }
+    (PathBuf::from("/root/.codex"), "fallback_root")
 }
 
 fn default_linux_codex_discovery_paths(
@@ -292,4 +298,79 @@ fn scanned_home_codex_dirs(home_root: &Path) -> Vec<PathBuf> {
         .collect::<Vec<_>>();
     paths.sort();
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mark_codex_home(home: &Path) {
+        fs::create_dir_all(home.join("sessions")).unwrap();
+    }
+
+    #[test]
+    fn current_account_only_discovery_never_selects_another_account() {
+        let root = env::temp_dir().join(format!("agenthub-codex-scope-{}", uuid::Uuid::new_v4()));
+        let current_home = root.join("home/example");
+        let own_codex_home = current_home.join(".codex");
+        let root_codex_home = root.join("root/.codex");
+        let ubuntu_codex_home = root.join("home/ubuntu/.codex");
+        let scanned_codex_home = root.join("home/alice/.codex");
+        for other in [&root_codex_home, &ubuntu_codex_home, &scanned_codex_home] {
+            mark_codex_home(other);
+        }
+        fs::create_dir_all(&current_home).unwrap();
+        let options = |current_account_only| CodexPathDiscoveryOptions {
+            env_codex_home: None,
+            current_user_home: Some(current_home.clone()),
+            root_codex_home: root_codex_home.clone(),
+            ubuntu_codex_home: ubuntu_codex_home.clone(),
+            home_scan_root: root.join("home"),
+            fallback_codex_home: own_codex_home.clone(),
+            fallback_codex_home_source: "fallback_current_user",
+            current_account_only,
+        };
+
+        // Only other accounts hold Codex data: stay on the service's own account.
+        let scoped = resolve_codex_paths_with_options(Path::new("auto"), &options(true));
+        assert_eq!(scoped.home, own_codex_home);
+        assert_eq!(scoped.codex_home_source, "fallback_current_user");
+        assert_eq!(scoped.sessions_dir, own_codex_home.join("sessions"));
+
+        // A root service keeps the previous cross-account order.
+        let unrestricted = resolve_codex_paths_with_options(Path::new("auto"), &options(false));
+        assert_eq!(unrestricted.home, root_codex_home);
+        assert_eq!(unrestricted.codex_home_source, "root");
+
+        // Explicit settings remain the operator's choice.
+        let configured = resolve_codex_paths_with_options(&scanned_codex_home, &options(true));
+        assert_eq!(configured.home, scanned_codex_home);
+        assert_eq!(configured.codex_home_source, "configured");
+
+        mark_codex_home(&own_codex_home);
+        let own = resolve_codex_paths_with_options(Path::new("auto"), &options(true));
+        assert_eq!(own.home, own_codex_home);
+        assert_eq!(own.codex_home_source, "current_user");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn current_account_only_fallback_is_the_accounts_own_codex_home() {
+        let home = Path::new("/srv/example-account");
+        assert_eq!(
+            default_fallback_codex_home(Some(home), true),
+            (home.join(".codex"), "fallback_current_user")
+        );
+        assert_eq!(
+            default_fallback_codex_home(None, true),
+            (PathBuf::from(".codex"), "fallback_current_user")
+        );
+        let (unrestricted, source) = default_fallback_codex_home(Some(home), false);
+        if cfg!(target_os = "macos") {
+            assert_eq!(source, "fallback_current_user");
+        } else {
+            assert_eq!(unrestricted, Path::new("/root/.codex"));
+            assert_eq!(source, "fallback_root");
+        }
+    }
 }
