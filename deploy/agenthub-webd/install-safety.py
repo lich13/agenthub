@@ -171,9 +171,7 @@ def snapshot(transaction, target):
 def rollback(transaction):
     transaction = Path(transaction)
     manifest = transaction / "files.json"
-    if not manifest.exists():
-        return
-    entries = json.loads(manifest.read_text())
+    entries = json.loads(manifest.read_text()) if manifest.exists() else []
     for entry in reversed(entries):
         target = Path(entry["target"])
         if entry["backup"] is None:
@@ -182,6 +180,107 @@ def rollback(transaction):
             target.unlink(missing_ok=True)
         else:
             atomic_copy(transaction / entry["backup"], target)
+    restore_owners(transaction)
+
+
+def account_paths(entries, home):
+    """Move the packaged /root provider roots into the service account's home; drop other accounts."""
+    kept = []
+    for entry in entries:
+        optional = "-" if entry.startswith("-") else ""
+        path = entry[len(optional):]
+        if path.startswith("/root/"):
+            path = home + path[len("/root"):]
+        elif path.startswith("/home/"):
+            continue
+        if optional + path not in kept:
+            kept.append(optional + path)
+    return kept
+
+
+def account_unit(text, user, group, home):
+    """Return the packaged main unit for the account the service runs as; root keeps it as shipped."""
+    if user == "root":
+        return text
+    if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) for name in (user, group)):
+        raise ValueError("unsupported service account name")
+    if not re.fullmatch(r"(?:/[A-Za-z0-9_.+@-]+)+", home) or ".." in PurePosixPath(home).parts:
+        raise ValueError("unsupported service account home")
+    lines = text.splitlines(keepends=True)
+    if lines.count("User=root\n") != 1 or lines.count("Group=root\n") != 1:
+        raise ValueError("unexpected packaged service unit")
+    rendered = []
+    for line in lines:
+        key, _, value = line.rstrip("\n").partition("=")
+        if key == "User":
+            line = f"User={user}\n"
+        elif key == "Group":
+            line = f"Group={group}\nEnvironment=HOME={home}\n"
+        elif key in ("ReadWritePaths", "ReadOnlyPaths"):
+            line = f"{key}={' '.join(account_paths(value.split(), home))}\n"
+        rendered.append(line)
+    return "".join(rendered)
+
+
+def render_unit(source, output, user, group, home):
+    Path(output).write_text(account_unit(Path(source).read_text(encoding="utf-8"), user, group, home), encoding="utf-8")
+
+
+def owned_entries(roots, excluded):
+    """Yield (path, name, dir_fd) for each service directory and its content.
+
+    The directories themselves sit in root-owned system locations and may be links
+    placed there by the administrator; nothing below them is ever followed.
+    """
+    excluded = Path(excluded).resolve()
+    for root in roots:
+        root = Path(root).resolve()
+        if not root.is_dir():
+            raise ValueError("service directory is missing")
+        yield str(root), str(root), None
+        for directory, names, files, descriptor in os.fwalk(root):
+            names[:] = [name for name in names if Path(directory, name) != excluded]
+            for name in (*names, *files):
+                yield os.path.join(directory, name), name, descriptor
+
+
+def own(transaction, uid, gid, excluded, *roots):
+    """Hand the service directories to the service account; entries it already owns are untouched."""
+    owner = (int(uid), int(gid))
+    record = Path(transaction) / "owners.json"
+    previous = {}
+    for path, name, descriptor in owned_entries(roots, excluded):
+        try:
+            status = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if (status.st_uid, status.st_gid) != owner:
+            previous[path] = [status.st_uid, status.st_gid]
+    if not previous:
+        return
+    # Record before changing anything so a failed installation can restore every owner.
+    temporary = Path(transaction) / "owners.next"
+    temporary.write_text(json.dumps({"roots": list(roots), "excluded": excluded, "owners": previous}))
+    os.replace(temporary, record)
+    for path, name, descriptor in owned_entries(roots, excluded):
+        if path in previous:
+            try:
+                os.chown(name, *owner, dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+
+
+def restore_owners(transaction):
+    record = Path(transaction) / "owners.json"
+    if not record.exists():
+        return
+    state = json.loads(record.read_text())
+    for path, name, descriptor in owned_entries(state["roots"], state["excluded"]):
+        if path in state["owners"]:
+            try:
+                os.chown(name, *state["owners"][path], dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
 
 
 def main():
@@ -200,6 +299,10 @@ def main():
         atomic_copy(source, target, mode)
     elif operation == "rollback":
         rollback(*args)
+    elif operation == "render-unit":
+        render_unit(*args)
+    elif operation == "own":
+        own(*args)
     else:
         raise ValueError("unknown installer operation")
 
