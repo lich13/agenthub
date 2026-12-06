@@ -1130,9 +1130,11 @@ enum ClaudeRenderItem: Equatable, Sendable {
 }
 
 enum ClaudeProcessGroupingEngine {
+    // "unknown" is the reader's compatibility notice for unrecognized records; like other metadata it must not split tool groups.
     private static let metadataKinds: Set<String> = [
         "file-history-snapshot", "file-history-delta", "queue-operation",
         "cost-state", "atis-latch", "attachment", "compaction", "branch_summary",
+        "unknown",
     ]
     private static let automaticRoles: Set<String> = [
         "native_context", "local_command", "task_notification",
@@ -1142,7 +1144,7 @@ enum ClaudeProcessGroupingEngine {
         "thinking", "tool_call", "tool_result", "tool_reference",
         "failure", "permission_request", "permission_response",
         "file-history-snapshot", "file-history-delta", "queue-operation",
-        "cost-state", "atis-latch", "attachment",
+        "cost-state", "atis-latch", "attachment", "unknown",
     ]
 
     static func isAutomatic(_ event: ClaudeHistoryEvent) -> Bool {

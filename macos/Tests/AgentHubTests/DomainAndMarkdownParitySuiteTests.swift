@@ -470,6 +470,79 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
         XCTAssertEqual(noticeRow.count, 1)
     }
 
+    func testClaudeProcessGroups_unknownRecordDoesNotSplitToolGroups() throws {
+        // Same turn, same ids; only the kind of the record between the two tool calls differs.
+        func sandwiched(_ kind: String) -> [ClaudeHistoryEvent] {
+            [
+                ClaudeHistoryEvent(id: "ue-1", kind: "tool_call", role: "Read", text: "Read a.swift", turnId: "turn-u", callId: "uc-1", status: "completed", result: "ok"),
+                ClaudeHistoryEvent(id: "mid-1", kind: kind, text: "未识别的活动：new-record", turnId: "turn-u", detail: #"{"type":"new-record"}"#),
+                ClaudeHistoryEvent(id: "ue-2", kind: "tool_call", role: "Grep", text: "Grep foo", turnId: "turn-u", callId: "uc-2", status: "completed", result: "ok"),
+            ]
+        }
+        func entryShape(_ entry: ClaudeEventRenderItem) -> String {
+            switch entry {
+            case let .item(_, key, sourceIds): "item(\(key);\(sourceIds))"
+            case let .group(group): "group(\(group.commands.map(\.id));merged:\(group.mergedIds))"
+            case let .metadata(meta): "metadata(\(meta.id);\(meta.label);\(meta.sourceIds))"
+            }
+        }
+        func shape(_ items: [ClaudeRenderItem]) -> [String] {
+            items.map { item in
+                switch item {
+                case let .item(_, key, sourceIds): "item(\(key);\(sourceIds))"
+                case let .group(group): "group(\(group.commands.map(\.id)))"
+                case let .metadata(meta): "metadata(\(meta.id);\(meta.label);\(meta.sourceIds))"
+                case let .process(proc):
+                    "process(\(proc.id);\(proc.sourceIds);tools:\(proc.toolCount);segments:\(proc.segmentCount);\(proc.entries.map(entryShape)))"
+                }
+            }
+        }
+
+        let unknownItems = ClaudeProcessGroupingEngine.groupClaudeProcesses(sandwiched("unknown"))
+        let controlItems = ClaudeProcessGroupingEngine.groupClaudeProcesses(sandwiched("queue-operation"))
+
+        XCTAssertEqual(unknownItems.count, 1, "unknown record must not become a grouping boundary")
+        guard case let .process(proc)? = unknownItems.first else {
+            return XCTFail("Expected one Claude process group around the unknown record")
+        }
+
+        // (a) Both tool groups merge into one.
+        let groups = proc.entries.compactMap { entry -> ExecutionGroup? in
+            if case let .group(group) = entry { return group }
+            return nil
+        }
+        XCTAssertEqual(groups.count, 1)
+        XCTAssertEqual(groups.first?.commands.flatMap(\.sourceIds), ["ue-1", "ue-2"])
+        XCTAssertEqual(proc.toolCount, 2)
+
+        // (b) The unknown record keeps its content and sourceIds inside the closed "系统活动" group.
+        let metas = proc.entries.compactMap { entry -> ClaudeMetadataGroup? in
+            if case let .metadata(meta) = entry { return meta }
+            return nil
+        }
+        XCTAssertEqual(metas.count, 1)
+        XCTAssertEqual(metas.first?.label, "系统活动")
+        XCTAssertEqual(metas.first?.sourceIds, ["mid-1"])
+        if case let .item(item, _, sourceIds)? = metas.first?.entries.first {
+            XCTAssertEqual(item.kind, "unknown")
+            XCTAssertEqual(item.text, "未识别的活动：new-record")
+            XCTAssertEqual(item.detail, #"{"type":"new-record"}"#)
+            XCTAssertEqual(sourceIds, ["mid-1"])
+        } else {
+            XCTFail("Expected the unknown record inside the metadata group")
+        }
+        XCTAssertEqual(proc.sourceIds, ["ue-1", "mid-1", "ue-2"])
+
+        // (c) Same placement as the queue-operation control, down to row aliases used by search and jump.
+        XCTAssertEqual(shape(unknownItems), shape(controlItems))
+        let unknownRows = ConversationRowBuilder.buildClaudeRows(events: sandwiched("unknown"))
+        let controlRows = ConversationRowBuilder.buildClaudeRows(events: sandwiched("queue-operation"))
+        XCTAssertEqual(unknownRows.count, 1)
+        XCTAssertEqual(unknownRows.map(\.timelineAliases), controlRows.map(\.timelineAliases))
+        XCTAssertEqual(unknownRows.first?.matches(positionKey: "mid-1"), true)
+        XCTAssertEqual(unknownRows.first?.timelineAliases.contains("claude-metadata:mid-1"), true)
+    }
+
     // MARK: - 13. contractRegistry.test.ts (6 cases)
 
     func testPorted_contractRegistry() throws {

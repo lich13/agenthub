@@ -682,4 +682,36 @@ struct ProbeSettingsSyncState: Equatable, Sendable {
             draft = live
         }
     }
+
+    /// Only the saved baseline counts as configured; a key typed into the draft stays pending until the Bark scope is saved.
+    var barkKeyState: ProbeBarkKeyState {
+        if (loadedDraft ?? draft)?.barkDeviceKeyConfigured == true { return .saved }
+        let typedKey = draft?.barkDeviceKey.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return typedKey.isEmpty ? .missing : .pendingSave
+    }
+
+    /// `probe.barkTest` reads the saved settings, so Bark edits still in the draft have to be saved before testing.
+    var barkHasUnsavedChanges: Bool {
+        guard let draft, let loadedDraft else { return false }
+        return !draft.subsetEquals(loadedDraft, scope: .bark)
+    }
+}
+
+enum ProbeBarkKeyState: Equatable, Sendable {
+    case saved
+    case pendingSave
+    case missing
+
+    var badge: (label: String, tone: StatusChipTone) {
+        switch self {
+        case .saved: ("密钥已配", .success)
+        case .pendingSave: ("密钥待保存", .warning)
+        case .missing: ("未配密钥", .warning)
+        }
+    }
+
+    /// A pending key is testable because the test action saves the Bark scope first.
+    var canTestPush: Bool {
+        self != .missing
+    }
 }
