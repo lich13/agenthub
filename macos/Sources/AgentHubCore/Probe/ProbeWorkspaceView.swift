@@ -112,8 +112,7 @@ struct ProbeWorkspaceView: View {
     }
 
     private var configuredDeviceKey: Bool {
-        guard let draft else { return false }
-        return draft.barkDeviceKeyConfigured || !draft.barkDeviceKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        settingsSync.barkKeyState == .saved
     }
 
     private var visibleHostEntries: [HostIntegrationEntry] {
@@ -615,7 +614,8 @@ struct ProbeWorkspaceView: View {
             summaryBadges: {
                 if let d = draft {
                     StatusChip(d.barkEnabled ? "已启用" : "已停用", tone: d.barkEnabled ? .success : .neutral)
-                    StatusChip(configuredDeviceKey ? "密钥已配" : "未配密钥", tone: configuredDeviceKey ? .success : .warning)
+                    let keyBadge = settingsSync.barkKeyState.badge
+                    StatusChip(keyBadge.label, tone: keyBadge.tone)
                     if let hostText, !hostText.isEmpty {
                         StatusChip(hostText, tone: .neutral)
                     }
@@ -630,7 +630,7 @@ struct ProbeWorkspaceView: View {
                 HStack(spacing: 6) {
                     Button {
                         let rev = store.revision
-                        Task { await startProbeJob("probe.barkTest", label: "AgentHub 推送测试", revision: rev) }
+                        Task { await testBarkPush(revision: rev) }
                     } label: {
                         HStack(spacing: 5) {
                             LucideIcon(.cloud, size: 15)
@@ -638,7 +638,7 @@ struct ProbeWorkspaceView: View {
                         }
                     }
                     .buttonStyle(SecondaryButtonStyle())
-                    .disabled(!configuredDeviceKey || jobBusy)
+                    .disabled(!settingsSync.barkKeyState.canTestPush || jobBusy || saving)
 
                     Button {
                         Task { await saveSettings(scope: .bark) }
@@ -1323,8 +1323,10 @@ struct ProbeWorkspaceView: View {
         syncAutoOpenIssues(machineScope: scope)
     }
 
-    private func saveSettings(scope: ProbeSettingsSaveScope) async {
-        guard let submittedDraft = settingsSync.draft, !saving, store.revision == settingsSync.draftRevision else { return }
+    /// Returns whether the scope was saved and applied to `settingsSync`.
+    @discardableResult
+    private func saveSettings(scope: ProbeSettingsSaveScope) async -> Bool {
+        guard let submittedDraft = settingsSync.draft, !saving, store.revision == settingsSync.draftRevision else { return false }
         let boundRevision = settingsSync.draftRevision
         let epoch = machineEpoch
         saveTarget = scope
@@ -1336,7 +1338,7 @@ struct ProbeWorkspaceView: View {
                 disclosureRules.resetIfMachineChanged(store.machineScope)
                 disclosureRules.setExpanded(.advanced, true)
                 saveMessage = (.danger, first)
-                return
+                return false
             }
         }
 
@@ -1353,7 +1355,7 @@ struct ProbeWorkspaceView: View {
                 args: ["settings": .object(payload)],
                 at: boundRevision
             )
-            guard store.revision == boundRevision, machineEpoch == epoch else { return }
+            guard store.revision == boundRevision, machineEpoch == epoch else { return false }
             settingsSync.applySavedSettings(
                 saved,
                 submittedDraft: submittedDraft,
@@ -1361,8 +1363,9 @@ struct ProbeWorkspaceView: View {
                 revision: boundRevision
             )
             saveMessage = (.success, "设置已保存")
+            return true
         } catch {
-            guard store.revision == boundRevision, machineEpoch == epoch else { return }
+            guard store.revision == boundRevision, machineEpoch == epoch else { return false }
             saveMessage = (.danger, error.localizedDescription)
             if scope == .bark {
                 disclosureRules.observeIssue(
@@ -1371,7 +1374,16 @@ struct ProbeWorkspaceView: View {
                     issueSignature: "saveErr:\(error.localizedDescription)"
                 )
             }
+            return false
         }
+    }
+
+    /// `probe.barkTest` sends with the saved settings, so unsaved Bark edits are saved first and a failed save stops here.
+    private func testBarkPush(revision: UInt64) async {
+        if settingsSync.barkHasUnsavedChanges {
+            guard await saveSettings(scope: .bark) else { return }
+        }
+        await startProbeJob("probe.barkTest", label: "AgentHub 推送测试", revision: revision)
     }
 
     private func startProbeJob(_ command: String, label: String, revision: UInt64) async {
