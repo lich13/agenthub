@@ -779,6 +779,59 @@ final class ProbeAndSettingsConsoleTests: XCTestCase {
         XCTAssertEqual(sync.draft?.githubCiRepositories, ["org/uncommitted"])
     }
 
+    func testBarkKeyStateTracksSavedKeyAndUnsavedDraftBeforeTestPush() throws {
+        let initialView = try ProbeSettingsFixture.settings()
+        XCTAssertFalse(initialView.notifications.deviceKeyConfigured)
+        var sync = ProbeSettingsSyncState(revision: 3)
+        let fence = sync.beginSettingsRead()
+        XCTAssertTrue(sync.applyLoadedSettings(initialView, readFence: fence, revision: 3))
+        XCTAssertEqual(sync.barkKeyState, .missing)
+        XCTAssertEqual(sync.barkKeyState.badge.label, "未配密钥")
+        XCTAssertFalse(sync.barkKeyState.canTestPush)
+        XCTAssertFalse(sync.barkHasUnsavedChanges)
+
+        // 1. Key pasted into the draft but not saved: pending, and a test push has to save first
+        sync.draft?.barkDeviceKey = "fixture-bark-key"
+        sync.draft?.barkEnabled = true
+        XCTAssertEqual(sync.barkKeyState, .pendingSave)
+        XCTAssertEqual(sync.barkKeyState.badge.label, "密钥待保存")
+        XCTAssertEqual(sync.barkKeyState.badge.tone, .warning)
+        XCTAssertTrue(sync.barkKeyState.canTestPush)
+        XCTAssertTrue(sync.barkHasUnsavedChanges)
+
+        // 2. Save result applied: key is configured and the draft key field realigns with the baseline
+        let submitted = try XCTUnwrap(sync.draft)
+        var savedView = initialView
+        savedView.notifications.deviceKeyConfigured = true
+        savedView.notifications.enabled = true
+        sync.applySavedSettings(savedView, submittedDraft: submitted, scope: .bark, revision: 3)
+        XCTAssertEqual(sync.draft?.barkDeviceKey, "")
+        XCTAssertEqual(sync.barkKeyState, .saved)
+        XCTAssertEqual(sync.barkKeyState.badge.label, "密钥已配")
+        XCTAssertEqual(sync.barkKeyState.badge.tone, .success)
+        XCTAssertFalse(sync.barkHasUnsavedChanges, "A saved Bark draft must not be saved again before every test push")
+
+        // 3. A replacement key is an unsaved edit; clearing the field falls back to the saved key
+        sync.draft?.barkDeviceKey = "fixture-replacement-key"
+        XCTAssertEqual(sync.barkKeyState, .saved)
+        XCTAssertTrue(sync.barkHasUnsavedChanges)
+        sync.draft?.barkDeviceKey = ""
+        XCTAssertEqual(sync.barkKeyState, .saved)
+        XCTAssertTrue(sync.barkKeyState.canTestPush)
+        XCTAssertFalse(sync.barkHasUnsavedChanges)
+
+        // 4. An edit made while the save is in flight keeps Bark dirty, yet the key that was saved already counts
+        var racing = ProbeSettingsSyncState(revision: 3)
+        let racingFence = racing.beginSettingsRead()
+        XCTAssertTrue(racing.applyLoadedSettings(initialView, readFence: racingFence, revision: 3))
+        racing.draft?.barkDeviceKey = "fixture-bark-key"
+        let racingSubmitted = try XCTUnwrap(racing.draft)
+        racing.draft?.barkServerUrl = "https://bark.example.invalid"
+        racing.applySavedSettings(savedView, submittedDraft: racingSubmitted, scope: .bark, revision: 3)
+        XCTAssertEqual(racing.barkKeyState, .saved)
+        XCTAssertTrue(racing.barkHasUnsavedChanges)
+    }
+
     @MainActor
     func testMissingTrackedJobPublishesTerminalEntryAndClearsActiveBusyState() async throws {
         let suite = "com.lich13.agenthub.missingjob.\(UUID().uuidString)"
