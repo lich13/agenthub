@@ -1,0 +1,29 @@
+[Unit]
+Description=AgentHub SSH service for %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+RuntimeDirectory=agenthub-webd-%i
+RuntimeDirectoryMode=0700
+UMask=0077
+User=%i
+Environment=HOME=/home/%i
+Environment=GROK_LEADER_SOCKET=/var/lib/agenthub-webd-%i/grok-leader.sock
+EnvironmentFile=-/etc/agenthub-webd-%i/env
+ExecStart=/usr/local/bin/agenthub-webd --config /etc/agenthub-webd-%i/config.toml serve
+Restart=always
+RestartSec=5
+WorkingDirectory=/var/lib/agenthub-webd-%i
+StandardOutput=append:/var/log/agenthub-webd-%i/webd.log
+StandardError=append:/var/log/agenthub-webd-%i/webd.log
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=-/home/%i/.dsh/sessions -/home/%i/.dsh/storages -/home/%i/.gemini/antigravity -/home/%i/.gemini/antigravity-cli -/home/%i/.codex -/home/%i/.grok -/home/%i/.claude /etc/agenthub-webd-%i /var/lib/agenthub-webd-%i /var/log/agenthub-webd-%i
+ReadOnlyPaths=-/home/%i/.gemini/antigravity-cli/settings.json -/home/%i/.grok/auth.json -/home/%i/.grok/config.toml -/home/%i/.grok/endpoint.env -/home/%i/.grok/sandbox.toml -/home/%i/.grok/trusted_folders.toml -/home/%i/.claude/.credentials.json -/home/%i/.claude/.claude.json -/home/%i/.claude/settings.json -/home/%i/.claude/settings.local.json
+
+[Install]
+WantedBy=multi-user.target
