@@ -4,7 +4,7 @@
 
 当前源码版本为 **2.1.43**。API 协议 2，数据库 schema 3。修复 Linux 上 Claude Code 会话登记核验误报（`registry_unverified`／`same_cwd_unregistered`：Linux 登记的 `procStart` 是 `/proc/<pid>/stat` 启动 tick，改按平台原生形式核验），把 Claude Code 2.1.337 新增的 `session-owner`、`api-request-route`、`data-flow-records`、`derived-from` 记录归入非对话内容，其余未识别记录留在关闭的「系统活动」组内、不再切断工具分组；Bark「测试推送」先保存未保存的修改再测试，未保存的密钥显示「密钥待保存」；原生支持普通账号运行服务与同机多账号实例（安装器保留服务账号、`agenthub-webd@<账号>` 模板实例、按调用账号解析实例套接字，每个服务只读取本账号的会话）。
 
-- **v2.1.43** 本地实现、Rust／Swift 检查、安装器测试与单元文件 `systemd-analyze verify` 已完成；标签发布、Linux 服务部署与 Mac App 安装待推进。
+- **v2.1.43** 已发布八项资产。两台 Linux 主机的主服务与账号实例均为 `agenthub-webd 2.1.43`，状态 `active`，健康检查 `ok`，服务账号与目录属主保持升级前的普通账号；手工包装脚本与套接字转接已由正式二进制和模板实例取代。Mac App 已由 2.1.42 更新为 2.1.43 并启动；Claude 会话折叠外观与顶部警告、Bark「密钥待保存」与先保存再测试、账号实例的 App 连接及 Bark 设备实收待用户验收。[提交 51d8b5b](https://github.com/lich13/agenthub/commit/51d8b5b02fb752ad6e003c212b89369dcff769fa) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.43) · [Release CI](https://github.com/lich13/agenthub/actions/runs/47602423404)
 - **v2.1.42** 已发布八项资产。Linux 服务为 `agenthub-webd 2.1.42`，状态 `active`，健康检查 `ok`。Mac App 已由 2.1.41 更新为 2.1.42 并启动；跨平台中文路径真实会话状态、Claude `--resume` 与待处理／空闲切换、多实例 Antigravity、本机 Grok Bot 与 DSH 实时态势、`296pt` 列表顶栏、多行问答与 `1000×680` 窄窗 Probe 及长会话阅读手感待用户验收。[提交 8b35ae0](https://github.com/lich13/agenthub/commit/8b35ae03446871bbc78830a47b0cc7ac745c442c) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.42) · [Release CI](https://github.com/lich13/agenthub/actions/runs/46114161519)
 - **v2.1.41** 已发布八项资产。Linux 服务为 `agenthub-webd 2.1.41`，状态 `active`，健康检查 `ok`。Mac App 已由 2.1.40 更新为 2.1.41 并启动；Probe 文案与能力胶囊、子智能体摘要与「复制答复」提示、附件缩略图失败状态与滚回重试、工作区总览反馈列颜色、设置页分页条及长列表滚动手感待用户验收。[提交 de0ee8c](https://github.com/lich13/agenthub/commit/de0ee8c67fe1860907c73e02a551736882643e9d) · [CI 优化提交 fb9a66a](https://github.com/lich13/agenthub/commit/fb9a66ac0fb7176d632fdefd1983deab8542625f) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.41) · [Release CI](https://github.com/lich13/agenthub/actions/runs/45950183365)
 - **v2.1.40** 已发布八项资产。Linux 服务为 `agenthub-webd 2.1.40`，状态 `active`，健康检查 `ok`。Mac App 已由 2.1.39 原地更新并启动；GitHub CI `260pt` 有界内部滚动与边界滚轮透传、Probe 核心配置区默认展开与内联事件胶囊、深浅色气泡与紧凑代码块交互及 Bark／macOS 系统通知实收待用户验收。[提交 a4a8339](https://github.com/lich13/agenthub/commit/a4a833942590025788dd846fd81202d60892b8b5) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.40) · [Release CI](https://github.com/lich13/agenthub/actions/runs/45878849794)
@@ -34,7 +34,17 @@
 4. **普通账号与同机多账号实例（`ssh_rpc.rs`、`codex/paths.rs`、`deploy/agenthub-webd/*`）**：服务端监听 systemd `RUNTIME_DIRECTORY` 下的 `rpc.sock`，`rpc-stdio`／`health` 优先连接调用账号自己的 `/run/agenthub-webd-<账号>/rpc.sock`，否则连接默认套接字。新增 `agenthub-webd@.service` 模板。安装器按 `--user`、现有单元有效 `User=`、`root` 的顺序确定服务账号，按账号生成主单元（`install-safety.py render-unit`，root 输出与随包文件逐字节相同），交接目录属主（`own`，可回滚，`backups` 保留 root），为运行中的实例生成 Provider 写入白名单 drop-in，随主服务重启并以各自账号做健康检查，失败回滚后重启同一批实例；`update.sh` 一并 `try-restart` 实例。Linux 普通账号服务的 Codex 数据根自动发现止于本账号 `~/.codex`，DSH 停止门禁只检查本账号的进程。`codex-ask review --base origin/main` 提出的两项（回滚时先恢复属主再恢复备份文件、DSH 门禁按账号筛选）均已采纳并补回归测试。
 
 - **自动化验证证据**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test -p agenthub-core -p agenthub-webd --locked`、`bash scripts/test-install-script.sh`（含 ShellCheck、契约、版本与隐私检查，安装器以替身 `systemctl`／`runuser`／`getent` 覆盖成功、实例不健康回滚、`--no-enable` 与账号解析）、`swift build --package-path macos -c debug`、`swift test --package-path macos`（140 项）及 `git diff --check` 通过；按 `ubuntu` 账号生成的主单元与模板实例在 Ubuntu 24.04 上通过 `systemd-analyze verify`。
-- **未覆盖**：本机无 Linux 工具链，`cfg(target_os = "linux")` 胶合由标签 CI 首次编译；普通账号运行的服务仍声明 App 内「远程服务更新」「清理备份」能力，这两项会以作业失败结束，此类主机使用命令行部署。
+- **部署后核对**：标签 CI 完成 Linux 构建与全部门禁。服务端以只读 RPC 读取运行中的 Linux Claude 会话：状态 `running`，归属为 `registered_owner`，不再出现 `registry_unverified`／`same_cwd_unregistered`，最近 400 条事件无 `unknown`。主实例经默认套接字、账号实例经 `runuser` 以本账号连接自己的套接字，健康检查均为 `ok`。
+
+下表比较 v2.1.42 与 v2.1.43 对应标签 CI 生成并正式发布的同类资产：
+
+| 发布资产 | v2.1.42 字节（`8b35ae0`） | v2.1.43 字节（`51d8b5b`） | 变化 |
+| --- | ---: | ---: | ---: |
+| macOS ARM64 DMG（Release CI） | 16,708,557 | 16,718,761 | +10,204（+0.061%） |
+| macOS updater（Release CI） | 15,596,308 | 15,610,157 | +13,849（+0.089%） |
+| Linux x86_64 webd（Release CI） | 7,468,711 | 7,482,967 | +14,256（+0.191%） |
+
+- **未覆盖**：普通账号运行的服务仍声明 App 内「远程服务更新」「清理备份」能力，这两项会以作业失败结束，此类主机使用命令行部署。
 
 ## v2.1.42 实现与验证
 
