@@ -167,7 +167,7 @@ Claude 空文件、命名记录和仅元数据会话显示“暂无对话”；�
 
 Swift 界面只向 `agenthub-ffi` 传命令、参数及连接 revision。桌面读取用户 OpenSSH 配置及 Include 中的明确 Host 别名，实际连接交给系统 ssh，复用密钥、ssh-agent、钥匙串和跳板设置。桌面仅保存 Host、显示名称与 useSudo；需要交互认证时先在终端完成。原生层沿用命令 allowlist、协议 2 和能力验证。
 
-当前机器保持一条自有 SSH 通道，固定执行 `/usr/local/bin/agenthub-webd rpc-stdio`，useSudo 时加 `sudo -n`。代理只转发至 `/run/agenthub-webd/rpc.sock`，不打开数据库或启动扫描器。常驻服务继续承担通知、缓存和后台任务；systemd RuntimeDirectory 为 0700，套接字为 0600。请求使用带 ID 的 JSON 帧与四字节长度前缀，并发响应按 ID 配对，沿用 32MiB 响应限制。
+当前机器保持一条自有 SSH 通道，固定执行 `/usr/local/bin/agenthub-webd rpc-stdio`，useSudo 时加 `sudo -n`。代理只转发至私有套接字：调用账号有自己的实例套接字 `/run/agenthub-webd-<账号>/rpc.sock` 时连接它，否则连接默认的 `/run/agenthub-webd/rpc.sock`；服务端监听 systemd `RUNTIME_DIRECTORY` 下的 `rpc.sock`。代理不打开数据库或启动扫描器。常驻服务继续承担通知、缓存和后台任务；systemd RuntimeDirectory 为 0700，套接字为 0600。请求使用带 ID 的 JSON 帧与四字节长度前缀，并发响应按 ID 配对，沿用 32MiB 响应限制。
 
 切回本机、切换机器和退出均释放自有通道；断线显示重连入口，写操作不自动重放。连接 revision 隔离 QueryClient、工作区、预览、选择、分页、滚动、标题、附件和折叠，迟到响应丢弃。仅尚未返回的写请求阻止切换；已受理作业继续在远端运行，返回该机器后从执行记录查看。jobs.list 只返回摘要，展开时通过 jobs.detail 读取完整日志，逐完整行解码和脱敏并保留尾行。
 

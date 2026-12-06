@@ -4,7 +4,7 @@ AgentHub 的 Linux 版本通过 SSH 和私有 Unix 套接字提供业务 RPC 与
 
 部署时从仓库外显式提供 SSH Host 和归档路径。主机地址、凭据、用户会话和配置不写入 Git。
 
-默认 Linux 配置及 systemd 写入白名单假设宿主普通用户为 `ubuntu`，并保留 root 与 ubuntu 的既有会话根。其他用户布局沿用 Provider 环境变量与 Codex home 配置；写入范围限制在 Provider 数据根，不开放整个用户 home。
+服务可由 root 或普通账号运行。root 运行时，默认 Linux 配置及 systemd 写入白名单假设宿主普通用户为 `ubuntu`，并保留 root 与 ubuntu 的既有会话根；普通账号运行时只使用该账号 home 下的会话根，不读取其他账号的数据。其他布局沿用 Provider 环境变量与 Codex home 配置；写入范围限制在 Provider 数据根，不开放整个用户 home。
 
 ## 服务与隔离
 
@@ -18,6 +18,23 @@ AgentHub 的 Linux 版本通过 SSH 和私有 Unix 套接字提供业务 RPC 与
 保留 `ProtectSystem=full`、`ProtectHome=read-only`、`NoNewPrivileges=true` 和 `PrivateTmp=true`。Grok／Claude／Antigravity／DSH 数据根使用可选的 `ReadWritePaths`，覆盖主会话、旁路、共享索引及原子替换所需的父目录。其凭据和配置文件使用可选的 `ReadOnlyPaths`；只开放 sessions／projects 或单个索引文件不能支持完整删除。自定义根从 `GROK_HOME`、`CLAUDE_CONFIG_DIR`、`ANTIGRAVITY_HOME`、`ANTIGRAVITY_CLI_HOME`、`DSH_HOME`、`CODEX_HOME` 和配置中的 `codex.home` 生成；新增目录或修改根配置后，重新运行安装器生成 drop-in、执行 `daemon-reload` 并重启服务。
 
 Grok 原生 leader 使用 `/var/lib/agenthub-webd/grok-leader.sock`。凭据和 Provider 配置保持隔离，原生管理操作需要在服务命名空间中可见的工作目录。
+
+## 服务账号与同机多账号实例
+
+安装器按 `--user NAME`、现有单元的有效 `User=`、`root` 的顺序确定服务账号，按该账号生成主单元，并把配置、数据、日志目录及 `env` 的属主设为该账号；升级不会把已改用普通账号的服务改回 root。普通账号运行的服务只读取本账号的会话：Provider 根只在本账号 home 下发现，进程登记只核对本账号的进程。
+
+同一台主机可为其他账号各运行一个实例 `agenthub-webd@<账号>.service`，模板为 `/etc/systemd/system/agenthub-webd@.service`，隔离选项与主单元相同，各实例使用自己的路径：
+
+- 配置：`/etc/agenthub-webd-<账号>/config.toml` 和 `/etc/agenthub-webd-<账号>/env`
+- 数据：`/var/lib/agenthub-webd-<账号>/`
+- 日志：`/var/log/agenthub-webd-<账号>/`
+- 通信：`/run/agenthub-webd-<账号>/rpc.sock`
+
+`rpc-stdio` 与 `health` 按调用账号查找自己的实例套接字，存在则连接，否则连接默认套接字。实例账号在 App 中用自己的 SSH 登录直接连接，不勾选 useSudo；主实例账号与 `sudo -n` 连接主实例。
+
+新增实例由 root 一次性完成：建立上述三个目录并把属主设为该账号（0700），从服务包的 `config.example.toml` 和 `env.example` 生成 `config.toml` 与 `env`（0600，`AGENTHUB_SECRET_KEY` 使用该实例自己的随机密钥），在 `config.toml` 的 `[paths]` 中把 `data_dir`、`db_path`、`log_dir` 指向该实例自己的目录，然后执行 `systemctl enable --now agenthub-webd@<账号>`。此后每次安装或部署会为运行中的实例生成 Provider 写入白名单 drop-in，随主服务一并重启，并以各自账号执行健康检查；任一实例失败按整体回滚，并重启同一批实例。安装器不会建立新实例；模板假设账号 home 为 `/home/<账号>`，其他位置需自行添加 drop-in。
+
+普通账号运行的服务没有 App 内「远程服务更新」和「清理备份」所需的 root 权限，这两项会以作业失败结束；此类主机统一使用命令行部署。
 
 ## 安装与升级
 
@@ -33,7 +50,7 @@ SSH 复用现有密钥、agent 与跳板配置，不复制私钥或保存密码�
 bash scripts/deploy-cloud.sh SSH_HOST ./dist/agenthub-webd-linux-x86_64.tar.gz
 ```
 
-v2.1.42 支持新安装及已由 v2.1.0 完成迁移的配置。更早版本先升级至 v2.1.0；早于 schema 3 的数据库须先经过 v2.0.10。协议保持 2、数据库 schema 保持 3。先升级服务再升级 App；保留安装回退、健康检查、现用密钥和通知队列，不再执行 HTTP/Nginx、旧目录或旧配置迁移。
+v2.1.43 支持新安装及已由 v2.1.0 完成迁移的配置。更早版本先升级至 v2.1.0；早于 schema 3 的数据库须先经过 v2.0.10。协议保持 2、数据库 schema 保持 3。先升级服务再升级 App；保留安装回退、健康检查、现用密钥和通知队列，不再执行 HTTP/Nginx、旧目录或旧配置迁移。
 
 ## 更新与回滚
 
@@ -54,6 +71,14 @@ sudo /usr/local/bin/agenthub-webd health
 ```
 
 预期结果：版本为本次标签版本、服务为 `active`、健康命令输出 `ok`。旧 HTTP 入口不再提供管理能力。
+
+有账号实例的主机逐个检查，并确认主单元的服务账号没有变化：
+
+```bash
+systemctl show -p User --value agenthub-webd.service
+sudo systemctl is-active 'agenthub-webd@<账号>'
+sudo runuser -u <账号> -- /usr/local/bin/agenthub-webd health
+```
 
 在正式 App 中验证远程连接、会话读取、搜索、附件按需读取、路径复制、Plan 本地保存和用户指令时间线短线。没有原生 Claude 会话的机器显示空状态；空会话仍可读取并进入删除定位流程。
 
