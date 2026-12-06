@@ -31,6 +31,7 @@ fn resolved_codex_paths_prefers_valid_configured_home_before_auto_candidates() {
         home_scan_root: root.join("home"),
         fallback_codex_home: fallback_codex_home(&root),
         fallback_codex_home_source: "fallback_root",
+        current_account_only: false,
     };
 
     let resolved = resolve_codex_paths_with_options(&configured, &options);
@@ -62,6 +63,7 @@ fn resolved_codex_paths_treats_auto_and_empty_config_as_discovery() {
         home_scan_root: root.join("home"),
         fallback_codex_home: fallback_codex_home(&root),
         fallback_codex_home_source: "fallback_root",
+        current_account_only: false,
     };
 
     let auto = resolve_codex_paths_with_options(Path::new("auto"), &options);
@@ -93,6 +95,7 @@ fn resolved_codex_paths_ignores_app_server_socket_for_home_discovery() {
             home_scan_root: root.join("home"),
             fallback_codex_home: fallback_codex_home(&root),
             fallback_codex_home_source: "fallback_root",
+            current_account_only: false,
         },
     );
 
@@ -114,6 +117,7 @@ fn resolved_codex_paths_does_not_synthesize_app_server_socket() {
         home_scan_root: root.join("home"),
         fallback_codex_home: fallback_codex_home(&root),
         fallback_codex_home_source: "fallback_root",
+        current_account_only: false,
     };
 
     let resolved = resolve_codex_paths_with_options(Path::new("auto"), &options);
@@ -135,6 +139,7 @@ fn resolved_codex_paths_keeps_app_server_socket_empty_without_config() {
         home_scan_root: root.join("home"),
         fallback_codex_home: fallback_codex_home(&root),
         fallback_codex_home_source: "fallback_root",
+        current_account_only: false,
     };
 
     let resolved = resolve_codex_paths_with_options(Path::new("auto"), &options);
@@ -176,6 +181,7 @@ fn resolved_codex_paths_uses_current_root_ubuntu_and_home_scan_without_socket() 
             home_scan_root: root.join("home"),
             fallback_codex_home: fallback_codex_home(&root),
             fallback_codex_home_source: "fallback_root",
+            current_account_only: false,
         },
     );
     assert_eq!(current_resolved.home, current_home.join(".codex"));
@@ -195,6 +201,7 @@ fn resolved_codex_paths_uses_current_root_ubuntu_and_home_scan_without_socket() 
             home_scan_root: root.join("home"),
             fallback_codex_home: root_home.clone(),
             fallback_codex_home_source: "fallback_root",
+            current_account_only: false,
         },
     );
     assert_eq!(root_resolved.home, root_home);
@@ -210,6 +217,7 @@ fn resolved_codex_paths_uses_current_root_ubuntu_and_home_scan_without_socket() 
             home_scan_root: root.join("home"),
             fallback_codex_home: fallback_codex_home(&root),
             fallback_codex_home_source: "fallback_root",
+            current_account_only: false,
         },
     );
     assert_eq!(ubuntu_resolved.codex_home_source, "home_ubuntu");
@@ -224,6 +232,7 @@ fn resolved_codex_paths_uses_current_root_ubuntu_and_home_scan_without_socket() 
             home_scan_root: root.join("home"),
             fallback_codex_home: fallback_codex_home(&root),
             fallback_codex_home_source: "fallback_root",
+            current_account_only: false,
         },
     );
     assert_eq!(scan_resolved.home, scanned_home);
@@ -245,6 +254,7 @@ fn resolved_codex_paths_keeps_linux_root_fallback_source_name() {
             home_scan_root: root.join("home"),
             fallback_codex_home: root_home.clone(),
             fallback_codex_home_source: "fallback_root",
+            current_account_only: false,
         },
     );
 
@@ -266,6 +276,7 @@ fn resolved_codex_paths_ignores_configured_socket_outside_resolved_home() {
         home_scan_root: root.join("home"),
         fallback_codex_home: fallback_codex_home(&root),
         fallback_codex_home_source: "fallback_root",
+        current_account_only: false,
     };
 
     let resolved = resolve_codex_paths_with_options(Path::new("auto"), &options);
@@ -1679,6 +1690,7 @@ fn resolve_codex_paths_does_not_fall_back_to_network_volume_configured_home() {
         home_scan_root: root.join("home"),
         fallback_codex_home: root.join("fallback/.codex"),
         fallback_codex_home_source: "fallback_current_user",
+        current_account_only: false,
     };
     let resolved = resolve_codex_paths_with_options(Path::new("/Volumes/share/.codex"), &options);
     assert!(!resolved.home.starts_with("/Volumes"));

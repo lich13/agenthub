@@ -36,6 +36,8 @@ class PrivacyChecks(unittest.TestCase):
 
     def test_reserved_examples_and_public_repository_are_allowed(self):
         self.assertEqual(privacy.problems(b"https://panel.example.com/agenthub/ 192.0.2.10 /Users/example/project author@users.noreply.github.com https://github.com/lich13/agenthub", []), [])
+        self.assertEqual(privacy.problems(b"Environment=HOME=/home/%i\nReadWritePaths=-/home/%i/.codex\n", []), [])
+        self.assertEqual(privacy.problems(b"/home/" + b"%I/.codex", []), ["private_home"])
 
     def test_unknown_endpoint_private_home_and_secret_are_rejected(self):
         data = b"https://" + b"personal" + b".invalid-host/ /Users/" + b"synthetic-person/project ghp_" + b"a" * 36

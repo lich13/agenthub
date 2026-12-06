@@ -40,7 +40,8 @@ RULES = {
         re.IGNORECASE,
     ),
 }
-EXAMPLE_USERS = {"example", "test", "alice", "runner", "codex", "ubuntu", "user", "*"}
+# "%i" is the systemd instance specifier used by the per-account template unit.
+EXAMPLE_USERS = {"example", "test", "alice", "runner", "codex", "ubuntu", "user", "*", "%i"}
 
 
 def allowed_host(host):

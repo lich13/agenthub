@@ -7,6 +7,8 @@ cd "${ROOT}"
 required=(
   deploy/agenthub-webd/install.sh
   deploy/agenthub-webd/update.sh
+  deploy/agenthub-webd/systemd.service
+  deploy/agenthub-webd/systemd@.service
   scripts/package-macos-swift-arm64.sh
   scripts/package-webd-linux-x86_64.sh
   scripts/sign-minisign-archive.py
@@ -67,8 +69,48 @@ if provider_paths.render({"CLAUDE_CONFIG_DIR": "/root/.claude"}):
 if ".pi" in unit or provider_paths.custom_session_roots({"PI_CODING_AGENT_DIR": "/srv/fixture-pi", "PI_CODING_AGENT_SESSION_DIR": "/srv/fixture-pi-sessions"}):
     raise SystemExit("retired provider must not gain writable session paths")
 
+# One instance per account: the template mirrors the main unit inside that account only.
+template = (root / "deploy/agenthub-webd/systemd@.service").read_text(encoding="utf-8").splitlines()
+for key in ("Type", "RuntimeDirectoryMode", "UMask", "Restart", "RestartSec", "NoNewPrivileges", "PrivateTmp", "ProtectSystem", "ProtectHome"):
+    expected = [line for line in unit.splitlines() if line.startswith(key + "=")]
+    if len(expected) != 1 or [line for line in template if line.startswith(key + "=")] != expected:
+        raise SystemExit(f"instance template isolation differs from the main unit: {key}")
+for setting in [
+    "User=%i",
+    "RuntimeDirectory=agenthub-webd-%i",
+    "Environment=HOME=/home/%i",
+    "Environment=GROK_LEADER_SOCKET=/var/lib/agenthub-webd-%i/grok-leader.sock",
+    "EnvironmentFile=-/etc/agenthub-webd-%i/env",
+    "ExecStart=/usr/local/bin/agenthub-webd --config /etc/agenthub-webd-%i/config.toml serve",
+    "WorkingDirectory=/var/lib/agenthub-webd-%i",
+    "StandardOutput=append:/var/log/agenthub-webd-%i/webd.log",
+    "StandardError=append:/var/log/agenthub-webd-%i/webd.log",
+]:
+    if template.count(setting) != 1:
+        raise SystemExit(f"instance template setting missing: {setting}")
+if any(line.startswith(("Group=", "BindPaths=", "BindReadOnlyPaths=")) for line in template):
+    raise SystemExit("instance template must use the account's primary group and its own runtime directory")
+instance_dirs = {f"{parent}/agenthub-webd-%i" for parent in ("/etc", "/var/lib", "/var/log")}
+for key, main_paths in (("ReadWritePaths", write_paths), ("ReadOnlyPaths", read_paths)):
+    lines = [line for line in template if line.startswith(key + "=")]
+    if len(lines) != 1:
+        raise SystemExit(f"instance template must set {key} once")
+    entries = lines[0].split("=", 1)[1].split()
+    if any(not (entry.startswith("-/home/%i/") or entry in instance_dirs) for entry in entries):
+        raise SystemExit(f"instance template {key} leaves its own account")
+    mirrored = []
+    for entry in main_paths.split("=", 1)[1].split():
+        if entry.startswith("-/root/"):
+            mirrored.append("-/home/%i/" + entry.removeprefix("-/root/"))
+        elif not entry.startswith("-/home/"):
+            mirrored.append(entry + "-%i")
+    if entries != mirrored:
+        raise SystemExit(f"instance template {key} differs from the main unit")
+if any("/root" in line or "/home/ubuntu" in line or re.search(r"/(?:etc|var/lib|var/log|run)/agenthub-webd(?!-%i)", line) for line in template):
+    raise SystemExit("instance template must not reference another account or the main instance")
+
 update = (root / "deploy/agenthub-webd/update.sh").read_text(encoding="utf-8")
-for marker in ["systemd-run", "ProtectSystem=off", "ProtectHome=off", "--no-enable", "systemctl restart agenthub-webd"]:
+for marker in ["systemd-run", "ProtectSystem=off", "ProtectHome=off", "--no-enable", "systemctl restart agenthub-webd", "systemctl try-restart 'agenthub-webd@*.service'"]:
     if marker not in update:
         raise SystemExit(f"server updater missing isolated restart marker: {marker}")
 

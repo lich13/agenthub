@@ -108,3 +108,9 @@ systemd-run \
   --unit="agenthub-webd-restart-$(date +%s)-$$" \
   --on-active=2s \
   /usr/bin/systemctl restart agenthub-webd
+# Per-account instances share the binary: move the running ones to it as well.
+systemd-run \
+  --collect \
+  --unit="agenthub-webd-restart-instances-$(date +%s)-$$" \
+  --on-active=2s \
+  /usr/bin/systemctl try-restart 'agenthub-webd@*.service'

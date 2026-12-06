@@ -1,5 +1,5 @@
 use crate::state::AppState;
-use agenthub_core::services::ssh_rpc::{self, Request, Response, SOCKET_PATH};
+use agenthub_core::services::ssh_rpc::{self, Request, Response};
 use anyhow::{Context, Result};
 use std::{path::Path, sync::Arc};
 use tokio::{
@@ -8,7 +8,7 @@ use tokio::{
 };
 
 pub(crate) async fn proxy() -> Result<()> {
-    let stream = UnixStream::connect(SOCKET_PATH)
+    let stream = UnixStream::connect(ssh_rpc::client_socket_path())
         .await
         .context("AgentHub 服务不可用，请安装或启动服务")?;
     proxy_stream(stream).await
@@ -29,7 +29,7 @@ async fn proxy_stream(stream: UnixStream) -> Result<()> {
     std::process::exit(if result.is_ok() { 0 } else { 1 });
 }
 pub(crate) async fn health() -> Result<()> {
-    let mut stream = UnixStream::connect(SOCKET_PATH).await?;
+    let mut stream = UnixStream::connect(ssh_rpc::client_socket_path()).await?;
     ssh_rpc::write(
         &mut stream,
         &Request {
@@ -47,7 +47,7 @@ pub(crate) async fn health() -> Result<()> {
     Ok(())
 }
 pub(crate) async fn serve(state: AppState) -> Result<()> {
-    serve_at(state, Path::new(SOCKET_PATH)).await
+    serve_at(state, &ssh_rpc::server_socket_path()).await
 }
 async fn serve_at(state: AppState, path: &Path) -> Result<()> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};

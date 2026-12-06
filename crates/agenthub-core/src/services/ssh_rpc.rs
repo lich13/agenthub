@@ -2,8 +2,85 @@
 use anyhow::{ensure, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const SOCKET_PATH: &str = "/run/agenthub-webd/rpc.sock";
+const SOCKET_FILE: &str = "rpc.sock";
+const RUNTIME_ROOT: &str = "/run";
+const RUNTIME_DIRECTORY_PREFIX: &str = "agenthub-webd";
+
+/// Socket the service listens on: inside the runtime directory systemd created for
+/// this unit, so every instance on a host owns a separate socket.
+pub fn server_socket_path() -> PathBuf {
+    server_socket_path_from(std::env::var_os("RUNTIME_DIRECTORY").as_deref())
+}
+
+fn server_socket_path_from(runtime_directory: Option<&OsStr>) -> PathBuf {
+    // systemd joins several RuntimeDirectory= entries with ':'; the first one is ours.
+    runtime_directory
+        .and_then(|value| std::env::split_paths(value).next())
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(SOCKET_FILE))
+        .unwrap_or_else(|| PathBuf::from(SOCKET_PATH))
+}
+
+/// Socket `rpc-stdio` and `health` connect to: the calling account's own instance
+/// when it has one, otherwise the main service.
+pub fn client_socket_path() -> PathBuf {
+    client_socket_path_in(Path::new(RUNTIME_ROOT), current_account_name().as_deref())
+}
+
+fn client_socket_path_in(runtime_root: &Path, account: Option<&str>) -> PathBuf {
+    account
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+        .map(|name| {
+            runtime_root
+                .join(format!("{RUNTIME_DIRECTORY_PREFIX}-{name}"))
+                .join(SOCKET_FILE)
+        })
+        .filter(|socket| socket.exists())
+        .unwrap_or_else(|| {
+            runtime_root
+                .join(RUNTIME_DIRECTORY_PREFIX)
+                .join(SOCKET_FILE)
+        })
+}
+
+fn current_account_name() -> Option<String> {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let mut buffer: Vec<libc::c_char> = vec![0; 1024];
+    loop {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        // SAFETY: `entry` and `buffer` are writable for the sizes passed, `result`
+        // is a valid out-pointer, and all three outlive the call.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < 1024 * 1024 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null `result` points at `entry`, whose `pw_name` is a
+        // NUL-terminated string stored in `buffer`.
+        let name = unsafe { std::ffi::CStr::from_ptr((*result).pw_name) };
+        return name.to_str().ok().map(str::to_owned);
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
@@ -105,6 +182,69 @@ pub async fn read_raw_response<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_socket_follows_the_first_runtime_directory() {
+        let resolve = |value: &str| server_socket_path_from(Some(OsStr::new(value)));
+        assert_eq!(server_socket_path_from(None), Path::new(SOCKET_PATH));
+        assert_eq!(resolve(""), Path::new(SOCKET_PATH));
+        assert_eq!(resolve("relative"), Path::new(SOCKET_PATH));
+        assert_eq!(resolve("/run/agenthub-webd"), Path::new(SOCKET_PATH));
+        assert_eq!(
+            resolve("/run/agenthub-webd-fixture"),
+            Path::new("/run/agenthub-webd-fixture/rpc.sock")
+        );
+        assert_eq!(
+            resolve("/run/agenthub-webd-fixture:/run/other"),
+            Path::new("/run/agenthub-webd-fixture/rpc.sock")
+        );
+    }
+
+    #[test]
+    fn client_socket_prefers_only_the_calling_accounts_instance() {
+        let root = std::env::temp_dir().join(format!("agenthub-rpc-{}", uuid::Uuid::new_v4()));
+        let main = root.join("agenthub-webd/rpc.sock");
+        let own = root.join("agenthub-webd-fixture/rpc.sock");
+        let other = root.join("agenthub-webd-example/rpc.sock");
+        for socket in [&own, &other] {
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            std::fs::write(socket, b"").unwrap();
+        }
+
+        assert_eq!(client_socket_path_in(&root, Some("fixture")), own);
+        assert_eq!(client_socket_path_in(&root, Some("example")), other);
+        // root (`sudo -n`), the main instance account and unknown accounts use the default.
+        for account in [
+            Some("root"),
+            Some("ubuntu"),
+            Some(""),
+            Some("../fixture"),
+            None,
+        ] {
+            assert_eq!(client_socket_path_in(&root, account), main);
+        }
+        std::fs::remove_file(&own).unwrap();
+        assert_eq!(client_socket_path_in(&root, Some("fixture")), main);
+        assert_eq!(
+            client_socket_path_in(Path::new(RUNTIME_ROOT), None),
+            Path::new(SOCKET_PATH)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn current_account_name_matches_the_account_database() {
+        let output = std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            current_account_name().as_deref(),
+            Some(String::from_utf8(output.stdout).unwrap().trim())
+        );
+    }
+
     #[tokio::test]
     async fn frame_round_trip_and_truncation() {
         let mut bytes = Vec::new();

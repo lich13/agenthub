@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -26,6 +27,8 @@ SAFETY_PATH = ROOT / "deploy/agenthub-webd/install-safety.py"
 INSTALL_PATH = ROOT / "deploy/agenthub-webd/install.sh"
 UPDATE_PATH = ROOT / "deploy/agenthub-webd/update.sh"
 UPDATER_PUB_PATH = ROOT / "deploy/agenthub-webd/updater.pub"
+UNIT_PATH = ROOT / "deploy/agenthub-webd/systemd.service"
+TEMPLATE_PATH = ROOT / "deploy/agenthub-webd/systemd@.service"
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("install_safety", SAFETY_PATH)
 if spec is None or spec.loader is None:
@@ -56,6 +59,10 @@ def elf64_header(machine: int = 62) -> bytes:
     ident = b"\x7fELF" + bytes((2, 1, 1, 0, 0)) + bytes(7)
     fields = struct.pack("<HHIQQQIHHHHHH", 2, machine, 1, 0x400000, 64, 0, 0, 64, 56, 1, 64, 0, 0)
     return ident + fields
+
+
+def instance_unit(account: str) -> str:
+    return f"agenthub-webd@{account}.service"
 
 
 class InstallSafetyTests(unittest.TestCase):
@@ -295,26 +302,227 @@ class InstallSafetyTests(unittest.TestCase):
         manifest = json.loads((transaction / "files.json").read_text(encoding="utf-8"))
         self.assertNotIn(str(database), [entry["target"] for entry in manifest])
 
-    def test_install_main_rolls_back_after_service_start_failure_without_touching_system(self) -> None:
-        managed = self.root / "managed"
-        bin_dir = managed / "bin"
-        share_dir = managed / "share"
-        config_dir = managed / "config"
-        data_dir = managed / "data"
-        log_dir = managed / "log"
-        systemd_dir = managed / "systemd"
-        dropin_dir = systemd_dir / "agenthub-webd.service.d"
-        for directory in (bin_dir, share_dir, config_dir, data_dir, log_dir, dropin_dir):
-            directory.mkdir(parents=True, exist_ok=True)
+    def test_main_unit_for_root_is_the_packaged_unit_byte_for_byte(self) -> None:
+        packaged = UNIT_PATH.read_bytes()
+        self.assertEqual(safety.account_unit(packaged.decode("utf-8"), "root", "root", "/root").encode("utf-8"), packaged)
+        output = self.root / "rendered.service"
+        subprocess.run(
+            [sys.executable, str(SAFETY_PATH), "render-unit", str(UNIT_PATH), str(output), "root", "root", "/root"],
+            check=True,
+            timeout=30,
+        )
+        self.assertEqual(output.read_bytes(), packaged)
 
-        install_bin = bin_dir / "agenthub-webd"
-        update_bin = bin_dir / "agenthub-webd-update"
-        config = config_dir / "config.toml"
-        env_file = config_dir / "env"
-        unit = systemd_dir / "agenthub-webd.service"
-        dropin = dropin_dir / "20-provider-session-paths.conf"
-        safety_copy = share_dir / "install-safety.py"
-        updater_key = share_dir / "updater.pub"
+    def test_main_unit_for_a_service_account_stays_inside_that_account(self) -> None:
+        packaged = UNIT_PATH.read_text(encoding="utf-8")
+        home = "/home/example"
+        service_dirs = ("/etc/agenthub-webd", "/var/lib/agenthub-webd", "/var/log/agenthub-webd")
+        rewritten = ("User=", "Group=", "Environment=HOME=", "ReadWritePaths=", "ReadOnlyPaths=")
+
+        rendered = safety.account_unit(packaged, "example", "fixture-group", home)
+
+        lines = rendered.splitlines()
+        self.assertEqual(
+            [line for line in lines if line.startswith(rewritten[:3])],
+            ["User=example", "Group=fixture-group", f"Environment=HOME={home}"],
+        )
+        for key in ("ReadWritePaths", "ReadOnlyPaths"):
+            source = next(line for line in packaged.splitlines() if line.startswith(key + "=")).split("=", 1)[1].split()
+            entries = next(line for line in lines if line.startswith(key + "=")).split("=", 1)[1].split()
+            expected = []
+            for entry in source:
+                if entry.startswith("-/root/"):
+                    expected.append(f"-{home}/" + entry.removeprefix("-/root/"))
+                elif entry in service_dirs:
+                    expected.append(entry)
+            self.assertEqual(entries, expected)
+            self.assertTrue(all(entry.startswith(f"-{home}/") or entry in service_dirs for entry in entries))
+        self.assertTrue(all(directory in rendered for directory in service_dirs))
+        self.assertNotIn("/root", rendered)
+        self.assertNotIn("/home/ubuntu", rendered)
+        self.assertEqual(
+            [line for line in lines if not line.startswith(rewritten)],
+            [line for line in packaged.splitlines() if not line.startswith(rewritten)],
+        )
+        # The account the packaged unit already names keeps a single entry.
+        own_home = safety.account_unit(packaged, "ubuntu", "ubuntu", "/home/ubuntu")
+        self.assertEqual(own_home.count("-/home/ubuntu/.codex "), 1)
+        self.assertNotIn("/root", own_home)
+        for user, group, account_home in (
+            ("bad name", "example", home),
+            ("example", "bad\ngroup", home),
+            ("example", "example", "relative"),
+            ("example", "example", "/home/example dir"),
+            ("example", "example", "/home/%i"),
+            ("example", "example", "/home/example/../root"),
+        ):
+            with self.subTest(user=user, group=group, home=account_home):
+                with self.assertRaises(ValueError):
+                    safety.account_unit(packaged, user, group, account_home)
+
+    def test_own_touches_only_foreign_entries_never_backups_or_link_targets_and_rolls_back(self) -> None:
+        transaction = self.root / "transaction"
+        config = self.root / "config"
+        data = self.root / "data"
+        outside = self.root / "outside"
+        for directory in (transaction, config, data / "nested", data / "backups/release", outside):
+            directory.mkdir(parents=True)
+        for path in (config / "env", data / "agenthub.sqlite", data / "nested/state", data / "backups/release/archive", outside / "secret"):
+            path.write_text("fixture\n", encoding="utf-8")
+        (data / "link").symlink_to(outside)
+        managed = [config, config / "env", data, data / "agenthub.sqlite", data / "nested", data / "nested/state", data / "link"]
+        current = (config.stat().st_uid, config.stat().st_gid)
+        self.assertEqual({(path.lstat().st_uid, path.lstat().st_gid) for path in managed}, {current})
+        identities = {(path.lstat().st_dev, path.lstat().st_ino) for path in managed}
+        # An administrator may relocate a service directory behind a link in a system location.
+        relocated = self.root / "config-link"
+        relocated.symlink_to(config)
+        arguments = (str(data / "backups"), str(relocated), str(data))
+        seen: list[tuple[tuple[int, int], tuple[int, int]]] = []
+
+        def record(name, uid, gid, *, dir_fd=None, follow_symlinks=True) -> None:
+            status = os.stat(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+            seen.append(((status.st_dev, status.st_ino), (uid, gid)))
+
+        with mock.patch.object(safety.os, "chown", side_effect=record):
+            safety.own(str(transaction), *current, *arguments)
+            self.assertEqual(seen, [], "entries the service account already owns must not change")
+            self.assertEqual(list(transaction.iterdir()), [])
+
+            account = (current[0] + 1, current[1] + 1)
+            safety.own(str(transaction), str(account[0]), str(account[1]), *arguments)
+            self.assertEqual(len(seen), len(managed))
+            self.assertEqual({identity for identity, _ in seen}, identities)
+            self.assertEqual({owner for _, owner in seen}, {account})
+
+            seen.clear()
+            safety.rollback(transaction)
+            self.assertEqual(len(seen), len(managed))
+            self.assertEqual({identity for identity, _ in seen}, identities)
+            self.assertEqual({owner for _, owner in seen}, {current})
+
+    def make_install_fixture(self) -> SimpleNamespace:
+        managed = self.root / "managed"
+        fixture = SimpleNamespace(
+            bin_dir=managed / "bin",
+            share_dir=managed / "share",
+            config_dir=managed / "config",
+            data_dir=managed / "data",
+            log_dir=managed / "log",
+            systemd_dir=managed / "systemd",
+            call_log=self.root / "systemctl.log",
+            replacement_log=self.root / "replace.log",
+        )
+        fixture.dropin_dir = fixture.systemd_dir / "agenthub-webd.service.d"
+        for directory in (fixture.bin_dir, fixture.share_dir, fixture.config_dir, fixture.data_dir, fixture.log_dir, fixture.dropin_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        fixture.install_bin = fixture.bin_dir / "agenthub-webd"
+        fixture.update_bin = fixture.bin_dir / "agenthub-webd-update"
+        fixture.config = fixture.config_dir / "config.toml"
+        fixture.env_file = fixture.config_dir / "env"
+        fixture.unit = fixture.systemd_dir / "agenthub-webd.service"
+        fixture.template_unit = fixture.systemd_dir / "agenthub-webd@.service"
+        fixture.dropin = fixture.dropin_dir / "20-provider-session-paths.conf"
+        fixture.safety_copy = fixture.share_dir / "install-safety.py"
+        fixture.updater_key = fixture.share_dir / "updater.pub"
+        fixture.binary = self.root / "new-binary"
+        fixture.binary.write_text("#!/bin/sh\nprintf '%s\\n' 'agenthub-webd 2.1.0'\n", encoding="utf-8")
+        fixture.binary.chmod(0o755)
+        fixture.next_config = self.root / "next-config"
+        fixture.next_config.write_text('[codex]\nhome = "auto"\n', encoding="utf-8")
+        fixture.next_env = self.root / "next-env"
+        fixture.next_env.write_text("SYNTHETIC_KEY=value\n", encoding="utf-8")
+        return fixture
+
+    def instance_dropin(self, fixture: SimpleNamespace, account: str) -> Path:
+        return fixture.systemd_dir / f"agenthub-webd@{account}.service.d/20-provider-session-paths.conf"
+
+    def add_instance_settings(self, fixture: SimpleNamespace, account: str, environment: str) -> None:
+        directory = fixture.config_dir.with_name(f"{fixture.config_dir.name}-{account}")
+        directory.mkdir()
+        (directory / "env").write_text(environment, encoding="utf-8")
+
+    def run_install(
+        self,
+        fixture: SimpleNamespace,
+        *arguments: str,
+        systemctl_cases: str = "",
+        functions: str = "",
+        stub_ownership: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run install.sh main against the fixture tree with systemd and account tools replaced."""
+        assignments = {
+            "INSTALL_BIN": fixture.install_bin,
+            "UPDATE_BIN": fixture.update_bin,
+            "SHARE_DIR": fixture.share_dir,
+            "CONFIG_DIR": fixture.config_dir,
+            "CONFIG_FILE": fixture.config,
+            "ENV_FILE": fixture.env_file,
+            "DATA_DIR": fixture.data_dir,
+            "LOG_DIR": fixture.log_dir,
+            "BACKUP_DIR": fixture.data_dir / "backups",
+            "SYSTEMD_DIR": fixture.systemd_dir,
+            "SYSTEMD_UNIT": fixture.unit,
+            "SYSTEMD_TEMPLATE_UNIT": fixture.template_unit,
+            "SYSTEMD_DROPIN_DIR": fixture.dropin_dir,
+            "HEALTH_ATTEMPTS": 2,
+            "INSTALL_CONFIG_SOURCE": fixture.next_config,
+            "INSTALL_ENV_SOURCE": fixture.next_env,
+            "TEST_SYSTEMCTL_LOG": fixture.call_log,
+            "TEST_REPLACE_LOG": fixture.replacement_log,
+        }
+        set_lines = "\n".join(f"{key}={shlex.quote(str(value))}" for key, value in assignments.items())
+        # An unprivileged test run cannot hand files to another account.
+        ownership = "apply_service_ownership() { :; }" if stub_ownership else ""
+        harness = f"""#!/usr/bin/env bash
+set -Eeuo pipefail
+source {shlex.quote(str(INSTALL_PATH))}
+require_root() {{ :; }}
+install_dirs() {{ :; }}
+install() {{ mkdir -p "${{@: -1}}"; }}
+{ownership}
+replace_file() {{
+  printf '%s\\n' "$2" >> "${{TEST_REPLACE_LOG}}"
+  python3 "${{SAFETY}}" replace "${{TRANSACTION}}" "$1" "$2" "$3"
+}}
+install_config() {{
+  replace_file "${{INSTALL_CONFIG_SOURCE}}" "${{CONFIG_FILE}}" 0640
+  replace_file "${{INSTALL_ENV_SOURCE}}" "${{ENV_FILE}}" 0640
+}}
+runuser() {{ printf 'runuser %s\\n' "$*" >> "${{TEST_SYSTEMCTL_LOG}}"; }}
+systemctl() {{
+  printf '%s\\n' "$*" >> "${{TEST_SYSTEMCTL_LOG}}"
+  case "$*" in
+{systemctl_cases}
+  esac
+  return 0
+}}
+{functions}
+{set_lines}
+main --binary {shlex.join([str(fixture.binary), *arguments])}
+"""
+        harness_path = self.root / "install-harness.sh"
+        harness_path.write_text(harness, encoding="utf-8")
+        fixture.call_log.unlink(missing_ok=True)
+        fixture.replacement_log.unlink(missing_ok=True)
+        return subprocess.run(
+            ["bash", str(harness_path)],
+            cwd=ROOT,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=False,
+        )
+
+    def install_calls(self, fixture: SimpleNamespace) -> list[str]:
+        return fixture.call_log.read_text(encoding="utf-8").splitlines()
+
+    def test_install_main_rolls_back_after_service_start_failure_without_touching_system(self) -> None:
+        fixture = self.make_install_fixture()
+        bin_dir, data_dir = fixture.bin_dir, fixture.data_dir
+        install_bin, update_bin, config, env_file = fixture.install_bin, fixture.update_bin, fixture.config, fixture.env_file
+        unit, dropin, safety_copy, updater_key = fixture.unit, fixture.dropin, fixture.safety_copy, fixture.updater_key
         wrappers = [
             bin_dir / "agenthub-codex-precheck",
             bin_dir / "agenthub-codex-update",
@@ -337,86 +545,23 @@ class InstallSafetyTests(unittest.TestCase):
         for path, (content, mode) in preserved.items():
             path.write_bytes(content)
             path.chmod(mode)
-        for path in (update_bin, wrappers[1], wrappers[2]):
+        for path in (update_bin, wrappers[1], wrappers[2], fixture.template_unit):
             self.assertFalse(path.exists())
 
-        binary = self.root / "new-binary"
-        binary.write_text("#!/bin/sh\nprintf '%s\\n' 'agenthub-webd 2.1.0'\n", encoding="utf-8")
-        binary.chmod(0o755)
-        next_config = self.root / "next-config"
-        next_config.write_text('[codex]\nhome = "auto"\n', encoding="utf-8")
-        next_env = self.root / "next-env"
-        next_env.write_text("SYNTHETIC_KEY=value\n", encoding="utf-8")
-        call_log = self.root / "systemctl.log"
-        replacement_log = self.root / "replace.log"
-
-        assignments = {
-            "INSTALL_BIN": install_bin,
-            "UPDATE_BIN": update_bin,
-            "SHARE_DIR": share_dir,
-            "CONFIG_DIR": config_dir,
-            "CONFIG_FILE": config,
-            "ENV_FILE": env_file,
-            "DATA_DIR": data_dir,
-            "LOG_DIR": log_dir,
-            "BACKUP_DIR": data_dir / "backups",
-            "NGINX_BACKUP_DIR": data_dir / "backups/nginx",
-            "SYSTEMD_UNIT": unit,
-            "SYSTEMD_DROPIN_DIR": dropin_dir,
-            "PROVIDER_PATHS_DROPIN": dropin,
-            "CODEX_PRECHECK_WRAPPER_BIN": wrappers[0],
-            "CODEX_UPDATE_WRAPPER_BIN": wrappers[1],
-            "CODEX_PRUNE_WRAPPER_BIN": wrappers[2],
-            "NGINX_SNIPPET": managed / "nginx/snippets/agenthub.conf",
-            "INSTALL_CONFIG_SOURCE": next_config,
-            "INSTALL_ENV_SOURCE": next_env,
-            "TEST_SYSTEMCTL_LOG": call_log,
-            "TEST_REPLACE_LOG": replacement_log,
-        }
-        set_lines = "\n".join(f"{key}={shlex.quote(str(value))}" for key, value in assignments.items())
-        harness = f"""#!/usr/bin/env bash
-set -Eeuo pipefail
-source {shlex.quote(str(INSTALL_PATH))}
-require_root() {{ :; }}
-install_dirs() {{ :; }}
-replace_file() {{
-  printf '%s\\n' "$2" >> "${{TEST_REPLACE_LOG}}"
-  python3 "${{SAFETY}}" replace "${{TRANSACTION}}" "$1" "$2" "$3"
-}}
-retire_web_payload() {{ :; }}
-install_config() {{
-  replace_file "${{INSTALL_CONFIG_SOURCE}}" "${{CONFIG_FILE}}" 0640
-  replace_file "${{INSTALL_ENV_SOURCE}}" "${{ENV_FILE}}" 0640
-}}
-systemctl() {{
-  printf '%s\\n' "$*" >> "${{TEST_SYSTEMCTL_LOG}}"
-  case "$*" in
+        result = self.run_install(
+            fixture,
+            systemctl_cases="""
     "is-active --quiet agenthub-webd.service") return 1 ;;
-    "list-unit-files agenthub.service") return 1 ;;
-    "restart agenthub-webd.service") return 77 ;;
-  esac
-  return 0
-}}
-{set_lines}
-main --binary {shlex.quote(str(binary))}
-"""
-        harness_path = self.root / "install-failure-harness.sh"
-        harness_path.write_text(harness, encoding="utf-8")
-        result = subprocess.run(
-            ["bash", str(harness_path)],
-            cwd=ROOT,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=30,
-            check=False,
+    "restart agenthub-webd.service") return 77 ;;""",
         )
 
         self.assertEqual(result.returncode, 77, msg=f"stdout={result.stdout}\nstderr={result.stderr}")
-        calls = call_log.read_text(encoding="utf-8").splitlines()
+        calls = self.install_calls(fixture)
         self.assertIn("restart agenthub-webd.service", calls)
-        replaced_targets = replacement_log.read_text(encoding="utf-8").splitlines()
+        replaced_targets = fixture.replacement_log.read_text(encoding="utf-8").splitlines()
         self.assertIn(str(updater_key), replaced_targets)
+        self.assertIn(str(fixture.template_unit), replaced_targets)
+        self.assertFalse(fixture.template_unit.exists(), "rollback must remove a template unit this run introduced")
         for path, (content, mode) in preserved.items():
             with self.subTest(path=str(path)):
                 self.assertEqual(path.read_bytes(), content)
@@ -426,6 +571,138 @@ main --binary {shlex.quote(str(binary))}
                 self.assertFalse(path.exists())
         self.assertEqual(database.read_bytes(), b"business database fixture")
         self.assertEqual(stat.S_IMODE(database.stat().st_mode), 0o600)
+
+    ACTIVE_INSTANCES = f"""
+    "list-units "*) printf '%s\\n' '{instance_unit("example")} loaded active running fixture' '{instance_unit("fixture")} loaded active running fixture' ;;"""
+
+    def test_install_restarts_and_health_checks_active_instances_after_the_main_service(self) -> None:
+        fixture = self.make_install_fixture()
+        self.add_instance_settings(fixture, "example", "CLAUDE_CONFIG_DIR=/srv/fixture-claude\n")
+        stale = self.instance_dropin(fixture, "fixture")
+        stale.parent.mkdir(parents=True)
+        stale.write_text("stale\n", encoding="utf-8")
+
+        result = self.run_install(fixture, systemctl_cases=self.ACTIVE_INSTANCES)
+
+        self.assertEqual(result.returncode, 0, msg=f"stdout={result.stdout}\nstderr={result.stderr}")
+        calls = self.install_calls(fixture)
+        health = f"-- {fixture.install_bin} health"
+        self.assertEqual(
+            calls[calls.index("restart agenthub-webd.service"):],
+            [
+                "restart agenthub-webd.service",
+                "is-active --quiet agenthub-webd.service",
+                f"restart {instance_unit('example')}",
+                f"runuser -u example {health}",
+                f"restart {instance_unit('fixture')}",
+                f"runuser -u fixture {health}",
+            ],
+        )
+        self.assertEqual(fixture.unit.read_bytes(), UNIT_PATH.read_bytes())
+        self.assertEqual(fixture.template_unit.read_bytes(), TEMPLATE_PATH.read_bytes())
+        self.assertEqual(stat.S_IMODE(fixture.template_unit.stat().st_mode), 0o644)
+        self.assertIn('ReadWritePaths="-/srv/fixture-claude"\n', self.instance_dropin(fixture, "example").read_text(encoding="utf-8"))
+        self.assertFalse(stale.exists(), "an instance without custom roots must lose its stale drop-in")
+        self.assertFalse(fixture.dropin.exists(), "instance settings must not leak into the main service")
+
+    def test_install_rolls_back_and_restarts_every_instance_when_one_stays_unhealthy(self) -> None:
+        fixture = self.make_install_fixture()
+        self.add_instance_settings(fixture, "example", "CLAUDE_CONFIG_DIR=/srv/fixture-claude\n")
+        previous = {
+            fixture.install_bin: b"old executable",
+            fixture.unit: b"old systemd unit\n",
+            fixture.template_unit: b"old hand-written template\n",
+        }
+        for path, content in previous.items():
+            path.write_bytes(content)
+
+        result = self.run_install(
+            fixture,
+            systemctl_cases=self.ACTIVE_INSTANCES,
+            functions="""runuser() {
+  printf 'runuser %s\\n' "$*" >> "${TEST_SYSTEMCTL_LOG}"
+  [[ "$2" != fixture ]]
+}""",
+        )
+
+        self.assertEqual(result.returncode, 1, msg=f"stdout={result.stdout}\nstderr={result.stderr}")
+        self.assertIn("health check failed for instance fixture", result.stderr)
+        calls = self.install_calls(fixture)
+        self.assertEqual(
+            calls[-4:],
+            [
+                "daemon-reload",
+                "restart agenthub-webd.service",
+                f"restart {instance_unit('example')}",
+                f"restart {instance_unit('fixture')}",
+            ],
+        )
+        self.assertEqual(calls.count("restart agenthub-webd.service"), 2)
+        self.assertEqual(calls.count(f"restart {instance_unit('example')}"), 2)
+        self.assertEqual(calls.count(f"runuser -u fixture -- {fixture.install_bin} health"), 2)
+        for path, content in previous.items():
+            with self.subTest(path=str(path)):
+                self.assertEqual(path.read_bytes(), content)
+        self.assertFalse(self.instance_dropin(fixture, "example").exists())
+
+    def test_install_without_enable_restarts_nothing_and_still_scopes_instances(self) -> None:
+        fixture = self.make_install_fixture()
+        self.add_instance_settings(fixture, "example", "CLAUDE_CONFIG_DIR=/srv/fixture-claude\n")
+        restarts = ("restart", "try-restart", "enable", "runuser")
+
+        result = self.run_install(fixture, "--no-enable", systemctl_cases=self.ACTIVE_INSTANCES)
+
+        self.assertEqual(result.returncode, 0, msg=f"stdout={result.stdout}\nstderr={result.stderr}")
+        calls = self.install_calls(fixture)
+        self.assertEqual(calls[-1], "daemon-reload")
+        self.assertEqual([call for call in calls if call.startswith(restarts)], [])
+        self.assertTrue(self.instance_dropin(fixture, "example").is_file())
+
+        failed = self.run_install(
+            fixture,
+            "--no-enable",
+            systemctl_cases=self.ACTIVE_INSTANCES + '\n    "daemon-reload") return 5 ;;',
+        )
+
+        self.assertEqual(failed.returncode, 5, msg=f"stdout={failed.stdout}\nstderr={failed.stderr}")
+        calls = self.install_calls(fixture)
+        self.assertEqual([call for call in calls if call.startswith(restarts)], ["restart agenthub-webd.service"])
+
+    def test_install_keeps_the_account_of_the_installed_service(self) -> None:
+        fixture = self.make_install_fixture()
+        owner = fixture.config_dir.stat()
+        home = "/home/example"
+        accounts = f"""getent() {{
+  case "$*" in
+    "passwd example") printf '%s\\n' 'example:x:{owner.st_uid}:{owner.st_gid}:fixture:{home}:/bin/sh' ;;
+    "group {owner.st_gid}") printf '%s\\n' 'fixture-group:x:{owner.st_gid}:' ;;
+    *) return 2 ;;
+  esac
+}}"""
+        installed_account = """
+    "show -p User --value agenthub-webd.service") printf '%s\\n' {} ;;"""
+        expected = safety.account_unit(UNIT_PATH.read_text(encoding="utf-8"), "example", "fixture-group", home)
+        self.assertIn("User=example\nGroup=fixture-group\nEnvironment=HOME=/home/example\n", expected)
+
+        for label, arguments, installed in (("installed unit", (), "example"), ("--user", ("--user", "example"), "missing")):
+            with self.subTest(source=label):
+                fixture.unit.write_text("old systemd unit\n", encoding="utf-8")
+                result = self.run_install(
+                    fixture,
+                    *arguments,
+                    systemctl_cases=installed_account.format(installed),
+                    functions=accounts,
+                    stub_ownership=False,
+                )
+                self.assertEqual(result.returncode, 0, msg=f"stdout={result.stdout}\nstderr={result.stderr}")
+                self.assertEqual(fixture.unit.read_text(encoding="utf-8"), expected)
+
+        fixture.unit.write_text("old systemd unit\n", encoding="utf-8")
+        unknown = self.run_install(fixture, systemctl_cases=installed_account.format("missing"), functions=accounts)
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn("service account not found: missing", unknown.stderr)
+        self.assertEqual(fixture.unit.read_text(encoding="utf-8"), "old systemd unit\n")
+        self.assertFalse(fixture.replacement_log.exists(), "an unknown account must stop before anything is replaced")
 
     def test_archive_install_requires_minisign(self) -> None:
         fake_bin = self.root / "missing-minisign-bin"
