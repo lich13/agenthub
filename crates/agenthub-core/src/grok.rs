@@ -231,7 +231,7 @@ pub(crate) fn probe_sessions(
         .map(|s| s.id.as_str())
         .collect();
     by_id.retain(|id, _| selected.contains(id.as_str()));
-    let scan = notification_snapshots_from_dirs(&root, by_id, None)?;
+    let (scan, _) = notification_snapshots_from_dirs(&root, by_id, None)?;
     Ok((items, scan))
 }
 
@@ -262,9 +262,11 @@ fn grok_probe_cache_stamp(
     Ok((identity, stamp))
 }
 
+/// Each snapshot is cached with whether its latest turn had ended in the same
+/// records it was built from.
 static GROK_PROBE_CACHE: crate::file_stamp::StampedCache<
     (String, GrokProbeStamp, String),
-    crate::native_probe::NativeStreamSnapshot,
+    (crate::native_probe::NativeStreamSnapshot, bool),
 > = crate::file_stamp::StampedCache::new(
     crate::resource_limits::CLAUDE_SUMMARY_ENTRIES,
     crate::resource_limits::NATIVE_PROBE_CACHE_BYTES,
@@ -278,7 +280,7 @@ pub(crate) fn notification_snapshots(paths: &GrokPaths) -> Result<crate::native_
         return Ok(crate::native_probe::NativeScan::default());
     }
     let root = paths.sessions().canonicalize()?;
-    notification_snapshots_from_dirs(&root, session_directories(&root)?, None)
+    Ok(notification_snapshots_from_dirs(&root, session_directories(&root)?, None)?.0)
 }
 
 pub(crate) fn notification_for_event(
@@ -292,12 +294,13 @@ pub(crate) fn notification_for_event(
         Err(error) => return Err(error.into()),
     };
     let by_id = SessionDirectories::from([(id.to_owned(), locate_sessions(paths, id)?)]);
-    notification_snapshots_from_dirs(&root, by_id, Some(event.position))
+    Ok(notification_snapshots_from_dirs(&root, by_id, Some(event.position))?.0)
 }
 
 /// The session a Grok hook names, located without listing the others. The
 /// flag is true once its latest turn has ended and that turn's terminal
-/// records are all on disk.
+/// records are all on disk, judged from the records the snapshot was built
+/// from.
 pub(crate) fn notification_for_session(
     paths: &GrokPaths,
     id: &str,
@@ -309,18 +312,9 @@ pub(crate) fn notification_for_session(
         }
         Err(error) => return Err(error.into()),
     };
-    let dirs = locate_sessions(paths, id)?;
-    let by_id = SessionDirectories::from([(id.to_owned(), dirs.clone())]);
-    let scan = notification_snapshots_from_dirs(&root, by_id, None)?;
-    let settled = scan.errors == 0
-        && scan
-            .streams
-            .first()
-            .is_some_and(|stream| stream.settled_count >= stream.record_count)
-        && dirs.first().is_some_and(|dir| {
-            crate::native_probe::read_jsonl(&dir.join("events.jsonl"))
-                .is_ok_and(|events| latest_turn_ended(&events))
-        });
+    let by_id = SessionDirectories::from([(id.to_owned(), locate_sessions(paths, id)?)]);
+    let (scan, settled) = notification_snapshots_from_dirs(&root, by_id, None)?;
+    let settled = settled && scan.errors == 0 && !scan.streams.is_empty();
     Ok((scan, settled))
 }
 
@@ -343,18 +337,22 @@ fn latest_turn_ended(events: &[Value]) -> bool {
 /// arrive (an ambiguous or empty ending) stop costing scans after this.
 const UNSETTLED_FOLLOWUP: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// The flag is true when every snapshot read has a latest turn that ended with
+/// all of its terminal records, judged from the same records the snapshot was
+/// built from; a file written during its read leaves it false.
 fn notification_snapshots_from_dirs(
     root: &Path,
     by_id: SessionDirectories,
     current_position: Option<u64>,
-) -> Result<crate::native_probe::NativeScan> {
+) -> Result<(crate::native_probe::NativeScan, bool)> {
     use crate::native_probe::{
         grok_events, read_jsonl, NativeProvider, NativeScan, NativeStreamSnapshot,
     };
     let mut scan = NativeScan::default();
+    let mut settled = true;
     for (id, dirs) in by_id {
         let mut written = None;
-        let read = (|| -> Result<Option<NativeStreamSnapshot>> {
+        let read = (|| -> Result<Option<(NativeStreamSnapshot, bool)>> {
             if dirs.is_empty() {
                 return Ok(None);
             }
@@ -398,6 +396,7 @@ fn notification_snapshots_from_dirs(
                 None => read_jsonl(&event_path)?,
             };
             let updates = read_jsonl(&updates_path)?;
+            let ended = latest_turn_ended(&events);
             let (turns, settled_count) = grok_events(&id, &events, &updates);
             let snapshot = NativeStreamSnapshot {
                 provider: NativeProvider::Grok,
@@ -410,7 +409,8 @@ fn notification_snapshots_from_dirs(
                 events: turns.into(),
             };
             let (after_identity, after_stamp) = grok_probe_cache_stamp(&event_path, &updates_path)?;
-            if after_identity == identity && after_stamp == stamp {
+            let unchanged = after_identity == identity && after_stamp == stamp;
+            if unchanged {
                 let bytes = 512
                     + (snapshot.id.len()
                         + snapshot.title.len()
@@ -420,12 +420,18 @@ fn notification_snapshots_from_dirs(
                             .iter()
                             .map(|e| 256 + e.turn_id.len() + e.body.len())
                             .sum::<usize>()) as u64;
-                GROK_PROBE_CACHE.insert(canonical_dir, cache_stamp, snapshot.clone(), bytes);
+                GROK_PROBE_CACHE.insert(
+                    canonical_dir,
+                    cache_stamp,
+                    (snapshot.clone(), ended),
+                    bytes,
+                );
             }
-            Ok(Some(snapshot))
+            Ok(Some((snapshot, ended && unchanged)))
         })();
         match read {
-            Ok(Some(stream)) => {
+            Ok(Some((stream, ended))) => {
+                settled &= ended && stream.settled_count >= stream.record_count;
                 // A turn ended but its prompt, reply, or ending is still
                 // missing; a later read may complete it.
                 if stream.settled_count < stream.record_count
@@ -441,7 +447,7 @@ fn notification_snapshots_from_dirs(
             Err(_) => scan.errors += 1,
         }
     }
-    Ok(scan)
+    Ok((scan, settled))
 }
 
 fn event_position_current(events: &[Value], position: u64) -> bool {

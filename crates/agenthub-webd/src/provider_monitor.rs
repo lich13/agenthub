@@ -304,11 +304,13 @@ pub(crate) async fn run_provider_hook(
         return Ok(());
     }
     let db = super::open_panel_db(&config)?;
-    let retired = db.recover_interrupted_native_deliveries(Some(provider))?;
+    let selected = selected.map(str::trim).filter(|id| !id.is_empty());
+    // A named session recovers only its own interrupted sends; the monitor
+    // recovers the others on every tick.
+    let retired = db.recover_interrupted_native_thread_deliveries(Some(provider), selected)?;
     if retired > 0 {
         tracing::warn!(retired, "retired unreadable interrupted native deliveries");
     }
-    let selected = selected.map(str::trim).filter(|id| !id.is_empty());
     let scan = match selected {
         Some(id) => scan_session(provider, id).await,
         None => scan(provider).await,
@@ -1853,6 +1855,125 @@ mod tests {
         let rows = grok_rows(&db);
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].0, id);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn named_grok_hook_queues_the_turn_ended_after_its_first_read() {
+        use std::io::Write;
+        let (mut config, root) = sandboxed_test_config();
+        only_grok(&mut config, &root);
+        let grok_root = root.join("grok");
+        let _env =
+            crate::api::test_support::AsyncEnvGuard::set_many(&[("GROK_HOME", &grok_root)]).await;
+        let config_path = root.join("config.toml");
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        let db = crate::open_panel_db(&config).unwrap();
+        db.stage_native_notifications_from_config(
+            NativeProvider::Grok,
+            &NativeScan::default(),
+            &|| Ok(config.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+        let now = jiff::Timestamp::now().as_millisecond() + 1000;
+        let id = grok_id(13);
+        grok_turn(&grok_root, &id, now, true);
+        let dir = grok_root.join("sessions/workspace").join(&id);
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let updates = std::fs::read_to_string(dir.join("updates.jsonl")).unwrap();
+        let (started, ending) = events.split_at(events.find('\n').unwrap() + 1);
+        // The hook's first read finds only the started turn; its ending and
+        // updates are appended afterwards.
+        std::fs::write(dir.join("events.jsonl"), started).unwrap();
+        std::fs::write(dir.join("updates.jsonl"), "").unwrap();
+        let append = |name: &str, text: &str| {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join(name))
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        };
+        let ((), hook) = tokio::join!(
+            async {
+                tokio::time::sleep(HOOK_REREAD_DELAY + HOOK_REREAD_DELAY / 2).await;
+                append("events.jsonl", ending);
+                append("updates.jsonl", &updates);
+            },
+            run_provider_hook(&config_path, NativeProvider::Grok, Some(&id))
+        );
+        hook.unwrap();
+        let rows: Vec<(String, String, i64, String)> = rusqlite::Connection::open(db.path())
+            .unwrap()
+            .prepare("SELECT json_extract(event_json,'$.thread_id'),json_extract(event_json,'$.event.kind'),json_extract(event_json,'$.event.position'),status FROM native_probe_deliveries WHERE provider='grok' ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2),
+            (id.as_str(), "completion", 2)
+        );
+        assert_ne!(rows[0].3, "pending");
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn named_grok_hook_leaves_other_sessions_interrupted_deliveries_alone() {
+        let (mut config, root) = sandboxed_test_config();
+        only_grok(&mut config, &root);
+        let grok_root = root.join("grok");
+        let _env =
+            crate::api::test_support::AsyncEnvGuard::set_many(&[("GROK_HOME", &grok_root)]).await;
+        let config_path = root.join("config.toml");
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        let db = crate::open_panel_db(&config).unwrap();
+        db.stage_native_notifications_from_config(
+            NativeProvider::Grok,
+            &NativeScan::default(),
+            &|| Ok(config.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+        let now = jiff::Timestamp::now().as_millisecond() + 1000;
+        let id = grok_id(14);
+        grok_turn(&grok_root, &id, now, true);
+        // Another session's send was interrupted long ago and its payload no
+        // longer decrypts: on its own it fails provider-wide recovery.
+        rusqlite::Connection::open(db.path())
+            .unwrap()
+            .execute(
+                "INSERT INTO native_probe_deliveries(event_key,provider,event_json,status,ciphertext,nonce,created_at,updated_at) VALUES('other-interrupted','grok','{\"thread_id\":\"other\"}','delivering',X'00112233',zeroblob(12),0,?1)",
+                [PanelDb::now() - 300],
+            )
+            .unwrap();
+        assert!(db
+            .recover_interrupted_native_deliveries(Some(NativeProvider::Grok))
+            .is_err());
+
+        run_provider_hook(&config_path, NativeProvider::Grok, Some(&id))
+            .await
+            .unwrap();
+        let rows = grok_rows(&db);
+        let target: Vec<_> = rows.iter().filter(|(thread, _)| *thread == id).collect();
+        assert_eq!(target.len(), 1, "{rows:?}");
+        assert_ne!(target[0].1, "pending");
+        let other: (String, bool) = rusqlite::Connection::open(db.path())
+            .unwrap()
+            .query_row(
+                "SELECT status,ciphertext IS NOT NULL FROM native_probe_deliveries WHERE event_key='other-interrupted'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(other, ("delivering".into(), true));
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
