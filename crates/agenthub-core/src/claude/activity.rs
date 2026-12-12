@@ -1,8 +1,5 @@
 use super::*;
-use std::{
-    collections::{BTreeSet, HashSet},
-    process::Command,
-};
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ownership {
@@ -868,99 +865,28 @@ fn process_identity(pid: u32) -> Option<(PathBuf, Vec<String>)> {
     crate::platform::resolve_kernel_process_identity(pid)
 }
 
-/// A non-root service only reads its own account's sessions. Another
-/// account's processes hide their executable and cwd from it, and would
-/// otherwise block every local session as `cwd_unknown`. Root can inspect
-/// every process, and an undetermined owner stays in the list.
-fn owned_by_other_account(service_euid: u32, process_uid: Option<u32>) -> bool {
-    service_euid != 0 && process_uid.is_some_and(|uid| uid != service_euid)
+#[cfg(test)]
+use crate::platform::owned_by_other_account;
+
+impl crate::platform::NativeProcess for Process {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+    fn set_start_ticks(&mut self, ticks: Option<u64>) {
+        self.start_ticks = ticks;
+    }
+    fn cwd_mut(&mut self) -> &mut Option<PathBuf> {
+        &mut self.cwd
+    }
+    fn open_vnodes_mut(&mut self) -> Option<crate::platform::OpenVnodeSinks<'_>> {
+        Some((&mut self.files, &mut self.inodes))
+    }
 }
 
+/// Live Claude processes from the shared `ps` collection, which also drops
+/// other accounts' processes for a non-root Linux service.
 fn collect() -> Option<Vec<Process>> {
-    // macOS truncates `comm` paths to 16 characters even with -ww. `ucomm`
-    // comes from the native process name, so long CLI installation paths do
-    // not hide a live Claude process or rely on a caller-controlled argv[0].
-    #[cfg(target_os = "macos")]
-    let format = "pid=,stat=,lstart=,ucomm=,args=";
-    #[cfg(not(target_os = "macos"))]
-    let format = "pid=,stat=,lstart=,comm=,args=";
-    let output = Command::new("/bin/ps")
-        .args(["-ww", "-axo", format])
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut processes = parse_process_table(&output.stdout)?;
-    // `cfg!` keeps this glue compiled on every platform; only Linux runs it.
-    if cfg!(target_os = "linux") {
-        // SAFETY: `geteuid` has no preconditions and cannot fail.
-        let service_euid = unsafe { libc::geteuid() };
-        processes.retain(|p| {
-            !owned_by_other_account(
-                service_euid,
-                crate::platform::linux_process_owner_uid(p.pid),
-            )
-        });
-    }
-    if processes.is_empty() {
-        return Some(processes);
-    }
-    #[cfg(not(target_os = "linux"))]
-    let mut missing_cwd_pids = Vec::new();
-    for p in &mut processes {
-        p.start_ticks = crate::platform::linux_process_start_ticks(p.pid);
-        p.cwd = crate::platform::resolve_kernel_cwd(p.pid);
-        if let Some((files, inodes)) = crate::platform::collect_kernel_open_vnodes(p.pid) {
-            p.files = files;
-            p.inodes = inodes;
-        }
-        #[cfg(not(target_os = "linux"))]
-        if p.cwd.is_none() {
-            missing_cwd_pids.push(p.pid);
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    if !missing_cwd_pids.is_empty() {
-        let pids = missing_cwd_pids
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        if let Ok(output) =
-            crate::platform::sanitized_lsof_command(crate::platform::default_lsof_bin())
-                .args(["-nP", "-p", &pids, "-Fpnf"])
-                .output()
-        {
-            let mut current = None;
-            let mut descriptor = "";
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                if let Some(pid) = line.strip_prefix('p').and_then(|s| s.parse::<u32>().ok()) {
-                    current = processes.iter().position(|p| p.pid == pid);
-                } else if let Some(fd) = line.strip_prefix('f') {
-                    descriptor = fd;
-                } else if let (Some(index), Some(name)) = (current, line.strip_prefix('n')) {
-                    let decoded = crate::platform::decode_lsof_path(name);
-                    if descriptor == "cwd" && processes[index].cwd.is_none() {
-                        processes[index].cwd = Some(decoded);
-                    } else if name.starts_with('/') {
-                        processes[index].files.insert(decoded);
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(unix)]
-    processes.retain(|p| {
-        p.cwd.is_some()
-            || !p.files.is_empty()
-            || !p.inodes.is_empty()
-            || crate::platform::pid_is_alive(p.pid)
-    });
-    Some(processes)
+    crate::platform::collect_native_processes(parse_process_table)
 }
 
 fn parse_process_table(output: &[u8]) -> Option<Vec<Process>> {
