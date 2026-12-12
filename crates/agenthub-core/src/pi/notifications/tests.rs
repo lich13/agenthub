@@ -724,6 +724,62 @@ fn wake_up_reads_only_the_registered_session() {
 }
 
 #[test]
+fn settle_ahead_of_its_reply_on_a_user_line_is_read_again() {
+    let mut f = Fixture::new();
+    let t = now_ms() - 5_000;
+    let wake = |leaf: Value, aborted: bool| json!({"wake": true, "settled": {"atMs": now_ms(), "leafId": leaf, "aborted": aborted}});
+    // The file still ends with the user message that started the run.
+    f.push([user("u1", None, t)]);
+    f.register(wake(json!("a1"), false));
+    let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+    assert!(!settled, "the hook reads the session again");
+    assert!(scan.needs_followup);
+    assert!(scan.streams[0].events.is_empty());
+    assert!(f.scan().needs_followup, "the monitor scans again next tick");
+
+    // The reply arrives.
+    f.push([assistant("a1", "u1", t + 1, "stop", "Done.")]);
+    let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+    assert!(settled);
+    assert!(!scan.needs_followup);
+    assert_eq!(
+        summary(&scan.streams[0]),
+        [(2, "turn:a1".to_owned(), "completion".to_owned())]
+    );
+    assert!(!f.scan().needs_followup);
+
+    // The next run settles while only its user message is on file.
+    f.push([user("u2", Some("a1"), t + 2)]);
+    f.register(wake(json!("a2"), false));
+    let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+    assert!(!settled);
+    assert!(scan.streams[0].events.is_empty());
+    assert!(f.scan().needs_followup);
+    f.push([assistant("a2", "u2", t + 3, "stop", "Done again.")]);
+    let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+    assert!(settled);
+    assert_eq!(
+        summary(&scan.streams[0]),
+        [(4, "turn:a2".to_owned(), "completion".to_owned())]
+    );
+
+    // Nothing to wait for: an aborted run, a settle without a leaf id, or a
+    // leaf off a branch that has entries newer than the settle.
+    f.push([user("u3", Some("a2"), t + 4)]);
+    for registration in [
+        wake(json!("a3"), true),
+        wake(Value::Null, false),
+        json!({"wake": true, "settled": {"atMs": t + 3, "leafId": "elsewhere", "aborted": false}}),
+    ] {
+        f.register(registration.clone());
+        let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+        assert!(settled, "{registration}");
+        assert!(!scan.needs_followup, "{registration}");
+        assert!(!f.scan().needs_followup, "{registration}");
+    }
+}
+
+#[test]
 fn pi_runs_that_cannot_wake_the_monitor_ask_for_follow_up_scans() {
     let mut f = Fixture::new();
     f.push([user("u1", None, now_ms() - 5_000)]);

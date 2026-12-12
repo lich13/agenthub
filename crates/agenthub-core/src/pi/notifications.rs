@@ -65,7 +65,7 @@ pub(crate) fn scan_registered(paths: &PiPaths, session_id: &str) -> Result<(Nati
     };
     let mut scan = NativeScan::default();
     let settled = match stream(paths, &source, jiff::Timestamp::now().as_millisecond()) {
-        Ok(stream) => {
+        Ok((stream, unwritten)) => {
             // A running turn or an open dialog is what the wake-up reported;
             // only a settle whose reply is missing is worth reading again.
             let reported = source
@@ -75,7 +75,8 @@ pub(crate) fn scan_registered(paths: &PiPaths, session_id: &str) -> Result<(Nati
                 .is_some_and(|registration| {
                     registration.is_running() || registration.prompt.is_some()
                 });
-            let settled = reported || stream.settled_count >= stream.record_count;
+            let settled = reported || (!unwritten && stream.settled_count >= stream.record_count);
+            scan.needs_followup = unwritten;
             scan.streams.push(stream);
             settled
         }
@@ -110,22 +111,28 @@ fn scan_matching(
             continue;
         }
         match stream(paths, &source, now_ms) {
-            Ok(stream) => scan.streams.push(stream),
+            Ok((stream, unwritten)) => {
+                scan.needs_followup |= unwritten;
+                scan.streams.push(stream);
+            }
             Err(_) => scan.errors += 1,
         }
     }
     Ok(scan)
 }
 
+/// The session's stream, and whether its registration reports a settled run
+/// whose end has not reached the file yet (see [`settle_unwritten`]).
 fn stream(
     paths: &PiPaths,
     source: &NotificationSource,
     now_ms: i64,
-) -> Result<NativeStreamSnapshot> {
+) -> Result<(NativeStreamSnapshot, bool)> {
     let recent = source.activity.registration.is_some()
         || source
             .modified_ms
             .is_some_and(|ms| now_ms.saturating_sub(ms) <= RECENT_MS);
+    let mut unwritten = false;
     let (identity, record_count, settled_count, events) = if recent {
         let branch = sessions::branch_state(paths, &source.key)?;
         // A file replaced since the catalog read it, or one read only in
@@ -138,6 +145,7 @@ fn stream(
         if let Some(error) = &branch.read_error {
             anyhow::bail!("{error}");
         }
+        unwritten = settle_unwritten(&branch, &source.activity);
         let (events, settled) = evaluate(&branch, &source.activity, source.modified_ms, now_ms);
         (
             branch.identity.clone(),
@@ -154,7 +162,7 @@ fn stream(
             Vec::new(),
         )
     };
-    Ok(NativeStreamSnapshot {
+    let stream = NativeStreamSnapshot {
         provider: NativeProvider::Pi,
         session_key: source.key.clone(),
         id: source.id.clone(),
@@ -163,6 +171,32 @@ fn stream(
         record_count,
         settled_count,
         events: events.into(),
+    };
+    Ok((stream, unwritten))
+}
+
+/// Whether the registration reports a settled run whose leaf entry is not on
+/// the branch yet: the wake-up got ahead of the file, and the run's reply may
+/// still be on its way. Until it arrives the last entry on file can be the
+/// user message that started the run, which leaves nothing to report, so the
+/// session has to be read again. An entry newer than the settle shows that
+/// the file has moved past it, as when Pi continued from another entry; a
+/// settle without a leaf id cannot tell, and an aborted run reports nothing.
+fn settle_unwritten(branch: &BranchState, activity: &SessionActivity) -> bool {
+    let Some(registration) = &activity.registration else {
+        return false;
+    };
+    let Some(settled) = registration
+        .settled
+        .as_ref()
+        .filter(|settled| !registration.is_running() && !settled.aborted)
+    else {
+        return false;
+    };
+    settled.leaf_id.as_ref().is_some_and(|leaf| {
+        branch.entries.iter().all(|entry| {
+            &entry.id != leaf && entry.timestamp_ms.is_none_or(|at| at <= settled.at_ms)
+        })
     })
 }
 
