@@ -990,12 +990,9 @@ struct ProbeWorkspaceView: View {
         }
     }
 
-    /// A refused write or Hooks switched off by Claude Code outranks the installed state.
     private func providerHookStateChip(_ st: ClaudeHooksStatus?) -> (text: String, tone: StatusChipTone)? {
-        guard let st else { return nil }
-        if st.installBlocked { return (text: "无法写入", tone: .warning) }
-        if st.disabled { return (text: "已停用", tone: .warning) }
-        return nil
+        guard let label = st?.attentionLabel else { return nil }
+        return (text: label, tone: .warning)
     }
 
     private func installedChip(_ installed: Bool) -> (text: String, tone: StatusChipTone) {

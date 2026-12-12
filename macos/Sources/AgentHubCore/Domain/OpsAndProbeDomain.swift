@@ -160,6 +160,12 @@ extension ClaudeHooksStatus {
         blockedReason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
+    /// Status chip that replaces 已安装/未安装: a refused write outranks Hooks switched off by Claude Code.
+    var attentionLabel: String? {
+        if installBlocked { return "无法写入" }
+        return disabled ? "已停用" : nil
+    }
+
     /// Reasons the row shows under its status: a refused write first, then Hooks switched off by Claude Code.
     var attentionNotes: [String] {
         var notes: [String] = []
