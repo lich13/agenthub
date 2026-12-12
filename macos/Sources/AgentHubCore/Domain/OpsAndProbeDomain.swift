@@ -160,6 +160,11 @@ extension ClaudeHooksStatus {
         blockedReason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
+    /// The service refuses removal under the same `blockedReason` as install; disableAllHooks alone still allows it.
+    var canRemove: Bool {
+        !installBlocked && (installed || managedCount > 0)
+    }
+
     /// Status chip that replaces 已安装/未安装: a refused write outranks Hooks switched off by Claude Code.
     var attentionLabel: String? {
         if installBlocked { return "无法写入" }
@@ -826,6 +831,57 @@ struct ProbeSettingsSyncState: Equatable, Sendable {
     var barkHasUnsavedChanges: Bool {
         guard let draft, let loadedDraft else { return false }
         return !draft.subsetEquals(loadedDraft, scope: .bark)
+    }
+}
+
+// MARK: - Probe Integration Status Read/Write Fencing
+
+/// Hook and Pi extension rows. A refresh applies its status reads only after every other read returns, so a read
+/// issued before a confirmed install or remove finished can land after the write; each key's write generation drops it.
+struct ProbeIntegrationStatusState: Equatable, Sendable {
+    typealias ReadFence = [String: UInt64]
+
+    private(set) var statuses: [String: ClaudeHooksStatus] = [:]
+    private(set) var errors: [String: String] = [:]
+    private var writeGenerations: [String: UInt64] = [:]
+
+    mutating func reset() {
+        statuses = [:]
+        errors = [:]
+    }
+
+    func beginRead() -> ReadFence {
+        writeGenerations
+    }
+
+    /// Applies one key's read unless a write to that key succeeded after the read began; `nil` clears a row the
+    /// selected machine does not offer.
+    @discardableResult
+    mutating func applyRead(
+        _ result: Result<ClaudeHooksStatus, Error>?,
+        for key: String,
+        readFence: ReadFence
+    ) -> Bool {
+        guard readFence[key, default: 0] == writeGenerations[key, default: 0] else { return false }
+        switch result {
+        case let .success(status)?:
+            statuses[key] = status
+            errors.removeValue(forKey: key)
+        case let .failure(error)?:
+            statuses.removeValue(forKey: key)
+            errors[key] = error.localizedDescription
+        case nil:
+            statuses.removeValue(forKey: key)
+            errors.removeValue(forKey: key)
+        }
+        return true
+    }
+
+    /// A confirmed write's result outranks every status read that began before it.
+    mutating func applyWrite(_ status: ClaudeHooksStatus, for key: String) {
+        writeGenerations[key, default: 0] &+= 1
+        statuses[key] = status
+        errors.removeValue(forKey: key)
     }
 }
 
