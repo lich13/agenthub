@@ -16,7 +16,7 @@ Linux 服务与独立 Mac monitor 共用配置文件缓存，扫描快照及最�
 
 CI 比对以本轮临时索引查找新旧运行及待发事件，排序、attempt 与基线语义保持；只对符合通知条件的新增完成结果解析时间。Mac 只在观察到待发事件时申请系统通知授权，由原生授权回调发送该批事件，观察循环不等待；消费前核对来源，已接受事件按原机器名称投递。系统通知标识使用运行事件身份，不包含连接修订。本机 CI 关闭时重置观察状态且不读取数据库。HTTP 客户端与 updater 共用 reqwest 0.13.4 和 ring。
 
-关闭的 Provider／错误监控仅状态或统计变化时写库；启用状态下状态、游标、扫描行数或新增异常变化时立即写库，完全空闲未变的 `"ok"` 心跳按 300 秒节流写库。Claude Hooks 设置操作不再读取无用配置；通知扫描仍只在处理启用的 Claude 时读取 Hook 配置。Probe 同步聚合进入既有 `read_tasks::spawn_blocking`，复用本轮定位结果，仅读取候选会话的通知状态，不请求目录大小。后台通知扫描范围保持；首发和重试先定位目标，再复核对应来源，Grok 目标事件仅复核一次，DSH／Grok Bot 不读无关正文。实时活动态势（`ProbeLiveOverview`）覆盖 Codex、Claude Code、Grok Build（`active_sessions`＋内核进程校验）、Antigravity（在线多实例与离线 CLI 锁）、DSH（`session.lock`＋未结回合／提问／审批）及本机 Grok Bot（待回复／待授权），通知汇总包含六大 Provider。
+关闭的 Provider／错误监控仅状态或统计变化时写库；启用状态下状态、游标、扫描行数或新增异常变化时立即写库，完全空闲未变的 `"ok"` 心跳按 300 秒节流写库。Claude Hooks 设置操作不再读取无用配置；通知扫描仍只在处理启用的 Claude 时读取 Hook 配置。Probe 同步聚合进入既有 `read_tasks::spawn_blocking`，复用本轮定位结果，仅读取候选会话的通知状态，不请求目录大小。后台通知扫描范围保持；首发和重试先定位目标，再复核对应来源，Grok 目标事件仅复核一次，DSH／Grok Bot 不读无关正文。实时活动态势（`ProbeLiveOverview`）覆盖 Codex、Claude Code、Grok Build（`active_sessions`＋内核进程校验）、Antigravity（在线多实例与离线 CLI 锁）、DSH（`session.lock`＋未结回合／提问／审批）、Pi（受管扩展状态登记，缺失时按进程工作目录推断）及本机 Grok Bot（待回复／待授权），通知汇总包含七大 Provider。
 
 隐藏扫描统一 start/poll/cancel，取消旧无模式入口；线程行及其中两种父 ID／JSON 关系只读一次，再在同一连接中补充 spawn edges。来源租约保持至终态写完；统一预览使用 NoRequest 无参数契约，兼容旧空请求，内部固定范围以枚举遍历；执行仍校验外部范围、确认、目标和指纹，不同步扫描隐藏线程；分页器负责开始／停止与终态回调，缺失分页进度直接报错。Probe 两端共用保存入口，使用已有 toml_edit 依赖按语义编辑目标表和键，保留未知内容、注释及多行字符串；待写文本直接解析并加载 env、规范化，仅在文本变化时原子替换配置路径并保留原权限，不维护符号链接；空补丁不写 TOML，Key 仍加密写入，env 仍为 0600。DSH 归档／恢复只定位目标，删除继续使用排他租约并核验 inode 和后代；统一归档清理直接由 execute 扫描与校验一次；改名与归档后复用定位结果及最新归档集合生成摘要。
 
@@ -33,6 +33,7 @@ macOS 原生 Swift 6 桌面宿主（协议面标识保持 `desktop_embedded_taur
 | Grok Build | 原生目录发现、主回合历史、登记与进程校验、改名及定向删除 |
 | Antigravity | 本机在线 Connect-RPC 与离线 SQLite／pbtxt／transcript 双模会话列表、分页详情、改名、归档恢复与含子代理后代的清理 |
 | DeepSeek Harness | `workspace.json` v2 与明文／多帧 Zstandard 会话读取、`session.lock` 并发保护改名，以及要求退出运行中 DSH 后的归档恢复与永久删除 |
+| Pi | `sessions` JSONL 会话树的活动分支读取、追加 `session_info` 改名、确认未被 pi 进程打开后的删除与空会话清理，以及受管状态扩展的安装与移除 |
 | Probe | 错误与终态识别、游标、基线、去重、脱敏、保留策略和加密 Bark 投递 |
 | AgentHub 数据库与配置 | 自有设置、任务、事件、投递及迁移；不包含原生 Provider 数据迁移 |
 | `macos/`（Swift 6）+ `agenthub-ffi` | 三栏 SwiftUI 外壳、AppKit 阅读表格与显式 TextKit 1 文本视图、执行分组、搜索、附件、Plan 导出及无死锁 C ABI 桥接 |
@@ -109,13 +110,25 @@ Probe 复用原生轮询、启用基线、消息游标、加密队列与有限�
 
 Antigravity 当前回合遍历完整相关子代理树，沿用循环去重；每个子代理提取待处理任务、子代理 ID 与时间锚点后释放原始 steps，逆序评估时共享最终状态表，保留较晚发现后代的最新时间，不为优化新增深度或数量限制。
 
-`antigravity.{list,detail,rename,archive,restore}` 与 `dsh.{list,detail,rename,archive,restore}` 经共享 `SessionUseCases`、Linux RPC、FFI 及远端 allowlist 暴露，同时扩展 `sessions.bulkPreview`／`sessions.bulkExecute`（`archive`、`restore`、`delete`）与 `sessions.search`／`sessions.attachmentRead`。五个代码 Provider 列表摘要统一附带可选 `workspaceRoot`（单次只读解析 `<cwd>/.git` worktree 指针文件，零 `git` 子进程，兼容 `ProtectHome=read-only`）供 macOS 跨平台「工作区」总览页与页内工作区分组归并。API 协议保持 **2**，`LinuxServerApi` 完整声明 `github_ci`、`codex_account_scope`、`hidden_cleanup_scan`、`antigravity_sessions`、`antigravity_notifications`（DSH 会话保持 `dsh_sessions: false` 以探测或平滑提示）。
+`antigravity.{list,detail,rename,archive,restore}` 与 `dsh.{list,detail,rename,archive,restore}` 经共享 `SessionUseCases`、Linux RPC、FFI 及远端 allowlist 暴露，同时扩展 `sessions.bulkPreview`／`sessions.bulkExecute`（`archive`、`restore`、`delete`）与 `sessions.search`／`sessions.attachmentRead`。六个代码 Provider 列表摘要统一附带可选 `workspaceRoot`（单次只读解析 `<cwd>/.git` worktree 指针文件，零 `git` 子进程，兼容 `ProtectHome=read-only`）供 macOS 跨平台「工作区」总览页与页内工作区分组归并。API 协议保持 **2**，`LinuxServerApi` 完整声明 `github_ci`、`codex_account_scope`、`hidden_cleanup_scan`、`antigravity_sessions`、`antigravity_notifications`、`pi_sessions`、`pi_notifications`（DSH 会话保持 `dsh_sessions: false` 以探测或平滑提示）。
 
 Antigravity 优先通过本机同用户运行中的 language server Connect-RPC（兼容命令行 `--csrf_token` 与 2.34.0+ 的 `~/.gemini/antigravity/daemon/hub_<httpPort>.json` 同 UID／本机回环监听端口核验，Linux 支持 `/proc/<pid>/net/{tcp,tcp6}` + `/proc/<pid>/fd` 无子进程探测）读取桌面会话摘要与轨迹并执行在线改名、归档和删除，拆分运行（`running`）、等待处理（`waiting`）、待回复（`reply_needed`）与错误终态（`failed`）；同时合并 `ANTIGRAVITY_HOME`（默认 `~/.gemini/antigravity`）尚未加载的根会话与 `ANTIGRAVITY_CLI_HOME`（默认 `~/.gemini/antigravity-cli`）的 `agy` CLI 离线根会话（含未入索引的 `.db`／`.pb` 及持锁活跃根会话，按转录排除未入索引子代理与孤立 `brain/<id>`，结合 `presence` 锁、`steps.status` `1/2/8/9/7` 与转录尾部判定实时状态），仅认领主存储归属会话并排除跨端幽灵摘要与 `implicit/*.pb`。用户回合在摄取层统一剥离 `<USER_REQUEST>`／`<ADDITIONAL_METADATA>`／`<USER_SETTINGS_CHANGE>`／`<SYSTEM_MESSAGE>` 与截断占位，在线 Connect-RPC 优先读取 `userInput.userResponse` 原文并共用无硬编码页数截断的分页器，离线 `.db` 按精确 Protobuf 子字段解码（`f19.f2` 用户原文、`f20.f8`/`f20.f1` 回复与 `f20.f3` 思考、`f24.f3.f2` 错误摘要，排除 `f19.f3` 展开工作流与 `f19.f12` 系统提示词章节占位），输出 `contextBlocks = []` 的纯净 `UserMessage` 且跳过纯设置变更空回合；子智能体优先读取 `.system_generated/subagents/<id>.json` 的 `subagentDescriptor.role` 与 `conversation_summaries.agent_name`，提纯 `<original_task>` 并剥离 `<prior_attempt>`／`<instructions>` 后在抽屉顶部可折叠「委派内容」展示。通过可缺省能力 `antigravity_subagents` 在单一归属存储内校验无符号链接、唯一无环父链（`<= 32` 层），于 `HISTORY_CACHE` 外动态富化直属子智能体集合、内联活动卡、`subagentUpdates`、多级详情（`{digest}:` 隔离游标与 `epoch`）及子智能体图片附件。离线写入均先校验目标及后代 `presence/<id>.lock` 未被占用，同步 `.pbtxt`、`conversation_summaries.raw_summary`（`ConversationAnnotations` 字段 `1`/`4`/`5` 保损补丁）、整型 FTS5 `archived`、`cache/conversation_metadata.json` 与四类 proto 缓存文件。永久删除按叶节点优先拓扑逆序清理确认集合（对未水合后代的在线 `404/not_found` 继续清理磁盘与 SQLite 记录）及 CLI 共享文件（`history.jsonl`、`cache/conversation_metadata.json`、`cache/last_conversations.json`），本机与远端 Linux 共用 `antigravity_archived` 批量清理已归档会话与祖先链已移除的无锁孤立子会话。
 
 DeepSeek Harness 从 `DSH_HOME`（默认 `~/.dsh`）的 `storages/workspace.json` v2、`storages/session_projcache/*.json` 与 `sessions/<id>/session.v1..v4.jsonl[.zstd]` 无锁只读列表和分页详情。改名先对 `session.lock` 获取非阻塞排他 `flock`（占用时立即拒绝），按 80 UTF-8 字节规范化标题，并以明文 JSONL 或带内容校验和的独立 Zstandard 帧追加 `session/title` 记录，同时最佳努力同步 `session_projcache`。归档、恢复与含 `origin=subagent` 后代闭包的永久删除均先扫描宿主进程表，若检测到运行中的 `DeepSeek Harness`／`dsh` 进程则拒绝写入，避免被宿主进程内存快照覆盖。 改名追加前校验完整记录与压缩帧：合法末行缺换行时补分隔；半条 JSON 或半帧报错并保持原文件，不自动修复历史。
 
 Antigravity 与 DSH 共用有界 `ReadCache`，快照包含不可变事件及按需建立的时间线，分页只复制请求页，附件单独刷新。DSH 以原生日志身份、大小及 mtime/ctime 失效；Antigravity 离线同时检查完整／简要转录及 SQLite／WAL（读缓存与错误监控的 `-wal` 指纹只比对设备／inode、大小与 mtime 而不取 ctime，避免 root 服务只读打开 WAL 库时 SQLite 对 `-wal` 执行 `fchown` 仅更新 ctime 导致读缓存每轮失效；Codex 子代理父链复核仍保留完整 ctime 比对），在线仅复用原生 owner、摘要和完整终态未变化的结果，运行中不缓存。详情与附件复用同次请求的摘要扫描；本路径未实现追加增量解析，超预算快照仍可读取但不保留。
+
+### Pi
+
+`pi.{list,detail,rename,extensionStatus,extension}` 是共享动作，经 `PiUseCases`、Linux RPC、FFI 及远端 allowlist 暴露：`pi.list`、`pi.detail`、`pi.extensionStatus` 为读取，`pi.rename` 与 `pi.extension`（`action` 只有 install／remove）为写入，写入不自动重放。删除走 `sessions.bulkPreview`／`sessions.bulkExecute`，搜索与附件走 `sessions.search`／`sessions.attachmentRead`，统一清理范围为 `pi_empty`。Provider 线值为 `pi`，沿用共享 `Provider*` DTO 与 Antigravity／DSH 的有界历史缓存，不新增数据库表或迁移；`pi_sessions` 与 `pi_notifications` 由 macOS 桌面和 `LinuxServerApi` 同时声明，API 协议保持 2。
+
+会话目录按 `PI_CODING_AGENT_SESSION_DIR`、`PI_CODING_AGENT_DIR/sessions`、`~/.pi/agent/sessions` 的顺序解析，只认环境变量与默认目录，`settings.json` 的 `sessionDir` 与命令行 `--session-dir` 指向的位置不发现。AgentHub 只读写 agent 目录（`PI_CODING_AGENT_DIR`，默认 `~/.pi/agent`）下的 `sessions` 与 `extensions`，对 `agenthub-status/` 只读，不接触 `auth.json` 等凭据和设置文件。扫描 `sessions/*/*.jsonl` 与平铺的 `sessions/*.jsonl`，跳过符号链接，忽略首行不是 `type:"session"` 的文件；定位键是 sessions 根下的相对路径，cwd 取自会话头，不反解目录名。摘要与事件快照按文件身份（设备、inode、大小、mtime）复用，未变化的文件不重读，容忍未写完的尾行；摘要附带 `workspaceRoot` 与 `storageSize`。
+
+会话文件是带 `id`／`parentId` 的 JSONL 树。叶取文件最后一条记录并沿 `parentId` 回溯，只呈现这条活动分支，同一文件的其他分支不可浏览；允许多个根，缺少父记录时截断并返回读取提示，不整份报错。v1／v2 在内存中升级后只读，v3 可管理，之后新增的字段不靠版本号判断。事件 ID 以原生记录 ID 为底（v1 没有原生 ID，改用原始行号），一条记录拆成多行时附加区块序号与阶段，`callId` 只负责工具配对，保证分页、时间线与搜索锚点稳定。用户与助手文本、thinking、`toolCall`／`toolResult`（按 `toolCallId` 配对，`edit` 的 diff 并入结果）、`bashExecution`、`compaction` 与 `branch_summary` 映射到现有事件类型；回合结束仍未配对的工具调用标为中止，`stopReason:"error"` 呈现为失败。`system` 消息、模型与思考级别切换、`usage`、`label`、`custom`、`session_info` 与 `context_edit` 不成行；助手和工具结果中的图片以文字占位，附件只属于用户消息。阅读、搜索与附件一律呈现原始历史，不套用 `context_edit`：该记录只服务模型上下文，pi 自己的界面同样渲染原始记录，AgentHub 仅在通知的终态判断中使用它。标题取全文件最新一条 `session_info` 的非空名称，名称为空表示已清除，回退到活动分支首条用户文本，再回退到会话 ID；更新时间取最后一条消息，改名不改变排序。详情沿用共享分页、时间线与 revision，`agentId` 请求被拒绝。
+
+运行状态以受管扩展写入的状态登记 `agenthub-status/<pid>.json` 为准：pid 存活、进程启动时间相符且 `sessionFile` 位于 sessions 根内才算有效，AgentHub 对该目录只读。没有登记时按 `pi`／`pi-rpc` 进程的工作目录推断，Linux 非 root 服务只统计本账号的进程。占用分三态：**打开**——有效登记指向该会话，或同 cwd 恰有一个未登记的 pi 进程且恰有一个会话在它启动后写入过；**不明**——同 cwd 还有未登记的存活 pi 进程，而该会话未被判为打开（含恢复后尚未写入的情形）；其余为**未打开**。摘要状态沿用 `running`／`waiting`／`failed`／`idle`，有登记时取登记值，无登记时只有尾部未结且判为打开的会话显示运行。未登记的 pi 进程以 `--session <路径>` 打开其他目录的会话时无法识别。
+
+改名、删除与 `pi_empty` 清理只在占用为未打开时执行，打开与不明一律阻止并返回原因，执行前重新判定：pi 打开既有会话后只追加写入，删除被打开的文件会让它下一次追加重建一个没有会话头的残缺文件。改名以 `O_APPEND` 追加一条 `session_info`（`parentId` 为当前叶），与 pi 选择器内的改名一致，不启动 pi 子进程；另要求 v3、无读取错误、文件以换行结尾，且追加前重新 stat 与解析快照一致。删除按文件身份与占用复核，没有后代，同步清除通知游标。`pi_empty` 只收会话头有效且全文件没有 user／assistant 消息的文件，保留预览指纹；其目标 ID 是相对键，至多两段、均为普通路径段、以 `.jsonl` 结尾且不含控制字符与反斜线。`can_archive` 恒为 false，不提供归档／恢复、子智能体面板和隐藏扫描。通知与受管扩展见[通知与监测](#通知与监测)。
 
 ## 消息、搜索与界面状态
 
@@ -143,9 +156,9 @@ Swift `PagedHistoryStore` 分离最新窗口轮询与历史取页；静态页不
 
 ## 管理与隐藏扫描
 
-五种 Provider 共用 useSessionSelection。⌘ 切换单项、Shift 按可见顺序追加区间，切换机器／Provider／筛选或退出多选清空选择。轮询不选择新行。删除没有批量数量上限；归档、恢复保留原有规则，客户端按 100 项分批提交。普通点击、⌘／Shift 选择及全选清除旧预览／执行错误；批量操作忙碌时，各 Provider 的详情写入与普通／归档选择共享 busy 状态，关闭已打开的改名框并阻止提交。分批执行发生请求错误时保留前序已确认结果、清除对应选择并刷新列表，后续批次停止；结果不明的请求不自动重发。
+六种 Provider 共用 useSessionSelection。⌘ 切换单项、Shift 按可见顺序追加区间，切换机器／Provider／筛选或退出多选清空选择。轮询不选择新行。删除没有批量数量上限；归档、恢复保留原有规则，客户端按 100 项分批提交。普通点击、⌘／Shift 选择及全选清除旧预览／执行错误；批量操作忙碌时，各 Provider 的详情写入与普通／归档选择共享 busy 状态，关闭已打开的改名框并阻止提交。分批执行发生请求错误时保留前序已确认结果、清除对应选择并刷新列表，后续批次停止；结果不明的请求不自动重发。
 
-直接删除预览展示目标，一次确认后仅执行提交的根 ID 和 descendants，重新计算的父子关系只用于归属校验，不扩大集合。Codex、Claude 与 Grok 的直接删除不依据正文、活动进程、writer 锁、终态或旧 fingerprint 阻止执行；Antigravity 与 DSH 保留所选目标的运行、占用和原生写入校验。统一清理另复核预览指纹及最新允许集，API 协议保持 2。目录流式遍历，没有文件大小、深度或文件数量业务上限；符号链接只删除链接本身，共享文件只移除目标记录，原子替换保留 uid／gid／mode，并与读取前的文件身份比较；发现并发变化时明确报错，由用户重试。
+直接删除预览展示目标，一次确认后仅执行提交的根 ID 和 descendants，重新计算的父子关系只用于归属校验，不扩大集合。Codex、Claude 与 Grok 的直接删除不依据正文、活动进程、writer 锁、终态或旧 fingerprint 阻止执行；Antigravity 与 DSH 保留所选目标的运行、占用和原生写入校验；Pi 只在确认目标未被任何 pi 进程打开时执行。统一清理另复核预览指纹及最新允许集，API 协议保持 2。目录流式遍历，没有文件大小、深度或文件数量业务上限；符号链接只删除链接本身，共享文件只移除目标记录，原子替换保留 uid／gid／mode，并与读取前的文件身份比较；发现并发变化时明确报错，由用户重试。
 
 Codex 依据原生父子关系生成后代集合，循环去重；includeDescendants 和 SessionBatchSelection.descendants 明确传递确认范围。执行不再发现新后代，也不扩大到引用目标历史的其他线程。直接清理普通／归档 rollout、压缩副本、writer 锁、shell snapshots、visualizations、原生数据库、分页历史和名称索引，不调用 helper。归档、恢复仍使用原有指纹和状态规则。归档／恢复预览在本批次复用数据库连接、字段信息、目录清单、名称索引及反向文件引用；执行不复用预览快照，每批在写事务之外重新读取一次清单，逐项在独立短事务内复核线程行、文件身份、内容与指纹后更新，单项失败不回滚其他目标。记录中的 rollout 路径按明文／压缩候选解析，已被原生压缩的线程沿用相同的身份、运行信号、终态与引用校验。Antigravity 批量预览共用一次实时摘要和父子索引，DSH 删除预览共用一次进程检查、归档索引和完整会话发现；Grok 删除预览只枚举一次工作区，批内逐项定位并统计大小，执行仍重新定位全部同 ID 目录。原有执行检查和逐项结果保持。
 
@@ -161,6 +174,8 @@ cleanup.hiddenDryRun 保留 start/poll/cancel、扫描 ID 与游标和旧完整�
 
 DSH 归档清理纳入统一 CleanupUseCases、Linux RPC 与 FFI 入口，能力字段 dsh_archive_cleanup 可缺省为不支持，API 仍为 2。独立会话入口另由 dsh_sessions 能力声明。DSH_HOME 默认为用户 .dsh，以 storages/workspace.json v2 归档名单为准，读取明文／Zstandard session 头，只有 origin=subagent 且 parentSession 可核验的后代随归档根入选，独立 fork 保留。预览可在 DSH 运行时读取，执行必须先退出 DSH；固定 id/archiveId 经重新核验后删除专属目录、锁和投影缓存，仅移除成功身份的归档、置顶及工作区引用。后续新增归档不自动纳入，恢复或归属变化跳过，文件／索引并发变化停止相关写入，失败项目保留原因供重试。共享附件、项目和配置不清理，损坏或自定义持久化格式明确拒绝，缺少存储为空状态；systemd 仅对 sessions 和 storages 子目录授权写入，覆盖默认及自定义根。
 
+Pi 空残余会话清理以范围 `pi_empty` 纳入同一统一预览与执行入口，候选条件、相对键校验和占用门槛见 [Pi](#pi)；不属于归档清理，也不进入隐藏扫描。
+
 Claude 空文件、命名记录和仅元数据会话显示“暂无对话”；缺少 cwd 或版本不产生读取失败。Grok 优先读取 updates.jsonl，缺失时读取 chat_history.jsonl，映射用户、助手和工具调用／结果，复用分页、增量缓存、搜索和时间线。系统提示、system_reminder 和加密推理不作为普通对话展示。
 
 ## 远程连接与认证
@@ -173,7 +188,7 @@ Swift 界面只向 `agenthub-ffi` 传命令、参数及连接 revision。桌面�
 
 「安装并连接」经 SSH 发送 App 内置固定引导脚本，下载同版本正式服务包，复用可信公钥、签名验证及现有安装器。Ubuntu/Debian x86_64 自动补齐必要依赖；其他 Linux x86_64 需要已有 systemd 和依赖。失败按认证、依赖、下载、签名、安装或健康检查阶段报错，可明确重试；不修改 sudoers。
 
-TCP/HTTP 管理监听、API Key 鉴权和限流已删除；旧 HTTP/Nginx、目录、配置和桌面钥匙串迁移由 v2.1.0 完成，本版不再执行。本机 Codex 桌面连接对话、发送队列与 CredentialAccess 已退役（存量钥匙串条目保留不触碰），业务审计独立保留。systemd 继续保留隔离及 Provider 数据根的精确 ReadWritePaths，Grok／Claude 配置与凭据使用可选 ReadOnlyPaths。
+TCP/HTTP 管理监听、API Key 鉴权和限流已删除；旧 HTTP/Nginx、目录、配置和桌面钥匙串迁移由 v2.1.0 完成，本版不再执行。本机 Codex 桌面连接对话、发送队列与 CredentialAccess 已退役（存量钥匙串条目保留不触碰），业务审计独立保留。systemd 继续保留隔离及 Provider 数据根的精确 ReadWritePaths，Grok／Claude 配置与凭据使用可选 ReadOnlyPaths。Pi 只授权 agent 目录下的 `sessions` 与 `extensions` 两个子目录，覆盖默认位置及 `PI_CODING_AGENT_DIR`／`PI_CODING_AGENT_SESSION_DIR` 指定的自定义位置，不开放存放凭据的 agent 目录本身，因此没有对应的 ReadOnlyPaths。
 
 更新任务与 Probe helper 使用内部 `ProcessCommand` 的 program/args 直接启动，不执行配置 shell 字符串。现行默认更新命令映射到固定包装器及参数；自定义 shell、环境赋值、管道、重定向和命令替换返回固定错误。任务名称、状态、输出处理、互斥与审计字段保留；备份清理直接运行固定 Python 参数，保留最近三份。序列化 command 字段仅保留兼容展示，不改变 wire shape；Hook/配置文本的 shell_quote 统一实现并保留既有引用策略。
 
@@ -197,9 +212,13 @@ Antigravity 通知优先从已运行且同用户的原生 language server 读取
 
 DSH 复用标准存储边界，读取 v4 JSONL 或逐帧解压追加的 Zstandard，未写完整的尾部等待下次扫描，完整记录按序列核验。turn/start 与 turn/end 决定主回合终态；approval/asked 与 approval/decided 配对授权；ask_user_question 调用、结果及 user-question-reply 身份配对问题。超时返回 pending 的异步问题跨正常回合结束仍保持待回复，实际回答、取消或明确失效解除。子代理、归档和 fork 继承范围不产生主线程通知；不支持的版本、持久化格式及未知必要记录显示读取异常。
 
+Pi 通知由 `pi_notifications` 声明，本机 macOS 与远端 Linux 均运行，提供总开关 `notify_pi` 及 `notify_pi_completion`／`notify_pi_failure`／`notify_pi_reply_needed`／`notify_pi_authorization` 四类开关，默认关闭；连接未升级的服务时这些键缺省，按关闭读取且不影响其余设置。完成指活动分支末条助手消息为 `stop`／`length`、没有待决工具、有前置用户消息且正文非空；失败指末条为 `error`，其后没有指向它的 `context_edit{replacement:null}`，也没有新的用户消息；`aborted` 不通知。`agent_end` 之后 pi 仍可能自动重试、压缩后重试或续跑排队消息，只有 `agent_settled` 才是最终空闲：有有效登记时，只在登记为 settled 且当时记下的叶就是该末条消息时产生事件（取不到叶时退为比对时间）；没有登记时属于推断，`stop` 需要文件静止一小段时间，`length`／`error` 需要静止超过 pi 最长重试退避，或同 cwd 已无存活的 pi 进程。需要回复／需要授权只来自登记中未结束的对话框，不从会话文件推断：`confirm` 为授权，其余为回复，标题取对话框标题；pi 的对话框没有原生 ID，重叠时合并为一段等待，由扩展为每段等待生成稳定身份。终态尚在宽限或等待 settled 时，游标停在该回合之前，事件实际产生后才推进；对话框事件的位置固定为其开始前最后一条记录之后，文件继续增长也不变，同一位置的连续对话框以各自身份区分。首次启用与重新启用建立基线，不补发历史。
+
+Pi 受管扩展是 agent 目录下的 `extensions/agenthub-status.ts`：内容随版本内嵌，安装时只替换状态目录与本机唤醒命令两处占位，文件头带受管标记和正文摘要。扩展只做两件事，并自行捕获全部异常、不向 pi 抛出。其一，在 `session_start`、`agent_start`、`agent_settled`、`ui_prompt_start`／`ui_prompt_end` 与 `session_shutdown` 时以临时文件加改名串行更新 `agenthub-status/<pid>.json`（目录 0700、文件 0600），记录 pid、进程启动时间、会话 ID 与文件、cwd、运行状态、settled 时的叶以及未结束的对话框；退出时删除登记，启动时清理已死进程的残留，没有会话文件（`--no-session`）时不写。其二，本机 macOS 在 `agent_settled` 与 `ui_prompt_start` 以脱离的子进程执行 `agenthub-webd --config <配置> pi-hook`，唤醒一次扫描、入队与投递，沿用 Hook 的五秒看门狗；远端 Linux 不唤醒，由既有轮询读取登记，通知延迟取决于 Probe 轮询间隔（5–3600 秒），两次轮询之间开启又关闭的对话框不通知。`pi.extensionStatus` 返回所选机器的安装状态；`pi.extension` 的 install／remove 须带 `confirmed`，请求不接受路径，拒绝符号链接、硬链接、非普通文件以及没有受管标记的同名文件，原子写入后读回比对。serve／monitor 启动时，文件存在、标记摘要与正文相符但与本版内容不同就自动重写；被用户改动过的文件保留不动并报告未安装，本机与 Linux 各自渲染内容。未安装扩展、以 `--no-extensions` 或其他 `--agent-dir` 启动，或扩展安装前已在运行且未 `/reload` 的 pi 没有登记：只有按推断产生、带宽限延迟的完成／失败通知，其工作目录下未能确认的会话视为占用不明。
+
 设置保存与原生平台／Bark 启用基线在同一事务完成，首次 Hook 按保存时间排除历史。重新启用重建该平台流游标，保留已投递身份；单会话 Hook 只更新所见流，不标记全量扫描完成或覆盖全量统计。两者首次启用及重新启用建立基线，不补发历史；按来源、会话和回合／请求身份认领，同一请求不因摘要变化重复发送。首次发送及每次重试前读取原生状态，恢复执行淘汰旧失败，已处理问题／审批清除重试正文；正常完成沿用既有有效期补发。无法复核时只使用既有有限重试，不猜测终态。
 
-Hook 按 Provider 筛选待发队列，再限量、解密和领取；后台全量轮询不加来源筛选。失败数与待发数由单次分组查询汇总，状态口径、平台过滤及 Provider 顺序保持。扫描入库后仅保留 Grok 当轮全文快照；Claude、Grok Bot、Antigravity、DSH 继续按原路径复核来源。
+Hook 按 Provider 筛选待发队列，再限量、解密和领取；后台全量轮询不加来源筛选。失败数与待发数由单次分组查询汇总，状态口径、平台过滤及 Provider 顺序保持。扫描入库后仅保留 Grok 当轮全文快照；Claude、Grok Bot、Antigravity、DSH、Pi 继续按原路径复核来源。
 
 通知缓存快照的事件数组由不可变 Arc 共享，缓存命中及流复制不再深拷贝正文；序列化数组形状和投递语义保持。
 
@@ -217,7 +236,7 @@ Mac 普通启动和保存设置使用非强制 kickstart；仅 helper 内容变�
 
 Claude 轮询复用 provider monitor 游标；已核验 owner 为 busy 的当前完成事件保留在原生加密待发队列，就绪后才领取 Bark 发送任务，不消耗发送次数或阻塞有效 Stop hook；已明确撤销且尚未被原生发送者或 Bark 领取的完成候选直接结束并清空密文，不创建可见完成事件。读取失败继续使用既有有限重试。仅明确完成／失败、未解决 AskUserQuestion 或绑定 pending 主工具的权限请求符合条件，不从普通 pending tool 猜权限。解析器保留有效分支上先前回合的终态，后续新用户消息不清空旧完成，增量游标可补发未处理事件；一轮共享扫描或按目标读取完成投递复核，避免每项全库重扫。
 
-claude.hooks 是仅限本机的 status／install／remove 操作。安装须设置页明确确认，App 安装不启用；配置位置沿用 Claude Provider，按固定程序和专属子命令识别受管条目，结构化合并并原子替换，保留用户／插件 hooks。安装、修复、移除幂等，格式错误或并发修改停止。Linux RPC 和 remote.invoke 不开放 hooks 配置写入。
+claude.hooks 是仅限本机的 status／install／remove 操作。安装须设置页明确确认，App 安装不启用；配置位置沿用 Claude Provider，按固定程序和专属子命令识别受管条目，结构化合并并原子替换，保留用户／插件 hooks。安装、修复、移除幂等，格式错误或并发修改停止。Linux RPC 和 remote.invoke 不开放 hooks 配置写入；Claude、Grok 与 Antigravity 的 Hook 写入均仅限本机。Pi 扩展是唯一可经远端 RPC 安装的受管扩展：`pi.extensionStatus`／`pi.extension` 是共享动作，只在所选机器的固定路径写入内容固定的文件，不接受客户端路径或内容。
 
 受管 hook 使用 exec 程序与参数、async=true，handler 自行限制总时间五秒，不依赖异步 timeout 字段，不输出审批、模型上下文或唤醒指令。Stop 使用 last_assistant_message；Notification 的 permission_prompt 为授权，elicitation_dialog／elicitation_url_dialog／agent_needs_input 为回复；StopFailure 仅使用过滤后的错误类别。idle_prompt 不独立提醒，仅在尚未通知完成、未被启用基线覆盖且可核实终态时作为完成兜底。
 
@@ -237,7 +256,7 @@ Hook 短等待，后台每轮最多领取 10 项；重试在来源验证前后�
 
 `session_storage` 只统计已验证归属的逻辑字节，不读正文或计算完整内容哈希。Codex 统计 rollout，Claude 统计主 JSONL 及同项目内确认身份的同名会话目录，Grok 统计专属目录；独立线程、共享数据、工作目录和外部附件不计入，不跟随符号链接。
 
-Antigravity／DSH 列表在筛选、排序与截取后才请求大小；详情与最终删除确认继续按需统计。DSH 附件读取、Antigravity 删除预览摘要及清理允许集、Claude／Antigravity／DSH 失败预览摘要不再统计大小。五个平台摘要的可选 `storageSize` 使用 bytes/scope/status，未知不等于零。普通追加可复用身份缓存；截断、替换和归属改变立即失效。后台扫描收尾按同一规则复核，扫描期间的追加保留本次结果，替换或截断不发布。K/M/G 按 1024 换算，颜色按准确字节：小于 100MiB 绿色，100MiB 至不足 300MiB 琥珀色，至少 300MiB 红色。未知灰色，部分结果按确认下限分色并保留 ≥，提示准确字节和不完整状态。
+Antigravity／DSH 列表在筛选、排序与截取后才请求大小；详情与最终删除确认继续按需统计。DSH 附件读取、Antigravity 删除预览摘要及清理允许集、Claude／Antigravity／DSH 失败预览摘要不再统计大小。六个平台摘要的可选 `storageSize` 使用 bytes/scope/status，未知不等于零。普通追加可复用身份缓存；截断、替换和归属改变立即失效。后台扫描收尾按同一规则复核，扫描期间的追加保留本次结果，替换或截断不发布。K/M/G 按 1024 换算，颜色按准确字节：小于 100MiB 绿色，100MiB 至不足 300MiB 琥珀色，至少 300MiB 红色。未知灰色，部分结果按确认下限分色并保留 ≥，提示准确字节和不完整状态。
 
 固定预算由 Rust `resource_limits` 与 Swift 缓存常量命名管理，不是设置项。每个 JSONL/普通读取缓存默认最多 64 个来源，Codex 活动扫描与 Grok 摘要为 2,000 个来源；以下字节数独立计重，条目与字节上限先到者生效：
 
@@ -249,7 +268,7 @@ Antigravity／DSH 列表在筛选、排序与截取后才请求大小；详情�
 | Claude 输入文件 / 单条记录 | 512 / 32MiB |
 | Grok 正文 / 活动 | 64 / 2MiB |
 | 原生通知派生读取 | 各 32MiB；DSH 不限条目数，沿用空闲释放 |
-| Antigravity／DSH 历史与时间线 | 合计 32MiB、64 项 |
+| Antigravity／DSH／Pi 历史与时间线 | 合计 32MiB、64 项 |
 | DSH 折叠摘要 | 8MiB、2,000 项，按旧项淘汰 |
 | 历史变更记录 | 64 个 revision，合计 4,096 个变化身份；超限要求安全刷新 |
 | 大小缓存 / 队列 / worker | 512 项 / 128 项 / 2 个；TTL 30 秒 |
@@ -277,6 +296,7 @@ DSH／Grok 通知派生条目只在内容变化时计重并维护总量，Grok J
 | 1.3.5 codex_delete_tree／includeDescendants | 保留旧能力字段兼容；删除以确认时提交的目标和后代集合为边界 | 最低服务保证整树预览、执行和复检 |
 | 1.3.6 压缩 rollout／Claude 过程显示 | 旧客户端忽略可选阶段字段；压缩目标继续按旧能力边界拒绝离线回退 | 最低服务保证压缩只读核验、引用复检和可选 Claude 阶段字段 |
 | 2.1.27 codex_account_scope | 不显示「Codex 账号隔离」入口；`probe.hooks.clear_account_scope` 缺省为关闭 | 最低服务保证状态查询与解除命令 |
+| 2.1.44 pi_sessions／pi_notifications | Pi 页显示升级提示，不显示 Pi 通知开关；`notify_pi*` 缺省按关闭读取 | 最低服务保证 Pi 读取、管理、扩展与通知命令 |
 
 v2.1.1 支持新安装及已由 v2.1.0 完成迁移的配置。更早版本先升级至 v2.1.0；早于 schema 3 的数据库须先经过 v2.0.10。协议保持 2、数据库 schema 保持 3。旧 `thread_followups` 与退役 `codex_desktop_submissions` 表在存量升级库中保持不删除，可直接完整回退至 v2.1.30；`v2.1.38+` 全新创建的数据库仍标记 schema 3 但不再创建 `codex_desktop_submissions` 表，将该全新库回退至 v2.1.30 时会话阅读、管理与通知正常可用，旧版本机 Codex 发送队列因缺表不可用。
 
