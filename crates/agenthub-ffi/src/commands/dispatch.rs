@@ -262,4 +262,19 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn provider_hooks_arguments_given_as_arrays_are_rejected() {
+        assert!(parse_args::<ProviderHooksStatusRequest>(r#"["grok"]"#).is_err());
+        for invalid in [
+            r#"["claude",{"action":"install","confirmed":true}]"#,
+            r#"{"provider":"claude","request":["install",true]}"#,
+            r#"["claude",["install",true]]"#,
+        ] {
+            assert!(
+                parse_args::<ProviderHooksRequest>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 }

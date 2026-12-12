@@ -111,4 +111,24 @@ mod tests {
         );
         assert!(rpc_payload::<ThreadRenameRequest>(&Value::Null).is_err());
     }
+
+    #[test]
+    fn hook_arguments_are_json_objects_outside_and_in_request() {
+        use agenthub_core::claude::hooks::{ProviderHooksRequest, ProviderHooksStatusRequest};
+        assert!(rpc_payload::<ProviderHooksStatusRequest>(&json!({"provider": "grok"})).is_ok());
+        assert!(rpc_payload::<ProviderHooksStatusRequest>(&json!(["grok"])).is_err());
+        let change =
+            json!({"provider": "claude", "request": {"action": "install", "confirmed": true}});
+        assert!(rpc_payload::<ProviderHooksRequest>(&change).is_ok());
+        for invalid in [
+            json!(["claude", {"action": "install", "confirmed": true}]),
+            json!({"provider": "claude", "request": ["install", true]}),
+            json!(["claude", ["install", true]]),
+        ] {
+            assert!(
+                rpc_payload::<ProviderHooksRequest>(&invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 }

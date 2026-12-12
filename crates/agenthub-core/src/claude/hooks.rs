@@ -85,7 +85,7 @@ pub enum ClaudeHooksAction {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, remote = "Self")]
 pub struct ClaudeHooksRequest {
     pub action: ClaudeHooksAction,
     #[serde(default)]
@@ -94,18 +94,55 @@ pub struct ClaudeHooksRequest {
 
 /// Arguments of `claude.hooksStatus`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, remote = "Self")]
 pub struct ProviderHooksStatusRequest {
     pub provider: HookProvider,
 }
 
 /// Arguments of `claude.hooks`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, remote = "Self")]
 pub struct ProviderHooksRequest {
     pub provider: HookProvider,
     pub request: ClaudeHooksRequest,
 }
+
+/// The derived struct deserializers also take a positional array; these
+/// arguments are named fields of a JSON object only, outside and in
+/// `request`.
+macro_rules! object_only {
+    ($($request:ident),*) => {$(
+        impl<'de> Deserialize<'de> for $request {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                use serde::de::Error;
+                let value = Value::deserialize(deserializer)?;
+                if !value.is_object() {
+                    return Err(D::Error::custom(concat!(
+                        stringify!($request),
+                        " must be a JSON object"
+                    )));
+                }
+                Self::deserialize(value).map_err(D::Error::custom)
+            }
+        }
+
+        impl Serialize for $request {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                Self::serialize(self, serializer)
+            }
+        }
+    )*};
+}
+object_only!(
+    ClaudeHooksRequest,
+    ProviderHooksStatusRequest,
+    ProviderHooksRequest
+);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
