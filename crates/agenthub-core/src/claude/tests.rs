@@ -595,9 +595,10 @@ fn plan_waiting_for_approval_needs_a_reply_until_its_result() {
     // A permission notice for the plan claims the transcript's category.
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.pending_question("prompt").map(|q| q.kind.as_str()),
-        Some("reply_needed")
+        context.permission_target("prompt", None),
+        ClaudePermissionTarget::Question(event)
     );
+    let arrived = Some(context.stream.record_count);
 
     f.append(&f.row(
         "approved",
@@ -608,6 +609,19 @@ fn plan_waiting_for_approval_needs_a_reply_until_its_result() {
     let approved = reader::read(&f.file).unwrap();
     assert!(approved.native_events.is_empty());
     assert!(!approved.has_open_questions);
+    // A notice that arrived before the answer still belongs to the plan; one
+    // that arrived after it waits for the call it is about.
+    let context = notification_context(&f.paths, &f.file).unwrap();
+    assert_eq!(
+        context.permission_target("prompt", arrived),
+        ClaudePermissionTarget::Question(event)
+    );
+    for observed in [None, Some(context.stream.record_count)] {
+        assert_eq!(
+            context.permission_target("prompt", observed),
+            ClaudePermissionTarget::Unknown
+        );
+    }
 
     // Without plan text the session still waits, with a fixed body.
     f.write(&[
@@ -2628,11 +2642,18 @@ fn pending_question_is_the_claim_category_for_its_permission_notice() {
     ask["message"]["stop_reason"] = json!("tool_use");
     f.write(&[request.clone(), ask]);
     let context = notification_context(&f.paths, &f.file).unwrap();
-    let question = context.pending_question("prompt").unwrap();
+    let ClaudePermissionTarget::Question(question) = context.permission_target("prompt", None)
+    else {
+        panic!("the pending question owns the notice");
+    };
     assert_eq!(question.kind, "reply_needed");
     assert!(question.body.contains("Which option?"));
-    assert!(context.pending_question("").is_none());
-    assert!(context.pending_question("other").is_none());
+    for prompt in ["", "other"] {
+        assert_eq!(
+            context.permission_target(prompt, None),
+            ClaudePermissionTarget::Tool
+        );
+    }
 
     // A real tool permission keeps the authorization category.
     let mut call = f.row(
@@ -2648,7 +2669,10 @@ fn pending_question_is_the_claim_category_for_its_permission_notice() {
         json!({"type":"permission_request","sessionId":"native-fixture","request_id":"req","tool_use_id":"bash-call","tool_name":"Bash","description":"Run fixture","timestamp":"2026-09-29T00:00:01Z"}),
     ]);
     let context = notification_context(&f.paths, &f.file).unwrap();
-    assert!(context.pending_question("prompt").is_none());
+    assert_eq!(
+        context.permission_target("prompt", None),
+        ClaudePermissionTarget::Tool
+    );
 }
 
 #[test]

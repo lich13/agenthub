@@ -213,6 +213,7 @@ struct Parsed {
     native_events: Vec<crate::native_probe::NativeTurnEvent>,
     prompts: HashMap<String, ClaudePrompt>,
     current_turn: Option<String>,
+    turn_calls: Vec<ClaudeToolCall>,
     record_count: u64,
     settled_count: u64,
 }
@@ -803,6 +804,37 @@ pub struct ClaudePrompt {
     pub last_activity_ms: Option<i64>,
     pub last_api_error_position: Option<u64>,
 }
+/// A tool call of the current turn, in the order the transcript records
+/// them. Kept after its answer so a permission notification read late can
+/// still tell which call it was about.
+#[derive(Debug, Clone)]
+pub(crate) struct ClaudeToolCall {
+    call_id: String,
+    /// Records up to and including its result or permission response.
+    settled: Option<u64>,
+    /// The plan or questions of an ExitPlanMode or AskUserQuestion call.
+    question: Option<crate::native_probe::NativeTurnEvent>,
+}
+impl ClaudeToolCall {
+    /// Approximate cache weight, in bytes.
+    fn weight(&self) -> usize {
+        64 + self.call_id.capacity()
+            + self
+                .question
+                .as_ref()
+                .map_or(0, |q| 160 + q.turn_id.capacity() + q.body.capacity())
+    }
+}
+/// The call a permission notification is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudePermissionTarget<'a> {
+    /// A plan or question call: the event whose category and text it takes.
+    Question(&'a crate::native_probe::NativeTurnEvent),
+    /// Any other tool call, or a prompt whose calls are no longer read.
+    Tool,
+    /// The transcript does not show the call yet.
+    Unknown,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaudeNotificationState {
     Current,
@@ -816,6 +848,7 @@ pub struct ClaudeNotificationContext {
     pub path: PathBuf,
     pub project: String,
     pub current_turn: Option<String>,
+    pub(crate) turn_calls: Vec<ClaudeToolCall>,
     /// Verified native owner still reports delegated agents or workflows.
     pub native_busy: bool,
 }
@@ -826,30 +859,43 @@ impl ClaudeNotificationContext {
     pub fn completion_deferred(&self, turn_id: &str) -> bool {
         self.native_busy && self.current_turn.as_deref() == Some(turn_id)
     }
-    /// The prompt's pending request is a native question, so a permission
-    /// notification for it must claim the same category as the transcript.
-    pub fn pending_question(
+    /// The call a permission notification of the prompt is about, among the
+    /// calls still waiting for the user when it arrived, answered since or
+    /// not. `observed_records` is the transcript's length then; a call
+    /// settled within it no longer waited. A waiting plan or question owns
+    /// the notification, which then shares its claim with the
+    /// PermissionRequest and with polling; any other waiting tool keeps the
+    /// permission category.
+    pub fn permission_target(
         &self,
         prompt_id: &str,
-    ) -> Option<&crate::native_probe::NativeTurnEvent> {
-        if prompt_id.is_empty() {
-            return None;
-        }
-        let mut question = None;
-        let mut permission = false;
-        for event in self
-            .stream
-            .events
-            .iter()
-            .filter(|event| event.prompt_id.as_deref() == Some(prompt_id))
+        observed_records: Option<u64>,
+    ) -> ClaudePermissionTarget<'_> {
+        use ClaudePermissionTarget::*;
+        let Some(prompt) = self.prompts.get(prompt_id).filter(|p| !p.ambiguous) else {
+            return Tool;
+        };
+        // Calls are kept for the current turn only, and an explicit
+        // permission request in the transcript names its own tool call.
+        if self.current_turn.as_ref() != Some(&prompt.turn_id)
+            || self.stream.events.iter().any(|event| {
+                event.prompt_id.as_deref() == Some(prompt_id)
+                    && crate::native_probe::event_category(event) == "authorization"
+            })
         {
-            match crate::native_probe::event_category(event) {
-                "reply_needed" => question = question.or(Some(event)),
-                "authorization" => permission = true,
-                _ => {}
+            return Tool;
+        }
+        let mut target = Unknown;
+        for call in self.turn_calls.iter().filter(|call| {
+            call.settled
+                .is_none_or(|settled| observed_records.is_some_and(|n| settled > n))
+        }) {
+            match &call.question {
+                Some(question) => return Question(question),
+                None => target = Tool,
             }
         }
-        question.filter(|_| !permission)
+        target
     }
 
     /// A hook is terminal evidence for its own prompt, not for the whole process.
@@ -962,6 +1008,7 @@ pub fn notification_context(paths: &ClaudePaths, path: &Path) -> Result<ClaudeNo
         stream,
         prompts: parsed.prompts.clone(),
         current_turn: parsed.current_turn.clone(),
+        turn_calls: parsed.turn_calls.clone(),
         native_busy,
         path: path.into(),
         project: Path::new(&parsed.cwd)

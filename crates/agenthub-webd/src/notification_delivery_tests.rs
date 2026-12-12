@@ -2265,3 +2265,181 @@ async fn transient_rollout_permission_error_keeps_codex_source_pending_until_res
     assert_eq!(fixture.status(NotificationChannel::Bark, &key), "sent");
     assert_eq!(fixture.bark.count(), 2);
 }
+
+/// Retries every Claude hook notification that still waits for its transcript.
+async fn retry_claude_hooks(fixture: &Fixture) {
+    fixture
+        .connection()
+        .execute(
+            "UPDATE probe_notification_deliveries SET next_ms=0 WHERE status='pending'",
+            [],
+        )
+        .unwrap();
+    retry_pending(&fixture.config, &fixture.db).await.unwrap();
+}
+
+#[tokio::test]
+async fn plan_notice_and_permission_request_send_once_in_either_order_and_tools_keep_authorization()
+{
+    let fixture = Fixture::new().await;
+    let claude_root = fixture.root.join("claude");
+    let _env_guard =
+        crate::api::test_support::AsyncEnvGuard::set_many(&[("CLAUDE_CONFIG_DIR", &claude_root)])
+            .await;
+    let projects = agenthub_core::claude::ClaudePaths::default_for_user()
+        .unwrap()
+        .projects;
+    fs::create_dir_all(projects.join("fixture")).unwrap();
+    let load = || Ok(fixture.config.clone());
+    let append = |path: &PathBuf, session: &str, mut record: Value| {
+        record.as_object_mut().unwrap().extend(
+            json!({"sessionId":session,"version":"2.1.322","cwd":"/fixture/project","timestamp":jiff::Timestamp::now().to_string()})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{record}").unwrap();
+    };
+    let prompt = |id: &str| json!({"type":"user","uuid":"request","parentUuid":null,"promptId":id,"message":{"role":"user","content":"Fixture request"}});
+    let plan = || json!({"plan":"Fixture plan\nShip the change"});
+    let call = |id: &str, name: &str, input: Value| json!({"type":"assistant","uuid":id,"parentUuid":"request","message":{"role":"assistant","content":[{"type":"tool_use","id":id,"name":name,"input":input}],"stop_reason":"tool_use"}});
+    let answer = |id: &str| json!({"type":"user","uuid":format!("{id}-result"),"parentUuid":id,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"Fixture answer"}]}});
+    let hook = |session: &str, path: &PathBuf, prompt: &str, mut value: Value| {
+        value.as_object_mut().unwrap().extend(
+            json!({"session_id":session,"prompt_id":prompt,"transcript_path":path})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        crate::claude_hook::parse(&value).unwrap().unwrap()
+    };
+    let request = || json!({"hook_event_name":"PermissionRequest","tool_name":"ExitPlanMode","tool_input":plan()});
+    let notice = || json!({"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Fixture permission notice"});
+    let sent = |index: usize, status: &str, text: &str| {
+        let body = &fixture.bark.requests()[index].body;
+        assert!(body["title"].as_str().unwrap().contains(status), "{body}");
+        assert!(body["body"].as_str().unwrap().contains(text), "{body}");
+    };
+
+    // The PermissionRequest is sent first. Its notice arrives before the
+    // transcript shows the plan call and is read again only after the user
+    // answered the plan; it still belongs to the plan.
+    let (session, path) = (
+        "00000000-0000-4000-8000-000000000041",
+        projects.join("fixture/request-first.jsonl"),
+    );
+    append(&path, session, prompt("prompt-a"));
+    claude_hook(
+        &load,
+        &fixture.db,
+        hook(session, &path, "prompt-a", request()),
+        REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.bark.count(), 1);
+    sent(0, "需要回复", "Fixture plan");
+    claude_hook(
+        &load,
+        &fixture.db,
+        hook(session, &path, "prompt-a", notice()),
+        REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    append(&path, session, call("plan-a", "ExitPlanMode", plan()));
+    append(&path, session, answer("plan-a"));
+    retry_claude_hooks(&fixture).await;
+    assert_eq!(fixture.bark.count(), 1);
+
+    // The notice comes first while the plan waits and carries the plan; the
+    // PermissionRequest of the same call sends nothing more.
+    let (session, path) = (
+        "00000000-0000-4000-8000-000000000042",
+        projects.join("fixture/notice-first.jsonl"),
+    );
+    append(&path, session, prompt("prompt-b"));
+    append(&path, session, call("plan-b", "ExitPlanMode", plan()));
+    claude_hook(
+        &load,
+        &fixture.db,
+        hook(session, &path, "prompt-b", notice()),
+        REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.bark.count(), 2);
+    sent(1, "需要回复", "Fixture plan");
+    claude_hook(
+        &load,
+        &fixture.db,
+        hook(session, &path, "prompt-b", request()),
+        REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.bark.count(), 2);
+
+    // After the plan was answered, a tool asking for permission in the same
+    // prompt keeps a permission notice of its own, also when the notice
+    // arrives before the transcript shows that call.
+    let (session, path) = (
+        "00000000-0000-4000-8000-000000000043",
+        projects.join("fixture/tool-after-plan.jsonl"),
+    );
+    append(&path, session, prompt("prompt-c"));
+    append(&path, session, call("plan-c", "ExitPlanMode", plan()));
+    claude_hook(
+        &load,
+        &fixture.db,
+        hook(session, &path, "prompt-c", request()),
+        REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.bark.count(), 3);
+    append(&path, session, answer("plan-c"));
+    claude_hook(
+        &load,
+        &fixture.db,
+        hook(session, &path, "prompt-c", notice()),
+        REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.bark.count(), 3);
+    append(
+        &path,
+        session,
+        call("bash-c", "Bash", json!({"command":"true"})),
+    );
+    retry_claude_hooks(&fixture).await;
+    assert_eq!(fixture.bark.count(), 4);
+    sent(3, "需要授权", "Fixture permission notice");
+
+    // A notice whose call never shows up still reports the permission on
+    // its last attempt.
+    let (session, path) = (
+        "00000000-0000-4000-8000-000000000044",
+        projects.join("fixture/unread-call.jsonl"),
+    );
+    append(&path, session, prompt("prompt-d"));
+    claude_hook(
+        &load,
+        &fixture.db,
+        hook(session, &path, "prompt-d", notice()),
+        REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    retry_claude_hooks(&fixture).await;
+    assert_eq!(fixture.bark.count(), 4);
+    retry_claude_hooks(&fixture).await;
+    assert_eq!(fixture.bark.count(), 5);
+    sent(4, "需要授权", "Fixture permission notice");
+}
