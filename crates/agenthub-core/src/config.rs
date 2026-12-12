@@ -131,6 +131,16 @@ pub struct ProbeNotificationsConfig {
     pub notify_dsh_reply_needed: bool,
     #[serde(default)]
     pub notify_dsh_authorization: bool,
+    #[serde(default)]
+    pub notify_pi: bool,
+    #[serde(default)]
+    pub notify_pi_completion: bool,
+    #[serde(default)]
+    pub notify_pi_failure: bool,
+    #[serde(default)]
+    pub notify_pi_reply_needed: bool,
+    #[serde(default)]
+    pub notify_pi_authorization: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -224,6 +234,11 @@ pub struct ProbeNotificationsConfigPatch {
     pub notify_dsh_failure: Option<bool>,
     pub notify_dsh_reply_needed: Option<bool>,
     pub notify_dsh_authorization: Option<bool>,
+    pub notify_pi: Option<bool>,
+    pub notify_pi_completion: Option<bool>,
+    pub notify_pi_failure: Option<bool>,
+    pub notify_pi_reply_needed: Option<bool>,
+    pub notify_pi_authorization: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -331,6 +346,11 @@ impl Default for ProbeNotificationsConfig {
             notify_dsh_failure: false,
             notify_dsh_reply_needed: false,
             notify_dsh_authorization: false,
+            notify_pi: false,
+            notify_pi_completion: false,
+            notify_pi_failure: false,
+            notify_pi_reply_needed: false,
+            notify_pi_authorization: false,
         }
     }
 }
@@ -913,6 +933,27 @@ pub fn patch_probe_config_toml(text: &str, patch: &ProbeConfigFilePatch) -> Resu
                 "probe.notifications",
                 "notify_dsh_authorization",
                 notifications.notify_dsh_authorization,
+            )?;
+            editor.set_bool("probe.notifications", "notify_pi", notifications.notify_pi)?;
+            editor.set_bool(
+                "probe.notifications",
+                "notify_pi_completion",
+                notifications.notify_pi_completion,
+            )?;
+            editor.set_bool(
+                "probe.notifications",
+                "notify_pi_failure",
+                notifications.notify_pi_failure,
+            )?;
+            editor.set_bool(
+                "probe.notifications",
+                "notify_pi_reply_needed",
+                notifications.notify_pi_reply_needed,
+            )?;
+            editor.set_bool(
+                "probe.notifications",
+                "notify_pi_authorization",
+                notifications.notify_pi_authorization,
             )?;
             editor.set_bool("probe.notifications", "enabled", notifications.enabled)?;
             editor.set_string(

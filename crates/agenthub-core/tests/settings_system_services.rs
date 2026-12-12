@@ -31,6 +31,7 @@ fn linux_capabilities_expose_api_and_maintenance_features() {
     assert!(capabilities.systemd);
     assert!(capabilities.antigravity_notifications);
     assert!(!capabilities.dsh_notifications);
+    assert!(capabilities.pi_notifications);
     assert!(capabilities.linux_update_job);
     assert!(capabilities.prune_backups);
 }
@@ -50,6 +51,7 @@ fn macos_capabilities_keep_shared_core_but_disable_linux_maintenance_features() 
     assert!(!capabilities.systemd);
     assert!(capabilities.antigravity_notifications);
     assert!(capabilities.dsh_notifications);
+    assert!(capabilities.pi_notifications);
     assert!(!capabilities.linux_update_job);
     assert!(!capabilities.prune_backups);
 }
@@ -339,6 +341,11 @@ fn local_notification_switches_default_off_and_round_trip_through_settings_and_t
         "notify_dsh_failure",
         "notify_dsh_reply_needed",
         "notify_dsh_authorization",
+        "notify_pi",
+        "notify_pi_completion",
+        "notify_pi_failure",
+        "notify_pi_reply_needed",
+        "notify_pi_authorization",
     ];
     let mut values = serde_json::Map::new();
     for field in fields {

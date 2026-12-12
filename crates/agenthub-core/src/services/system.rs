@@ -63,6 +63,7 @@ impl FromStr for HostSurface {
 pub enum Capability {
     AntigravityNotifications,
     DshNotifications,
+    PiNotifications,
     GrokbotSessions,
     GrokbotNotifications,
     Systemd,
@@ -75,6 +76,7 @@ impl Capability {
         &[
             Self::AntigravityNotifications,
             Self::DshNotifications,
+            Self::PiNotifications,
             Self::GrokbotSessions,
             Self::GrokbotNotifications,
             Self::Systemd,
@@ -86,6 +88,7 @@ impl Capability {
         match self {
             Self::AntigravityNotifications => "antigravity_notifications",
             Self::DshNotifications => "dsh_notifications",
+            Self::PiNotifications => "pi_notifications",
             Self::GrokbotSessions => "grokbot_sessions",
             Self::GrokbotNotifications => "grokbot_notifications",
             Self::Systemd => "systemd",
@@ -95,7 +98,7 @@ impl Capability {
     }
     pub fn is_supported_on_surface(self, surface: HostSurface) -> bool {
         match self {
-            Self::AntigravityNotifications => true,
+            Self::AntigravityNotifications | Self::PiNotifications => true,
             Self::Systemd | Self::LinuxUpdateJob | Self::PruneBackups => {
                 surface == HostSurface::LinuxServerApi
             }
@@ -142,6 +145,8 @@ pub struct SystemCapabilities {
     #[serde(default)]
     pub pi_sessions: bool,
     #[serde(default)]
+    pub pi_notifications: bool,
+    #[serde(default)]
     pub thread_archive_actions: bool,
     pub systemd: bool,
     pub linux_update_job: bool,
@@ -186,6 +191,7 @@ pub fn system_capabilities_for_surface(host_surface: HostSurface) -> SystemCapab
             .is_supported_on_surface(host_surface),
         dsh_sessions: true,
         pi_sessions: true,
+        pi_notifications: Capability::PiNotifications.is_supported_on_surface(host_surface),
         thread_archive_actions: true,
         systemd: Capability::Systemd.is_supported_on_surface(host_surface),
         linux_update_job: Capability::LinuxUpdateJob.is_supported_on_surface(host_surface),

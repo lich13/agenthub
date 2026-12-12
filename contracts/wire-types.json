@@ -2583,6 +2583,41 @@
               "serde (default)"
             ],
             "type": "bool"
+          },
+          {
+            "name": "notify_pi",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "notify_pi_completion",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "notify_pi_failure",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "notify_pi_reply_needed",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "notify_pi_authorization",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
           }
         ],
         "kind": "struct",
@@ -2746,6 +2781,31 @@
           },
           {
             "name": "notify_dsh_authorization",
+            "serde": [],
+            "type": "Option < bool >"
+          },
+          {
+            "name": "notify_pi",
+            "serde": [],
+            "type": "Option < bool >"
+          },
+          {
+            "name": "notify_pi_completion",
+            "serde": [],
+            "type": "Option < bool >"
+          },
+          {
+            "name": "notify_pi_failure",
+            "serde": [],
+            "type": "Option < bool >"
+          },
+          {
+            "name": "notify_pi_reply_needed",
+            "serde": [],
+            "type": "Option < bool >"
+          },
+          {
+            "name": "notify_pi_authorization",
             "serde": [],
             "type": "Option < bool >"
           }
@@ -7029,6 +7089,41 @@
             "name": "notify_dsh_authorization",
             "serde": [],
             "type": "bool"
+          },
+          {
+            "name": "notify_pi",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "notify_pi_completion",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "notify_pi_failure",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "notify_pi_reply_needed",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "notify_pi_authorization",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
           }
         ],
         "kind": "struct",
@@ -7215,6 +7310,11 @@
           },
           {
             "fields": [],
+            "name": "PiNotifications",
+            "serde": []
+          },
+          {
+            "fields": [],
             "name": "GrokbotSessions",
             "serde": []
           },
@@ -7383,6 +7483,13 @@
           },
           {
             "name": "pi_sessions",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "pi_notifications",
             "serde": [
               "serde (default)"
             ],

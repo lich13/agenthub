@@ -111,6 +111,16 @@ pub struct ProbeNotificationsSettingsView {
     pub notify_dsh_failure: bool,
     pub notify_dsh_reply_needed: bool,
     pub notify_dsh_authorization: bool,
+    #[serde(default)]
+    pub notify_pi: bool,
+    #[serde(default)]
+    pub notify_pi_completion: bool,
+    #[serde(default)]
+    pub notify_pi_failure: bool,
+    #[serde(default)]
+    pub notify_pi_reply_needed: bool,
+    #[serde(default)]
+    pub notify_pi_authorization: bool,
 }
 
 fn default_true() -> bool {
@@ -176,6 +186,11 @@ pub fn probe_notifications_settings_view(
         notify_dsh_failure: notifications.notify_dsh_failure,
         notify_dsh_reply_needed: notifications.notify_dsh_reply_needed,
         notify_dsh_authorization: notifications.notify_dsh_authorization,
+        notify_pi: notifications.notify_pi,
+        notify_pi_completion: notifications.notify_pi_completion,
+        notify_pi_failure: notifications.notify_pi_failure,
+        notify_pi_reply_needed: notifications.notify_pi_reply_needed,
+        notify_pi_authorization: notifications.notify_pi_authorization,
     }
 }
 
@@ -235,6 +250,11 @@ pub fn merge_probe_notification_patch(
             notify_dsh_failure,
             notify_dsh_reply_needed,
             notify_dsh_authorization,
+            notify_pi,
+            notify_pi_completion,
+            notify_pi_failure,
+            notify_pi_reply_needed,
+            notify_pi_authorization,
         ]
     );
 }
