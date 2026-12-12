@@ -388,6 +388,7 @@ impl PanelDb {
             NativeProvider::Claude,
             NativeProvider::Antigravity,
             NativeProvider::Dsh,
+            NativeProvider::Pi,
         ] {
             if provider.enabled(before) == provider.enabled(after) {
                 continue;
@@ -725,6 +726,7 @@ impl PanelDb {
             NativeProvider::Claude,
             NativeProvider::Antigravity,
             NativeProvider::Dsh,
+            NativeProvider::Pi,
         ] {
             if provider.local_only() && !cfg!(target_os = "macos") {
                 continue;
@@ -870,7 +872,8 @@ impl PanelDb {
             SessionProvider::Grokbot => NativeProvider::GrokBot,
             SessionProvider::Antigravity => NativeProvider::Antigravity,
             SessionProvider::Dsh => NativeProvider::Dsh,
-            SessionProvider::Codex | SessionProvider::Pi => return Ok(0),
+            SessionProvider::Pi => NativeProvider::Pi,
+            SessionProvider::Codex => return Ok(0),
         };
         let mut keys = Vec::new();
         for item in &result.items {
@@ -1077,6 +1080,7 @@ mod tests {
             NativeProvider::Antigravity,
             NativeProvider::Dsh,
             NativeProvider::GrokBot,
+            NativeProvider::Pi,
         ] {
             let root = std::env::temp_dir()
                 .join(format!("agenthub-native-enable-{}", uuid::Uuid::new_v4()));
@@ -1095,6 +1099,8 @@ mod tests {
             config.probe.notifications.notify_dsh_completion = true;
             config.probe.notifications.notify_antigravity_completion = true;
             config.probe.notifications.notify_grokbot = true;
+            config.probe.notifications.notify_pi = true;
+            config.probe.notifications.notify_pi_completion = true;
             std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
             let save = |enabled| {
                 apply_probe_settings_save_plan(
@@ -1398,6 +1404,7 @@ mod tests {
             NativeProvider::Claude,
             NativeProvider::Antigravity,
             NativeProvider::Dsh,
+            NativeProvider::Pi,
         ]
         .into_iter()
         .filter(|p| !p.local_only() || cfg!(target_os = "macos"))
@@ -2071,6 +2078,11 @@ mod local_provider_tests {
         n.notify_dsh_failure = true;
         n.notify_dsh_reply_needed = true;
         n.notify_dsh_authorization = true;
+        n.notify_pi = true;
+        n.notify_pi_completion = true;
+        n.notify_pi_failure = true;
+        n.notify_pi_reply_needed = true;
+        n.notify_pi_authorization = true;
         c
     }
     fn scan(provider: NativeProvider, kind: &str, request: &str) -> NativeScan {
@@ -2222,7 +2234,11 @@ mod local_provider_tests {
 
     #[test]
     fn pending_baseline_restart_and_reenable_preserve_dedupe_without_losing_same_step_completion() {
-        for provider in [NativeProvider::Antigravity, NativeProvider::Dsh] {
+        for provider in [
+            NativeProvider::Antigravity,
+            NativeProvider::Dsh,
+            NativeProvider::Pi,
+        ] {
             let mut c = config();
             let db = PanelDb::open_with_secret_box(
                 ":memory:",
@@ -2324,7 +2340,11 @@ mod local_provider_tests {
     }
     #[test]
     fn disabled_categories_do_not_replay_existing_waits_when_enabled() {
-        for provider in [NativeProvider::Antigravity, NativeProvider::Dsh] {
+        for provider in [
+            NativeProvider::Antigravity,
+            NativeProvider::Dsh,
+            NativeProvider::Pi,
+        ] {
             let mut c = config();
             let db = PanelDb::open_with_secret_box(
                 ":memory:",
@@ -2341,6 +2361,7 @@ mod local_provider_tests {
             .unwrap();
             c.probe.notifications.notify_antigravity_reply_needed = false;
             c.probe.notifications.notify_dsh_reply_needed = false;
+            c.probe.notifications.notify_pi_reply_needed = false;
             let waiting = scan(provider, "reply_needed", "request");
             assert_eq!(
                 db.stage_native_notifications_from_config(
@@ -2355,6 +2376,7 @@ mod local_provider_tests {
             );
             c.probe.notifications.notify_antigravity_reply_needed = true;
             c.probe.notifications.notify_dsh_reply_needed = true;
+            c.probe.notifications.notify_pi_reply_needed = true;
             assert_eq!(
                 db.stage_native_notifications_from_config(
                     provider,

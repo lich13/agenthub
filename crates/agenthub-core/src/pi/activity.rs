@@ -94,6 +94,9 @@ pub(crate) struct RegisteredPrompt {
     pub title: Option<String>,
     #[serde(default, deserialize_with = "millis")]
     pub started_at_ms: i64,
+    /// Leaf entry id when the dialog opened; `None` if the extension API hid it.
+    #[serde(default)]
+    pub leaf_id: Option<String>,
 }
 
 impl Registration {

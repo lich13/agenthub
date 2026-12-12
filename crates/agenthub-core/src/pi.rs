@@ -1,6 +1,7 @@
 //! Pi coding agent (`pi`) native sessions: read-only history, occupancy, and
 //! guarded management of `<sessions>/[--<cwd>--/]<timestamp>_<id>.jsonl`.
 pub mod activity;
+pub mod notifications;
 pub mod sessions;
 
 use anyhow::{ensure, Result};

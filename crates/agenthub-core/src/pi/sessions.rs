@@ -469,6 +469,8 @@ struct Fold {
     /// Latest user or assistant message, else the header time.
     updated_ms: Option<i64>,
     message_count: usize,
+    /// Entries in the whole file, the header excluded.
+    record_count: usize,
     has_conversation: bool,
     ends_with_newline: bool,
     tail: Tail,
@@ -621,6 +623,7 @@ fn load(path: &Path) -> Result<(Fold, BranchState)> {
         last_message: walk.last_message,
         updated_ms: index.activity_ms.or(index.header.created_ms),
         message_count: walk.message_count,
+        record_count: index.entries.len(),
         has_conversation: index.has_conversation,
         ends_with_newline: index.ends_with_newline,
         tail: walk.tail,
@@ -1101,20 +1104,11 @@ impl Catalog {
             activity.block_reason("改名")
         };
         let delete_block_reason = activity.block_reason("删除");
-        let title = fold
-            .name
-            .clone()
-            .or_else(|| {
-                fold.first_user_text
-                    .as_deref()
-                    .map(|text| clip_chars(text, 60))
-            })
-            .unwrap_or_else(|| fold.id.clone());
         ProviderSessionSummary {
             storage_size: None,
             id: fold.id.clone(),
             session_key: session.key.clone(),
-            title,
+            title: title(fold),
             workspace_root: crate::workspace_root::resolve_workspace_root(&fold.cwd),
             cwd: fold.cwd.clone(),
             path: session.path.clone(),
@@ -1143,6 +1137,18 @@ impl Catalog {
         summary.storage_size = Some(session_storage::file_size(&self.root, &summary.path));
         summary
     }
+}
+
+/// The session name, else the start of the first user message, else the id.
+fn title(fold: &Fold) -> String {
+    fold.name
+        .clone()
+        .or_else(|| {
+            fold.first_user_text
+                .as_deref()
+                .map(|text| clip_chars(text, 60))
+        })
+        .unwrap_or_else(|| fold.id.clone())
 }
 
 fn modified_millis(path: &Path) -> Option<i64> {
@@ -1243,10 +1249,6 @@ pub fn load_all_events(paths: &PiPaths, key: &str) -> Result<Arc<Vec<ProviderHis
 
 /// Active-branch facts of one session for the notification scanner, cached
 /// until the file changes.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the Pi notification scanner")
-)]
 pub(crate) fn branch_state(paths: &PiPaths, key: &str) -> Result<Arc<BranchState>> {
     let root = session_root(paths)?.with_context(|| format!("未找到 Pi 会话：{key}"))?;
     let path = locate(&root, key)?;
@@ -1271,6 +1273,45 @@ pub(crate) fn branch_state(paths: &PiPaths, key: &str) -> Result<Arc<BranchState
         },
         || load(&path).map(|(_, branch)| branch),
     )
+}
+
+/// One session as the notification scanner sees it, from one catalog read.
+pub(crate) struct NotificationSource {
+    pub key: String,
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    /// Entries in the whole file, the header excluded.
+    pub record_count: usize,
+    pub path: PathBuf,
+    pub modified_ms: Option<i64>,
+    pub activity: SessionActivity,
+}
+
+/// Every session with its occupancy. `fresh` observes processes now;
+/// otherwise a snapshot up to two seconds old may be reused.
+pub(crate) fn notification_sources(
+    paths: &PiPaths,
+    fresh: bool,
+) -> Result<Vec<NotificationSource>> {
+    let Some(catalog) = Catalog::read(paths, fresh)? else {
+        return Ok(Vec::new());
+    };
+    Ok(catalog
+        .sessions
+        .into_iter()
+        .zip(catalog.activities)
+        .map(|(session, activity)| NotificationSource {
+            id: session.fold.id.clone(),
+            title: title(&session.fold),
+            cwd: session.fold.cwd.clone(),
+            record_count: session.fold.record_count,
+            modified_ms: modified_millis(&session.path),
+            key: session.key,
+            path: session.path,
+            activity,
+        })
+        .collect())
 }
 
 /// Occupancy and registration state of every session, by session key.

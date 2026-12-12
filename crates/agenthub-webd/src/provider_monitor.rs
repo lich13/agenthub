@@ -47,6 +47,7 @@ pub(crate) async fn run_with_fresh_loader(
         NativeProvider::Claude,
         NativeProvider::Antigravity,
         NativeProvider::Dsh,
+        NativeProvider::Pi,
     ] {
         if provider.local_only() && !cfg!(target_os = "macos") {
             continue;

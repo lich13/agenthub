@@ -878,6 +878,10 @@ pub fn execute_unified_with_deleted_streams(
                     deleted_streams
                         .push((crate::native_probe::NativeProvider::Grok, scope_deleted_ids));
                 }
+                SCOPE_PI_EMPTY => {
+                    deleted_streams
+                        .push((crate::native_probe::NativeProvider::Pi, scope_deleted_ids));
+                }
                 _ => {}
             }
         }
@@ -1701,7 +1705,13 @@ fn pi_empty_cleanup_deletes_only_previewed_unoccupied_empty_sessions() {
     .unwrap();
     assert_eq!(counts(&done), (1, 0, 0));
     assert_eq!(done.deleted_bytes, bytes);
-    assert!(streams.is_empty());
+    assert_eq!(
+        streams,
+        [(
+            crate::native_probe::NativeProvider::Pi,
+            vec![empty_key.to_owned()]
+        )]
+    );
     assert!(!paths.pi.sessions.join(empty_key).exists());
     assert!(paths.pi.sessions.join(talked_key).exists());
     let _ = fs::remove_dir_all(&tmp);

@@ -412,6 +412,7 @@ pub(crate) async fn native(
                 native_probe::NativeProvider::GrokBot => "Grok Bot",
                 native_probe::NativeProvider::Antigravity => "Antigravity",
                 native_probe::NativeProvider::Dsh => "DSH",
+                native_probe::NativeProvider::Pi => "Pi",
             },
             &delivery.event.kind,
             &delivery.title,
