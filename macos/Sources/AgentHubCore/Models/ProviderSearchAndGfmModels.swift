@@ -510,6 +510,7 @@ public enum SessionProvider: String, Codable, CaseIterable, Sendable, Identifiab
     case grokbot
     case antigravity
     case dsh
+    case pi
 
     public var id: String { rawValue }
 
@@ -521,6 +522,7 @@ public enum SessionProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .grokbot: .grokbot
         case .antigravity: .antigravity
         case .dsh: .dsh
+        case .pi: .pi
         }
     }
 
@@ -532,6 +534,7 @@ public enum SessionProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .grokbot: "Grok Bot"
         case .antigravity: "Antigravity"
         case .dsh: "DeepSeek Harness"
+        case .pi: "Pi"
         }
     }
 
@@ -543,6 +546,7 @@ public enum SessionProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .grokbot: .grokbot
         case .antigravity: .antigravity
         case .dsh: .dsh
+        case .pi: .pi
         case .workspaces, .probe, .ops: nil
         }
     }
@@ -555,7 +559,31 @@ public enum SessionProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .grokbot: .grokbot
         case .antigravity: .antigravity
         case .dsh: .dsh
+        case .pi: .pi
         }
+    }
+
+    /// RPC namespace of the providers served by the generic `Provider*` DTOs (`<prefix>.list`, `<prefix>.detail`, …).
+    public var providerRPCPrefix: String? {
+        switch self {
+        case .antigravity: "antigravity"
+        case .dsh: "dsh"
+        case .grokbot: "grokbot"
+        case .pi: "pi"
+        case .codex, .claudeCode, .grok: nil
+        }
+    }
+
+    public var supportsArchive: Bool {
+        switch self {
+        case .codex, .antigravity, .dsh: true
+        case .claudeCode, .grok, .grokbot, .pi: false
+        }
+    }
+
+    /// Row-key namespace for generic provider rows, looked up by display label; unknown labels keep the DSH namespace.
+    public static func providerRowKeyPrefix(forLabel label: String) -> String {
+        allCases.first(where: { $0.label == label })?.providerRPCPrefix ?? "dsh"
     }
 }
 

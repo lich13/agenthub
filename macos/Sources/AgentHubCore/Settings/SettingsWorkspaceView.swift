@@ -158,7 +158,7 @@ struct MaintenanceOpsView: View {
             // Update Panel
             updatePanelSection
 
-            // Unified 6-Scope Cleanup + Hidden Scan
+            // Unified 7-Scope Cleanup + Hidden Scan
             if store.capabilities.isReady {
                 UnifiedThreadCleanupSection(store: store, isNarrow: isNarrow)
             }
@@ -344,7 +344,7 @@ struct MaintenanceOpsView: View {
     }
 }
 
-// MARK: - Unified 6-Scope Cleanup + Hidden Scan (100-row pagination)
+// MARK: - Unified 7-Scope Cleanup + Hidden Scan (100-row pagination)
 
 struct UnifiedThreadCleanupSection: View {
     @Environment(\.agentHubPalette) private var palette
@@ -358,6 +358,7 @@ struct UnifiedThreadCleanupSection: View {
         ("dsh_archived", "DeepSeek Harness", "已归档线程", "DeepSeek Harness 已归档线程", .dsh, .dsh),
         ("claude_empty", "Claude Code", "空残余会话", "Claude Code 空残余会话", .claude, .claude),
         ("grok_empty", "Grok Build", "空残余会话", "Grok Build 空残余会话", .grok, .grok),
+        ("pi_empty", "Pi", "空残余会话", "Pi 空残余会话", .pi, .pi),
     ]
 
     @State private var plan: UnifiedCleanupPlan?

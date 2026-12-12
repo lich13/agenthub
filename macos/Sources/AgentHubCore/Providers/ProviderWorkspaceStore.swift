@@ -241,7 +241,7 @@ final class ProviderWorkspaceStore: ObservableObject {
     }
 
     var supportsArchive: Bool {
-        provider == .codex || provider == .antigravity || provider == .dsh
+        provider.supportsArchive
     }
 
     var activeSelectionPartition: SessionSelectionPartition {
@@ -317,7 +317,8 @@ final class ProviderWorkspaceStore: ObservableObject {
         switch provider {
         case .antigravity: return !store.capabilities.antigravitySessions
         case .dsh: return !store.capabilities.dshSessions
-        default: return false
+        case .pi: return !store.capabilities.piSessions
+        case .codex, .claudeCode, .grok, .grokbot: return false
         }
     }
 
@@ -400,7 +401,7 @@ final class ProviderWorkspaceStore: ObservableObject {
         guard isCurrent() else { return }
         do {
             switch provider {
-            case .codex, .claudeCode, .grok, .antigravity, .dsh:
+            case .codex, .claudeCode, .grok, .antigravity, .dsh, .pi:
                 if isRemoteProviderUnsupported {
                     if !activeItems.isEmpty { activeItems = [] }
                     if !archivedItems.isEmpty { archivedItems = [] }
@@ -461,7 +462,8 @@ final class ProviderWorkspaceStore: ObservableObject {
             switch provider {
             case .antigravity: return store.capabilities.antigravitySessions
             case .dsh: return store.capabilities.dshSessions
-            default: return true
+            case .pi: return store.capabilities.piSessions
+            case .codex, .claudeCode, .grok, .grokbot: return true
             }
         }
         return true
@@ -507,17 +509,30 @@ final class ProviderWorkspaceStore: ObservableObject {
                 args: GrokListArgs(q: qArg, limit: limit)
             )
             return rows.map(mapGrokSummaryStatic)
-        case .antigravity, .dsh:
-            let prefix = (provider == .antigravity) ? "antigravity" : "dsh"
-            struct ProviderListArgs: Encodable { let q: String?; let archived: Bool; let limit: Int }
+        case .antigravity, .dsh, .pi:
+            if archived && !provider.supportsArchive { return [] }
+            let cmd = try providerCommand(provider, "list")
+            struct ProviderListArgs: Encodable { let q: String?; let archived: Bool?; let limit: Int }
             let rows: [ProviderSessionSummary] = try await store.rpc(
-                "\(prefix).list",
-                args: RPCRequestEnvelope(request: ProviderListArgs(q: qArg, archived: archived, limit: limit))
+                cmd,
+                args: RPCRequestEnvelope(request: ProviderListArgs(
+                    q: qArg,
+                    archived: provider.supportsArchive ? archived : nil,
+                    limit: limit
+                ))
             )
             return rows.map(mapProviderSummaryStatic)
         case .grokbot:
             return []
         }
+    }
+
+    /// `<prefix>.<action>` for the generic `Provider*` DTO family; other providers have no such command.
+    static func providerCommand(_ provider: SessionProvider, _ action: String) throws -> String {
+        guard let prefix = provider.providerRPCPrefix else {
+            throw AgentHubFFIError("\(provider.label) 不支持该操作")
+        }
+        return "\(prefix).\(action)"
     }
 
     static func sendBulkPreview(
@@ -576,7 +591,7 @@ final class ProviderWorkspaceStore: ObservableObject {
         case .codex: store.capabilities.threadSubagents
         case .claudeCode: store.capabilities.claudeSubagents
         case .antigravity: store.capabilities.antigravitySubagents
-        default: false
+        case .grok, .grokbot, .dsh, .pi: false
         }
     }
 
@@ -786,8 +801,8 @@ final class ProviderWorkspaceStore: ObservableObject {
                     signature: candidateSig
                 )
 
-            case .antigravity, .dsh, .grokbot:
-                let cmd = provider == .antigravity ? "antigravity.detail" : (provider == .dsh ? "dsh.detail" : "grokbot.detail")
+            case .antigravity, .dsh, .grokbot, .pi:
+                let cmd = try Self.providerCommand(provider, "detail")
                 let detail: ProviderSessionDetail = try await store.rpc(
                     cmd,
                     args: RPCRequestEnvelope(request: ProviderDetailRequest(sessionKey: item.sessionKey, limit: 160)),
@@ -1074,9 +1089,9 @@ final class ProviderWorkspaceStore: ObservableObject {
                 rows = nextRows
                 return !page.events.isEmpty && slot.beforeCursor != cursor
 
-            case .antigravity, .dsh, .grokbot:
+            case .antigravity, .dsh, .grokbot, .pi:
                 let reqLimit = limitOverride ?? 160
-                let cmd = provider == .antigravity ? "antigravity.detail" : (provider == .dsh ? "dsh.detail" : "grokbot.detail")
+                let cmd = try Self.providerCommand(provider, "detail")
                 let page: ProviderSessionDetail = try await store.rpc(
                     cmd,
                     args: RPCRequestEnvelope(request: ProviderDetailRequest(sessionKey: item.sessionKey, limit: reqLimit, before: cursor)),
@@ -1151,8 +1166,8 @@ final class ProviderWorkspaceStore: ObservableObject {
         case .grok:
             struct Args: Encodable { let id: String; let title: String }
             let _: GrokSessionSummary = try await store.rpc("grok.rename", args: Args(id: sessionKey, title: newTitle))
-        case .antigravity, .dsh:
-            let cmd = provider == .antigravity ? "antigravity.rename" : "dsh.rename"
+        case .antigravity, .dsh, .pi:
+            let cmd = try providerCommand(provider, "rename")
             struct ProviderRenameArgs: Encodable { let sessionKey: String; let title: String }
             let _: ProviderSessionSummary = try await store.rpc(cmd, args: RPCRequestEnvelope(request: ProviderRenameArgs(sessionKey: sessionKey, title: newTitle)))
         case .grokbot:
@@ -1166,15 +1181,17 @@ final class ProviderWorkspaceStore: ObservableObject {
         sessionKey: String,
         currentlyArchived: Bool
     ) async throws {
+        guard provider.supportsArchive else {
+            throw AgentHubFFIError("\(provider.label) 不支持归档")
+        }
         if provider == .codex {
             struct Args: Encodable { let threadId: String }
             let cmd = currentlyArchived ? "threads.restore" : "threads.archive"
             let _: StartedJobResponse = try await store.rpc(cmd, args: Args(threadId: sessionKey))
         } else {
-            let prefix = provider == .antigravity ? "antigravity" : "dsh"
-            let action = currentlyArchived ? "restore" : "archive"
+            let cmd = try providerCommand(provider, currentlyArchived ? "restore" : "archive")
             struct ProviderArchiveArgs: Encodable { let sessionKey: String }
-            let _: ProviderSessionSummary = try await store.rpc("\(prefix).\(action)", args: RPCRequestEnvelope(request: ProviderArchiveArgs(sessionKey: sessionKey)))
+            let _: ProviderSessionSummary = try await store.rpc(cmd, args: RPCRequestEnvelope(request: ProviderArchiveArgs(sessionKey: sessionKey)))
         }
     }
 
@@ -1467,9 +1484,9 @@ final class ProviderWorkspaceStore: ObservableObject {
                 nativeIds: rawPage.nativeIds
             )
 
-        case .antigravity, .dsh, .grokbot:
+        case .antigravity, .dsh, .grokbot, .pi:
             let reqLimit = limitOverride ?? 160
-            let cmd = provider == .antigravity ? "antigravity.detail" : (provider == .dsh ? "dsh.detail" : "grokbot.detail")
+            let cmd = try Self.providerCommand(provider, "detail")
             let page: ProviderSessionDetail = try await store.rpc(
                 cmd,
                 args: RPCRequestEnvelope(request: ProviderDetailRequest(sessionKey: item.sessionKey, limit: reqLimit, before: cursor)),

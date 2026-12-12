@@ -451,7 +451,7 @@ enum ConversationRowBuilder {
         sessionRunning: Bool = false,
         subagentsSupported: Bool = false
     ) -> [ConversationRowItem] {
-        let prefix = providerLabel == "Antigravity" ? "antigravity" : (providerLabel == "Grok Bot" ? "grokbot" : "dsh")
+        let prefix = SessionProvider.providerRowKeyPrefix(forLabel: providerLabel)
         let grouped = ExecutionGroupingEngine.groupProviderEvents(
             events,
             provider: providerLabel,

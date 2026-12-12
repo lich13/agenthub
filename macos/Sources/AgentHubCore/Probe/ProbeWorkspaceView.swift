@@ -7,11 +7,25 @@ private struct PendingHookDialog: Equatable, Sendable {
     let action: String
     let path: String
     let revision: UInt64
+
+    var isPiExtension: Bool { provider == PiExtensionClient.hookKey }
+
+    var title: String {
+        if isPiExtension {
+            return action == "install" ? "安装 \(name) 通知扩展" : "移除 \(name) 通知扩展"
+        }
+        return action == "install" ? "写入 \(name) 通知 Hook" : "移除 \(name) 通知 Hook"
+    }
+
+    var confirmInstallLabel: String {
+        isPiExtension ? "确认安装" : "确认写入"
+    }
 }
 
 private enum HostIntegrationEntryKind: Equatable {
     case codex(hookStatus: String?, actualCount: Int, staleCount: Int, path: String, unavailable: Bool)
     case localProvider(provider: String, installed: Bool, count: Int, path: String, error: String?)
+    case piExtension(installed: Bool, count: Int, path: String, error: String?)
     case remoteReadOnly
     case dshDirect(path: String)
 }
@@ -193,6 +207,28 @@ struct ProbeWorkspaceView: View {
                 )
             )
         }
+
+        if store.capabilities.piExtensionAvailable(target: store.target) {
+            let st = hookStatuses[PiExtensionClient.hookKey]
+            let err = hookErrors[PiExtensionClient.hookKey]
+            let installed = st?.installed ?? false
+            items.append(
+                HostIntegrationEntry(
+                    id: PiExtensionClient.hookKey,
+                    brand: .pi,
+                    name: "Pi",
+                    isReady: installed && err == nil,
+                    hasError: err != nil,
+                    needsRepair: false,
+                    kind: .piExtension(
+                        installed: installed,
+                        count: st?.managedCount ?? 0,
+                        path: st?.configPath ?? (err == nil ? "未返回路径" : "状态不可用"),
+                        error: err
+                    )
+                )
+            )
+        }
         return items
     }
 
@@ -259,7 +295,7 @@ struct ProbeWorkspaceView: View {
 
                 if let dialog = pendingHookDialog {
                     ConfirmDialogOverlay(
-                        title: dialog.action == "install" ? "写入 \(dialog.name) 通知 Hook" : "移除 \(dialog.name) 通知 Hook",
+                        title: dialog.title,
                         busy: hookBusy || jobBusy,
                         onCancel: { pendingHookDialog = nil }
                     ) {
@@ -287,7 +323,7 @@ struct ProbeWorkspaceView: View {
                                 .buttonStyle(DangerButtonStyle(soft: false))
                                 .disabled(hookBusy || jobBusy)
                             } else {
-                                Button("确认写入") {
+                                Button(dialog.confirmInstallLabel) {
                                     let captured = dialog
                                     pendingHookDialog = nil
                                     Task { await executeHookDialog(captured) }
@@ -449,14 +485,7 @@ struct ProbeWorkspaceView: View {
                 )
             }
 
-            let visiblePlatforms = SessionProvider.allCases.filter { p in
-                switch p {
-                case .antigravity: store.capabilities.antigravityNotifications
-                case .grokbot: store.capabilities.grokbotNotifications
-                case .dsh: store.capabilities.dshNotifications
-                default: true
-                }
-            }
+            let visiblePlatforms = store.capabilities.notificationPlatforms
             let platformCols = isNarrow
                 ? (
                     [
@@ -862,87 +891,32 @@ struct ProbeWorkspaceView: View {
             }
 
         case let .localProvider(provider, installed, count, path, hookErr):
-            let writeBtn = Button(installed ? "重新写入 Hook" : "写入通知 Hook") {
-                pendingHookDialog = PendingHookDialog(
-                    provider: provider,
-                    name: entry.name,
-                    action: "install",
-                    path: hookStatuses[provider]?.configPath ?? "",
-                    revision: store.revision
-                )
-            }
-            .buttonStyle(SecondaryButtonStyle())
-            .disabled(hookBusy)
+            managedIntegrationRow(
+                entry,
+                provider: provider,
+                installed: installed,
+                countChip: "\(count) 条托管",
+                canRemove: installed || count > 0,
+                path: path,
+                hookErr: hookErr,
+                writeTitle: installed ? "重新写入 Hook" : "写入通知 Hook",
+                removeTitle: "移除 Hook",
+                isNarrow: isNarrow
+            )
 
-            let removeBtn = Button("移除 Hook") {
-                pendingHookDialog = PendingHookDialog(
-                    provider: provider,
-                    name: entry.name,
-                    action: "remove",
-                    path: hookStatuses[provider]?.configPath ?? "",
-                    revision: store.revision
-                )
-            }
-            .buttonStyle(SecondaryButtonStyle())
-            .disabled(hookBusy || (!installed && count == 0))
-
-            if isNarrow || (hookErr?.isEmpty == false) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        AgentBrandIcon(entry.brand, size: 16)
-                        Text(entry.name)
-                            .font(DesignFonts.body(13, weight: .semibold))
-                            .foregroundStyle(palette.textPrimary.color)
-                        if hookErr != nil {
-                            StatusChip("读取失败", tone: .danger)
-                        } else {
-                            StatusChip(installed ? "已安装" : "未安装", tone: installed ? .success : .warning)
-                        }
-                        StatusChip("\(count) 条托管", tone: .neutral)
-                        Spacer(minLength: 8)
-                        Text(path)
-                            .font(DesignFonts.mono(11))
-                            .foregroundStyle(palette.textMuted.color)
-                            .lineLimit(1)
-                            .help(path)
-                    }
-                    if let hookErr, !hookErr.isEmpty {
-                        Text(hookErr)
-                            .font(DesignFonts.body(12))
-                            .foregroundStyle(palette.errFg.color)
-                    }
-                    FlowButtonRow(spacing: 8, lineSpacing: 8) {
-                        writeBtn
-                        removeBtn
-                    }
-                }
-                .padding(12)
-            } else {
-                HStack(spacing: 8) {
-                    AgentBrandIcon(entry.brand, size: 16)
-                    Text(entry.name)
-                        .font(DesignFonts.body(13, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary.color)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    StatusChip(installed ? "已安装" : "未安装", tone: installed ? .success : .warning)
-                    StatusChip("\(count) 条托管", tone: .neutral)
-                    Text(path)
-                        .font(DesignFonts.mono(11))
-                        .foregroundStyle(palette.textMuted.color)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                        .help(path)
-                    HStack(spacing: 6) {
-                        writeBtn
-                        removeBtn
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-            }
+        case let .piExtension(installed, count, path, hookErr):
+            managedIntegrationRow(
+                entry,
+                provider: PiExtensionClient.hookKey,
+                installed: installed,
+                countChip: nil,
+                canRemove: installed || count > 0,
+                path: path,
+                hookErr: hookErr,
+                writeTitle: installed ? "重新安装扩展" : "安装通知扩展",
+                removeTitle: "移除扩展",
+                isNarrow: isNarrow
+            )
 
         case .remoteReadOnly:
             HStack(spacing: 8) {
@@ -976,6 +950,107 @@ struct ProbeWorkspaceView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
+        }
+    }
+
+    /// Row for an integration this app writes and removes itself: provider Hooks and the Pi extension.
+    @ViewBuilder
+    private func managedIntegrationRow(
+        _ entry: HostIntegrationEntry,
+        provider: String,
+        installed: Bool,
+        countChip: String?,
+        canRemove: Bool,
+        path: String,
+        hookErr: String?,
+        writeTitle: String,
+        removeTitle: String,
+        isNarrow: Bool
+    ) -> some View {
+        let writeBtn = Button(writeTitle) {
+            pendingHookDialog = PendingHookDialog(
+                provider: provider,
+                name: entry.name,
+                action: "install",
+                path: hookStatuses[provider]?.configPath ?? "",
+                revision: store.revision
+            )
+        }
+        .buttonStyle(SecondaryButtonStyle())
+        .disabled(hookBusy)
+
+        let removeBtn = Button(removeTitle) {
+            pendingHookDialog = PendingHookDialog(
+                provider: provider,
+                name: entry.name,
+                action: "remove",
+                path: hookStatuses[provider]?.configPath ?? "",
+                revision: store.revision
+            )
+        }
+        .buttonStyle(SecondaryButtonStyle())
+        .disabled(hookBusy || !canRemove)
+
+        if isNarrow || (hookErr?.isEmpty == false) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    AgentBrandIcon(entry.brand, size: 16)
+                    Text(entry.name)
+                        .font(DesignFonts.body(13, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary.color)
+                    if hookErr != nil {
+                        StatusChip("读取失败", tone: .danger)
+                    } else {
+                        StatusChip(installed ? "已安装" : "未安装", tone: installed ? .success : .warning)
+                    }
+                    if let countChip {
+                        StatusChip(countChip, tone: .neutral)
+                    }
+                    Spacer(minLength: 8)
+                    Text(path)
+                        .font(DesignFonts.mono(11))
+                        .foregroundStyle(palette.textMuted.color)
+                        .lineLimit(1)
+                        .help(path)
+                }
+                if let hookErr, !hookErr.isEmpty {
+                    Text(hookErr)
+                        .font(DesignFonts.body(12))
+                        .foregroundStyle(palette.errFg.color)
+                }
+                FlowButtonRow(spacing: 8, lineSpacing: 8) {
+                    writeBtn
+                    removeBtn
+                }
+            }
+            .padding(12)
+        } else {
+            HStack(spacing: 8) {
+                AgentBrandIcon(entry.brand, size: 16)
+                Text(entry.name)
+                    .font(DesignFonts.body(13, weight: .semibold))
+                    .foregroundStyle(palette.textPrimary.color)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                StatusChip(installed ? "已安装" : "未安装", tone: installed ? .success : .warning)
+                if let countChip {
+                    StatusChip(countChip, tone: .neutral)
+                }
+                Text(path)
+                    .font(DesignFonts.mono(11))
+                    .foregroundStyle(palette.textMuted.color)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    .help(path)
+                HStack(spacing: 6) {
+                    writeBtn
+                    removeBtn
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
         }
     }
 
@@ -1210,10 +1285,19 @@ struct ProbeWorkspaceView: View {
         ]
     }
 
+    private func fetchPiExtensionResult(at rev: UInt64) async -> Result<ClaudeHooksStatus, Error> {
+        do {
+            return .success(try await PiExtensionClient.status(store: store, at: rev))
+        } catch {
+            return .failure(error)
+        }
+    }
+
     private func refreshAll(force: Bool) async {
         let rev = store.revision
         let scope = store.machineScope
         let isLocal = (store.target == .local)
+        let piAvailable = store.capabilities.piExtensionAvailable(target: store.target)
         refreshToken &+= 1
         let token = refreshToken
         let readFence = settingsSync.beginSettingsRead()
@@ -1229,10 +1313,15 @@ struct ProbeWorkspaceView: View {
         async let hooksOutcome: [String: Result<ClaudeHooksStatus, Error>] = isLocal
             ? fetchLocalHookStatuses(at: rev)
             : [:]
+        // The Pi extension lives on the selected machine, so its status is read there, local or remote.
+        async let piOutcome: Result<ClaudeHooksStatus, Error>? = piAvailable
+            ? fetchPiExtensionResult(at: rev)
+            : nil
 
         _ = await statusAndEvents
         let resolvedSettings = await settingsOutcome
         let resolvedHooks = await hooksOutcome
+        let resolvedPi = await piOutcome
         guard store.revision == rev, refreshToken == token else { return }
 
         switch resolvedSettings {
@@ -1256,6 +1345,17 @@ struct ProbeWorkspaceView: View {
         } else {
             hookStatuses.removeAll()
             hookErrors.removeAll()
+        }
+        switch resolvedPi {
+        case let .success(st)?:
+            hookStatuses[PiExtensionClient.hookKey] = st
+            hookErrors.removeValue(forKey: PiExtensionClient.hookKey)
+        case let .failure(error)?:
+            hookStatuses.removeValue(forKey: PiExtensionClient.hookKey)
+            hookErrors[PiExtensionClient.hookKey] = error.localizedDescription
+        case nil:
+            hookStatuses.removeValue(forKey: PiExtensionClient.hookKey)
+            hookErrors.removeValue(forKey: PiExtensionClient.hookKey)
         }
         syncAutoOpenIssues(machineScope: scope)
     }
@@ -1430,19 +1530,25 @@ struct ProbeWorkspaceView: View {
             }
         }
         do {
-            let st: ClaudeHooksStatus = try await store.rpc(
-                "claude.hooks",
-                args: [
-                    "request": .object(["action": .string(dialog.action), "confirmed": .bool(true)]),
-                    "provider": .string(dialog.provider),
-                ],
-                localOnly: true,
-                at: dialog.revision
-            )
+            let st: ClaudeHooksStatus
+            if dialog.isPiExtension {
+                // Unlike the provider Hooks, the Pi extension is written on the selected machine, remote included.
+                st = try await PiExtensionClient.apply(action: dialog.action, store: store, at: dialog.revision)
+            } else {
+                st = try await store.rpc(
+                    "claude.hooks",
+                    args: [
+                        "request": .object(["action": .string(dialog.action), "confirmed": .bool(true)]),
+                        "provider": .string(dialog.provider),
+                    ],
+                    localOnly: true,
+                    at: dialog.revision
+                )
+            }
             guard store.revision == dialog.revision, machineEpoch == epoch else { return }
             hookStatuses[dialog.provider] = st
             hookErrors.removeValue(forKey: dialog.provider)
-            actionMessage = (.success, "\(dialog.name) Hook 已更新")
+            actionMessage = (.success, dialog.isPiExtension ? "\(dialog.name) 扩展已更新" : "\(dialog.name) Hook 已更新")
         } catch {
             guard store.revision == dialog.revision, machineEpoch == epoch else { return }
             actionMessage = (.danger, error.localizedDescription)

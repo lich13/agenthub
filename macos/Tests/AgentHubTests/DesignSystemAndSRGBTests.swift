@@ -79,6 +79,7 @@ final class DesignSystemAndSRGBTests: XCTestCase {
             .grok: ("#171717", "#eee"),
             .antigravity: ("#185abc", "#e8f0fe"),
             .dsh: ("#2442c8", "#ecf0ff"),
+            .pi: ("#7b2cbf", "#f5eefc"),
         ]
         let darkWorkspaceAccents: [WorkspaceId: (a: String, asSoft: String)] = [
             .codex: ("#ececec", "#262626"),
@@ -86,6 +87,7 @@ final class DesignSystemAndSRGBTests: XCTestCase {
             .grok: ("#f8fafc", "#262c37"),
             .antigravity: ("#8ab4f8", "#19263c"),
             .dsh: ("#7d95ff", "#1a2342"),
+            .pi: ("#c9a4ff", "#251b3a"),
         ]
 
         guard ProcessInfo.processInfo.environment["AGENTHUB_RENDER_TESTS"] == "1" else {

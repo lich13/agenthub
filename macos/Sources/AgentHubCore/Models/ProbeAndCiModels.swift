@@ -170,6 +170,12 @@ public struct ProbeSettingsView: Codable, Equatable, Sendable {
         public var notifyDshFailure: Bool
         public var notifyDshReplyNeeded: Bool
         public var notifyDshAuthorization: Bool
+        // Services older than the Pi notification keys omit them; a missing key reads as off.
+        public var notifyPi: Bool?
+        public var notifyPiCompletion: Bool?
+        public var notifyPiFailure: Bool?
+        public var notifyPiReplyNeeded: Bool?
+        public var notifyPiAuthorization: Bool?
 
         enum CodingKeys: String, CodingKey {
             case deviceKeyConfigured = "device_key_configured"
@@ -204,6 +210,11 @@ public struct ProbeSettingsView: Codable, Equatable, Sendable {
             case notifyDshFailure = "notify_dsh_failure"
             case notifyDshReplyNeeded = "notify_dsh_reply_needed"
             case notifyDshAuthorization = "notify_dsh_authorization"
+            case notifyPi = "notify_pi"
+            case notifyPiCompletion = "notify_pi_completion"
+            case notifyPiFailure = "notify_pi_failure"
+            case notifyPiReplyNeeded = "notify_pi_reply_needed"
+            case notifyPiAuthorization = "notify_pi_authorization"
         }
     }
 
@@ -274,6 +285,11 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
     public var notifyDshFailure: Bool
     public var notifyDshReplyNeeded: Bool
     public var notifyDshAuthorization: Bool
+    public var notifyPi: Bool
+    public var notifyPiCompletion: Bool
+    public var notifyPiFailure: Bool
+    public var notifyPiReplyNeeded: Bool
+    public var notifyPiAuthorization: Bool
 
     public var notifyGithubCi: Bool
     public var githubCiRepositories: [String]
@@ -320,6 +336,11 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
             notifyDshFailure: notif.notifyDshFailure,
             notifyDshReplyNeeded: notif.notifyDshReplyNeeded,
             notifyDshAuthorization: notif.notifyDshAuthorization,
+            notifyPi: notif.notifyPi ?? false,
+            notifyPiCompletion: notif.notifyPiCompletion ?? false,
+            notifyPiFailure: notif.notifyPiFailure ?? false,
+            notifyPiReplyNeeded: notif.notifyPiReplyNeeded ?? false,
+            notifyPiAuthorization: notif.notifyPiAuthorization ?? false,
             notifyGithubCi: notif.notifyGithubCi,
             githubCiRepositories: notif.githubCiRepositories,
             githubCiFilterBots: notif.githubCiFilterBots
@@ -330,7 +351,7 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
         switch platform {
         case .codex, .claudeCode, .grok:
             [.completion, .replyNeeded, .failure]
-        case .antigravity, .dsh:
+        case .antigravity, .dsh, .pi:
             [.completion, .replyNeeded, .authorization, .failure]
         case .grokbot:
             []
@@ -347,6 +368,7 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
         case .grokbot: notifyGrokbot
         case .antigravity: notifyAntigravity
         case .dsh: notifyDsh
+        case .pi: notifyPi
         }
     }
 
@@ -391,6 +413,14 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
                 notifyDshReplyNeeded = true
                 notifyDshAuthorization = true
             }
+        case .pi:
+            notifyPi = enabled
+            if enabled && !(notifyPiCompletion || notifyPiFailure || notifyPiReplyNeeded || notifyPiAuthorization) {
+                notifyPiCompletion = true
+                notifyPiFailure = true
+                notifyPiReplyNeeded = true
+                notifyPiAuthorization = true
+            }
         }
     }
 
@@ -413,7 +443,11 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
         case (.dsh, .replyNeeded): notifyDshReplyNeeded
         case (.dsh, .authorization): notifyDshAuthorization
         case (.dsh, .failure): notifyDshFailure
-        default: false
+        case (.pi, .completion): notifyPiCompletion
+        case (.pi, .replyNeeded): notifyPiReplyNeeded
+        case (.pi, .authorization): notifyPiAuthorization
+        case (.pi, .failure): notifyPiFailure
+        case (.codex, .authorization), (.claudeCode, .authorization), (.grok, .authorization), (.grokbot, _): false
         }
     }
 
@@ -440,7 +474,11 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
         case (.dsh, .replyNeeded): notifyDshReplyNeeded = enabled
         case (.dsh, .authorization): notifyDshAuthorization = enabled
         case (.dsh, .failure): notifyDshFailure = enabled
-        default: break
+        case (.pi, .completion): notifyPiCompletion = enabled
+        case (.pi, .replyNeeded): notifyPiReplyNeeded = enabled
+        case (.pi, .authorization): notifyPiAuthorization = enabled
+        case (.pi, .failure): notifyPiFailure = enabled
+        case (.codex, .authorization), (.claudeCode, .authorization), (.grok, .authorization), (.grokbot, _): break
         }
     }
 
@@ -530,6 +568,11 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
                 "notify_dsh_failure": .bool(notifyDshFailure),
                 "notify_dsh_reply_needed": .bool(notifyDshReplyNeeded),
                 "notify_dsh_authorization": .bool(notifyDshAuthorization),
+                "notify_pi": .bool(notifyPi),
+                "notify_pi_completion": .bool(notifyPiCompletion),
+                "notify_pi_failure": .bool(notifyPiFailure),
+                "notify_pi_reply_needed": .bool(notifyPiReplyNeeded),
+                "notify_pi_authorization": .bool(notifyPiAuthorization),
             ]
 
             return [
@@ -600,7 +643,13 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
                 notifyDshFailure == other.notifyDshFailure &&
                 notifyDshReplyNeeded == other.notifyDshReplyNeeded &&
                 notifyDshAuthorization == other.notifyDshAuthorization
-            let providersEqual: Bool = codexEqual && grokEqual && claudeEqual && antigravityEqual && dshEqual
+            let piEqual: Bool =
+                notifyPi == other.notifyPi &&
+                notifyPiCompletion == other.notifyPiCompletion &&
+                notifyPiFailure == other.notifyPiFailure &&
+                notifyPiReplyNeeded == other.notifyPiReplyNeeded &&
+                notifyPiAuthorization == other.notifyPiAuthorization
+            let providersEqual: Bool = codexEqual && grokEqual && claudeEqual && antigravityEqual && dshEqual && piEqual
             return runtimeEqual && limitsEqual && providersEqual
         }
     }
@@ -647,6 +696,11 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
             notifyDshFailure = refreshed.notifyDshFailure
             notifyDshReplyNeeded = refreshed.notifyDshReplyNeeded
             notifyDshAuthorization = refreshed.notifyDshAuthorization
+            notifyPi = refreshed.notifyPi
+            notifyPiCompletion = refreshed.notifyPiCompletion
+            notifyPiFailure = refreshed.notifyPiFailure
+            notifyPiReplyNeeded = refreshed.notifyPiReplyNeeded
+            notifyPiAuthorization = refreshed.notifyPiAuthorization
         }
     }
 }

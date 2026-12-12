@@ -9,6 +9,7 @@ public enum WorkspaceId: String, CaseIterable, Codable, Sendable {
     case grokbot
     case antigravity
     case dsh
+    case pi
     case probe
     case ops
 
@@ -21,6 +22,7 @@ public enum WorkspaceId: String, CaseIterable, Codable, Sendable {
         case .grokbot: "Grok Bot"
         case .antigravity: "Antigravity"
         case .dsh: "DeepSeek Harness"
+        case .pi: "Pi"
         case .probe: "Probe"
         case .ops: "设置"
         }
@@ -34,6 +36,7 @@ public enum AgentBrandId: String, CaseIterable, Codable, Sendable {
     case grokbot
     case antigravity
     case dsh
+    case pi
 }
 
 public enum ThemeMode: String, CaseIterable, Codable, Sendable {
@@ -268,6 +271,10 @@ public struct DesignPalette: Equatable, Sendable {
             AccentPalette(accent: RGBAColor(hex: 0x2442C8), accentSoft: RGBAColor(hex: 0xECF0FF), accentBorder: RGBAColor(hex: 0xB3C2FF))
         case (.dark, .dsh):
             AccentPalette(accent: RGBAColor(hex: 0x7D95FF), accentSoft: RGBAColor(hex: 0x1A2342), accentBorder: RGBAColor(hex: 0x35498C))
+        case (.light, .pi):
+            AccentPalette(accent: RGBAColor(hex: 0x7B2CBF), accentSoft: RGBAColor(hex: 0xF5EEFC), accentBorder: RGBAColor(hex: 0xD3B5F0))
+        case (.dark, .pi):
+            AccentPalette(accent: RGBAColor(hex: 0xC9A4FF), accentSoft: RGBAColor(hex: 0x251B3A), accentBorder: RGBAColor(hex: 0x4D3A7D))
         case (.light, .workspaces), (.light, .probe), (.light, .ops), (.light, .grokbot):
             AccentPalette(accent: RGBAColor(hex: 0x0369A1), accentSoft: RGBAColor(hex: 0xE0F2FE), accentBorder: RGBAColor(hex: 0x7DD3FC))
         case (.dark, .workspaces), (.dark, .probe), (.dark, .ops), (.dark, .grokbot):

@@ -25,14 +25,16 @@
       "claude": { "selected": [228, 232, 239], "accent": [166, 61, 28] },
       "grok": { "selected": [228, 232, 239], "accent": [23, 23, 23] },
       "antigravity": { "selected": [228, 232, 239], "accent": [24, 90, 188] },
-      "dsh": { "selected": [228, 232, 239], "accent": [36, 66, 200] }
+      "dsh": { "selected": [228, 232, 239], "accent": [36, 66, 200] },
+      "pi": { "selected": [228, 232, 239], "accent": [123, 44, 191] }
     },
     "dark": {
       "codex": { "selected": [42, 49, 61], "accent": [236, 236, 236] },
       "claude": { "selected": [42, 49, 61], "accent": [243, 160, 132] },
       "grok": { "selected": [42, 49, 61], "accent": [248, 250, 252] },
       "antigravity": { "selected": [42, 49, 61], "accent": [138, 180, 248] },
-      "dsh": { "selected": [42, 49, 61], "accent": [125, 149, 255] }
+      "dsh": { "selected": [42, 49, 61], "accent": [125, 149, 255] },
+      "pi": { "selected": [42, 49, 61], "accent": [201, 164, 255] }
     }
   }
 }

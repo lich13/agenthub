@@ -596,6 +596,7 @@ final class ProbeAndSettingsConsoleTests: XCTestCase {
             { $0.notifyClaudeReplyNeeded.toggle() },
             { $0.notifyAntigravityAuthorization.toggle() },
             { $0.notifyDshAuthorization.toggle() },
+            { $0.notifyPiAuthorization.toggle() },
         ]
         for mutate in mutations {
             var candidate = base
@@ -658,7 +659,7 @@ final class ProbeAndSettingsConsoleTests: XCTestCase {
                 return Data(#"{"limit":10,"events":[]}"#.utf8)
             case "github.ci.status":
                 return Data(#"{"enabled":true,"refreshing":false,"monitored_repositories":["octocat/AgentHub"],"repositories":[],"runs":[]}"#.utf8)
-            case "claude.hooks", "grok.hooks", "antigravity.hooks":
+            case "claude.hooks", "grok.hooks", "antigravity.hooks", "pi.extensionStatus":
                 return Data(#"{"installed":true,"managedCount":1,"changed":false,"configPath":"~/.config/settings.json"}"#.utf8)
             case "jobs.list":
                 return Data("[]".utf8)
@@ -696,7 +697,8 @@ final class ProbeAndSettingsConsoleTests: XCTestCase {
             return nil
         }
         let collapsedDocHeight = try XCTUnwrap(probeScrollDocumentHeight(in: host))
-        XCTAssertLessThan(collapsedDocHeight, 720.0, "All-collapsed ProbeWorkspaceView content must stay compact (got \(collapsedDocHeight)pt)")
+        // Seven notification platforms fill three rows of the 3-column grid (34pt tile + 6pt spacing per row)
+        XCTAssertLessThan(collapsedDocHeight, 760.0, "All-collapsed ProbeWorkspaceView content must stay compact (got \(collapsedDocHeight)pt)")
 
         let defaultHost = NSHostingView(
             rootView: ProbeWorkspaceView(store: store)

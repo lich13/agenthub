@@ -767,7 +767,7 @@ enum ExecutionGroupingEngine {
         provider: String,
         recordedOnly: Bool = false
     ) -> [ExecutionRenderItem<ProviderHistoryEvent>] {
-        let prefix = provider == "Antigravity" ? "antigravity" : (provider == "Grok Bot" ? "grokbot" : "dsh")
+        let prefix = SessionProvider.providerRowKeyPrefix(forLabel: provider)
         let inputs = events.map { ev -> ActivityInput<ProviderHistoryEvent> in
             let isTool = ev.subagent == nil && (ev.kind == "tool_call" || ev.kind == "tool_result")
             let key = "\(prefix):\(ev.id)"

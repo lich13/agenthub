@@ -401,7 +401,7 @@ struct UnifiedProviderWorkspaceView: View {
     private var searchPlaceholderText: String {
         switch model.provider {
         case .grokbot: "搜索标题或 ID"
-        case .codex, .claudeCode, .grok, .antigravity, .dsh: "搜索标题、ID 或工作目录"
+        case .codex, .claudeCode, .grok, .antigravity, .dsh, .pi: "搜索标题、ID 或工作目录"
         }
     }
 
@@ -1089,15 +1089,7 @@ struct UnifiedProviderWorkspaceView: View {
     // MARK: - Coordinator & RPC Actions
 
     private var brandId: AgentBrandId {
-        switch workspace {
-        case .codex: .codex
-        case .claude: .claude
-        case .grok: .grok
-        case .grokbot: .grokbot
-        case .antigravity: .antigravity
-        case .dsh: .dsh
-        default: .codex
-        }
+        (SessionProvider.from(workspace: workspace) ?? .codex).brand
     }
 
     private func wireCoordinatorCallbacks() {

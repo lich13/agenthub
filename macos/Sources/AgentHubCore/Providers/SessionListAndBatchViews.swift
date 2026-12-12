@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Provider Menu Action Builder (Exact 6-Platform Matrix from §2.3)
+// MARK: - Provider Menu Action Builder (Exact 7-Platform Matrix from §2.3)
 
 struct SessionMenuAction: Identifiable {
     let id: String
@@ -228,6 +228,43 @@ enum ProviderMenuMatrixBuilder {
             list.append(SessionMenuAction(id: "copy-id", label: "复制 ID", icon: .copy, run: { onCopy(id, "已复制 ID") }))
             list.append(SessionMenuAction(id: "copy-path", label: "复制路径", icon: .copy, disabled: path.isEmpty, run: { onCopy(path, "已复制路径") }))
             // Antigravity & DSH explicitly omit 复制恢复命令
+            list.append(SessionMenuAction(
+                id: "reveal",
+                label: "在 Finder 中显示",
+                icon: .folderOpen,
+                disabled: !isLocalMachine || path.isEmpty,
+                reason: revealReason,
+                run: { onRevealInFinder(path) }
+            ))
+            if let onDelete {
+                list.append(SessionMenuAction(
+                    id: "delete",
+                    label: "永久删除",
+                    icon: .trash2,
+                    danger: true,
+                    disabled: !canDelete || busy,
+                    reason: !canDelete ? deleteBlockReason : nil,
+                    run: onDelete
+                ))
+            }
+
+        case .pi:
+            // Pi has no archive; rename, resume command and delete only
+            if let onRename {
+                list.append(SessionMenuAction(
+                    id: "rename",
+                    label: "改名",
+                    icon: .pencil,
+                    disabled: !canRename || busy,
+                    reason: resolvedRenameReason,
+                    run: onRename
+                ))
+            }
+            appendHeaderCopyReplyIfNeeded()
+            list.append(SessionMenuAction(id: "copy-id", label: "复制 ID", icon: .copy, run: { onCopy(id, "已复制 ID") }))
+            list.append(SessionMenuAction(id: "copy-path", label: "复制路径", icon: .copy, disabled: path.isEmpty, run: { onCopy(path, "已复制路径") }))
+            let cmd = HistoryAndResumeHelpers.piResumeCommand(cwd: cwd, id: id)
+            list.append(SessionMenuAction(id: "copy-resume", label: "复制恢复命令", icon: .terminal, run: { onCopy(cmd, "已复制恢复命令") }))
             list.append(SessionMenuAction(
                 id: "reveal",
                 label: "在 Finder 中显示",

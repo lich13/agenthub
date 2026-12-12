@@ -17,6 +17,8 @@ public struct RuntimeCapabilityMatrix: Equatable, Sendable {
     var dshNotifications: Bool
     var grokbotSessions: Bool
     var grokbotNotifications: Bool
+    var piSessions: Bool
+    var piNotifications: Bool
     var updatePrune: Bool
     var updateServiceLabels: Bool
 
@@ -35,6 +37,8 @@ public struct RuntimeCapabilityMatrix: Equatable, Sendable {
         dshNotifications: false,
         grokbotSessions: true,
         grokbotNotifications: false,
+        piSessions: true,
+        piNotifications: false,
         updatePrune: false,
         updateServiceLabels: false
     )
@@ -58,6 +62,8 @@ public struct RuntimeCapabilityMatrix: Equatable, Sendable {
             dshNotifications: !remote && c.dshNotifications,
             grokbotSessions: !remote && c.grokbotSessions,
             grokbotNotifications: !remote && c.grokbotNotifications,
+            piSessions: c.piSessions,
+            piNotifications: c.piNotifications,
             updatePrune: remote && c.pruneBackups,
             updateServiceLabels: remote && c.linuxUpdateJob
         )
@@ -70,6 +76,50 @@ public struct RuntimeCapabilityMatrix: Equatable, Sendable {
             default: return true
             }
         }
+    }
+
+    /// Providers whose notification switches the Probe panel shows.
+    var notificationPlatforms: [SessionProvider] {
+        SessionProvider.allCases.filter { provider in
+            switch provider {
+            case .antigravity: antigravityNotifications
+            case .grokbot: grokbotNotifications
+            case .dsh: dshNotifications
+            case .pi: piNotifications
+            case .codex, .claudeCode, .grok: true
+            }
+        }
+    }
+
+    /// The managed Pi extension is readable and writable on the local host and on remotes that report Pi support.
+    func piExtensionAvailable(target: MachineTarget) -> Bool {
+        piSessions && (target == .local || isReady)
+    }
+}
+
+// MARK: - Pi Managed Extension RPC
+
+enum PiExtensionClient {
+    static let hookKey = "pi"
+
+    /// Reads the managed extension status on the selected machine.
+    @MainActor
+    static func status(store: RuntimeConnectionStore, at revision: UInt64) async throws -> ClaudeHooksStatus {
+        try await store.rpc("pi.extensionStatus", at: revision)
+    }
+
+    /// Installs or removes the managed extension on the selected machine after the user confirmed.
+    @MainActor
+    static func apply(
+        action: String,
+        store: RuntimeConnectionStore,
+        at revision: UInt64
+    ) async throws -> ClaudeHooksStatus {
+        try await store.rpc(
+            "pi.extension",
+            args: ["request": .object(["action": .string(action), "confirmed": .bool(true)])],
+            at: revision
+        )
     }
 }
 

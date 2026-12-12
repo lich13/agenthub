@@ -108,7 +108,7 @@ struct AppShellView: View {
             ProbeWorkspaceView(store: store)
         case .ops:
             SettingsWorkspaceView(store: store)
-        case .codex, .claude, .grok, .grokbot, .antigravity, .dsh:
+        case .codex, .claude, .grok, .grokbot, .antigravity, .dsh, .pi:
             UnifiedProviderWorkspaceView(
                 store: store,
                 workspace: store.activeWorkspace,
@@ -243,6 +243,7 @@ private struct SideNavRowButton: View {
         case .grokbot: AgentBrandIcon(.grokbot, size: 16)
         case .antigravity: AgentBrandIcon(.antigravity, size: 16)
         case .dsh: AgentBrandIcon(.dsh, size: 16)
+        case .pi: AgentBrandIcon(.pi, size: 16)
         case .probe: LucideIcon(.activity, size: 16)
         case .ops: LucideIcon(.slidersHorizontal, size: 16)
         }
