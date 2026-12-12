@@ -188,7 +188,7 @@ Swift 界面只向 `agenthub-ffi` 传命令、参数及连接 revision。桌面�
 
 「安装并连接」经 SSH 发送 App 内置固定引导脚本，下载同版本正式服务包，复用可信公钥、签名验证及现有安装器。Ubuntu/Debian x86_64 自动补齐必要依赖；其他 Linux x86_64 需要已有 systemd 和依赖。失败按认证、依赖、下载、签名、安装或健康检查阶段报错，可明确重试；不修改 sudoers。
 
-TCP/HTTP 管理监听、API Key 鉴权和限流已删除；旧 HTTP/Nginx、目录、配置和桌面钥匙串迁移由 v2.1.0 完成，本版不再执行。本机 Codex 桌面连接对话、发送队列与 CredentialAccess 已退役（存量钥匙串条目保留不触碰），业务审计独立保留。systemd 继续保留隔离及 Provider 数据根的精确 ReadWritePaths，Grok／Claude 配置与凭据使用可选 ReadOnlyPaths。Pi 只授权 agent 目录下的 `sessions` 与 `extensions` 两个子目录，覆盖默认位置及 `PI_CODING_AGENT_DIR`／`PI_CODING_AGENT_SESSION_DIR` 指定的自定义位置，不开放存放凭据的 agent 目录本身，因此没有对应的 ReadOnlyPaths。
+TCP/HTTP 管理监听、API Key 鉴权和限流已删除；旧 HTTP/Nginx、目录、配置和桌面钥匙串迁移由 v2.1.0 完成，本版不再执行。本机 Codex 桌面连接对话、发送队列与 CredentialAccess 已退役（存量钥匙串条目保留不触碰），业务审计独立保留。systemd 继续保留隔离及 Provider 数据根的精确 ReadWritePaths，Grok／Claude 配置与凭据使用可选 ReadOnlyPaths。Pi 只授权 agent 目录下的 `sessions` 与 `extensions` 两个子目录，覆盖默认位置及 `PI_CODING_AGENT_DIR`／`PI_CODING_AGENT_SESSION_DIR` 指定的自定义位置；设置 `PI_CODING_AGENT_SESSION_DIR` 时由它取代 agent 目录下的 `sessions`，不开放存放凭据的 agent 目录本身，因此没有对应的 ReadOnlyPaths。
 
 更新任务与 Probe helper 使用内部 `ProcessCommand` 的 program/args 直接启动，不执行配置 shell 字符串。现行默认更新命令映射到固定包装器及参数；自定义 shell、环境赋值、管道、重定向和命令替换返回固定错误。任务名称、状态、输出处理、互斥与审计字段保留；备份清理直接运行固定 Python 参数，保留最近三份。序列化 command 字段仅保留兼容展示，不改变 wire shape；Hook/配置文本的 shell_quote 统一实现并保留既有引用策略。
 
