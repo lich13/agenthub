@@ -37,12 +37,12 @@ const HOOK_REREAD_DELAY: Duration = Duration::from_millis(250);
 
 /// When the monitor scans each native provider. A provider whose managed hook
 /// is effective (installed for this instance's binary and configuration, and
-/// not disabled) is scanned to reconcile: on the first tick, after the
-/// configuration, database, or data root changed, once the reconciliation
-/// interval has passed, and after a scan with read errors or one that asked
-/// for a follow-up. Every other provider, and one whose hook missed an event,
-/// is scanned on every tick. Kept in memory only: a new monitor process
-/// starts with a complete round.
+/// not disabled; for Pi, also woken by every running `pi` process) is scanned
+/// to reconcile: on the first tick, after the configuration, database, or
+/// data root changed, once the reconciliation interval has passed, and after
+/// a scan with read errors or one that asked for a follow-up. Every other
+/// provider, and one whose hook missed an event, is scanned on every tick.
+/// Kept in memory only: a new monitor process starts with a complete round.
 pub(crate) struct ScanSchedule {
     config_path: PathBuf,
     /// Configuration fingerprint and database the scans below belong to.
@@ -110,10 +110,12 @@ impl ScanSchedule {
         match provider {
             NativeProvider::Claude => hook(HookProvider::Claude),
             NativeProvider::Grok => hook(HookProvider::Grok),
-            // Each live registration also has to come from an extension that
-            // wakes the monitor; the Pi scan reports those that do not.
-            NativeProvider::Pi => agenthub_core::pi::PiPaths::default_for_user()
-                .and_then(|paths| {
+            // Every running `pi` process also has to hold a live registration
+            // from an extension that wakes the monitor. Processes start and
+            // stop between scans, so this is checked on every tick, from the
+            // process table and the registration files alone.
+            NativeProvider::Pi => {
+                agenthub_core::pi::PiPaths::default_for_user().is_ok_and(|paths| {
                     agenthub_core::pi::extension::status(
                         &paths,
                         Some(&agenthub_core::pi::extension::Wake {
@@ -121,8 +123,10 @@ impl ScanSchedule {
                             config_file: self.config_path.clone(),
                         }),
                     )
+                    .is_ok_and(|status| status.installed)
+                        && !agenthub_core::pi::notifications::wake_gaps(&paths)
                 })
-                .is_ok_and(|status| status.installed),
+            }
             _ => false,
         }
     }
@@ -2145,6 +2149,81 @@ mod tests {
             assert!(schedule.due(provider, false, None, Instant::now(), RECONCILE_FLOOR));
         }
         drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The process table is the host's here, so only a gap this test creates
+    /// is certain: a live process whose registration does not wake the
+    /// monitor.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pi_with_a_run_that_cannot_wake_the_monitor_is_scanned_on_every_tick() {
+        use agenthub_core::{
+            claude::hooks::{ClaudeHooksAction, ClaudeHooksRequest},
+            pi::{extension, PiPaths},
+        };
+        let (_config, root) = sandboxed_test_config();
+        let agent = root.join("pi-agent");
+        let sessions = agent.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let _env = crate::api::test_support::AsyncEnvGuard::set_many(&[
+            ("PI_CODING_AGENT_DIR", &agent),
+            ("PI_CODING_AGENT_SESSION_DIR", &sessions),
+        ])
+        .await;
+        let config_path = root.join("config.toml");
+        let paths = PiPaths::default_for_user().unwrap();
+        let wake = extension::Wake {
+            daemon_binary: std::env::current_exe().unwrap(),
+            config_file: config_path.clone(),
+        };
+        extension::manage(
+            &paths,
+            Some(&wake),
+            ClaudeHooksRequest {
+                action: ClaudeHooksAction::Install,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        assert!(extension::status(&paths, Some(&wake)).unwrap().installed);
+
+        std::fs::write(
+            sessions.join("fixture.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "session", "version": 3, "id": "fixture",
+                    "timestamp": "2026-01-01T00:00:00Z", "cwd": "/Users/example/project"})
+            ),
+        )
+        .unwrap();
+        let started_ms = jiff::Timestamp::now().as_millisecond();
+        let mut process = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        std::fs::create_dir_all(&paths.status_dir).unwrap();
+        std::fs::write(
+            paths.status_dir.join(format!("{}.json", process.id())),
+            serde_json::json!({
+                "v": 1, "pid": process.id(), "startedAtMs": started_ms,
+                "sessionId": "fixture", "sessionFile": sessions.join("fixture.jsonl"),
+                "state": "idle", "wake": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // The registration is live: it holds its session.
+        let held = agenthub_core::pi::sessions::session_summary(&paths, "fixture.jsonl")
+            .map(|summary| summary.delete_block_reason);
+        let hooked = ScanSchedule::new(&config_path).hooked(NativeProvider::Pi);
+        let _ = process.kill();
+        let _ = process.wait();
+        assert_eq!(
+            held.unwrap().as_deref(),
+            Some("该会话正在 Pi 中打开，请先退出对应的 Pi 进程后再删除")
+        );
+        assert!(!hooked);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

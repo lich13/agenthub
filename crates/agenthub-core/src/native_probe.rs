@@ -158,8 +158,9 @@ pub struct NativeScan {
     pub errors: usize,
     /// Something this scan saw can end a turn that no hook will report: a
     /// Grok turn ended while its terminal records were still being written,
-    /// or a Pi process runs without a registration that wakes the monitor.
-    /// A turn merely in progress does not count.
+    /// a Pi process runs without a registration that wakes the monitor, or a
+    /// Pi run settled before its end reached the session file. A turn merely
+    /// in progress does not count.
     pub needs_followup: bool,
 }
 
@@ -200,8 +201,11 @@ pub fn file_identity(path: &Path) -> Result<String> {
     Ok(hex::encode(digest.finalize()))
 }
 
+/// Rechecks one queued event right before it is sent. `session_key` and `id`
+/// are those it was staged under; Pi reads only the session file at the key.
 pub fn scan_event(
     provider: NativeProvider,
+    session_key: &str,
     id: &str,
     event: &NativeTurnEvent,
 ) -> Result<NativeScan> {
@@ -219,10 +223,11 @@ pub fn scan_event(
             &crate::grokbot::GrokBotPaths::default_for_user()?,
             Some(id),
         ),
-        NativeProvider::Pi => crate::pi::notifications::scan_selected(
+        NativeProvider::Pi => Ok(crate::pi::notifications::scan_key(
             &crate::pi::PiPaths::default_for_user()?,
-            Some(id),
-        ),
+            session_key,
+            id,
+        )),
         NativeProvider::Claude | NativeProvider::Antigravity => {
             anyhow::bail!("native event scan is not supported for {provider:?}")
         }

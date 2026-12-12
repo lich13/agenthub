@@ -486,6 +486,103 @@ fn recheck_by_session_id_reproduces_the_staged_event() {
 }
 
 #[test]
+fn delivery_recheck_reads_only_the_queued_session_file() {
+    let mut f = Fixture::new();
+    let t = now_ms() - 5_000;
+    f.push([
+        user("u1", None, t),
+        assistant("a1", "u1", t + 1, "stop", "Done."),
+    ]);
+    f.register(settled(Some("a1"), false));
+    let staged = f.stream();
+    let event = staged.events[0].clone();
+    let current = |scan: &NativeScan| {
+        assert_eq!(scan.errors, 0);
+        scan.streams.iter().any(|stream| {
+            stream.session_key == staged.session_key
+                && stream.event_key(&event) == staged.event_key(&event)
+                && stream
+                    .events
+                    .iter()
+                    .any(|current| native_probe::same_event(current, &event))
+        })
+    };
+    // A neighbour that a catalog read would open, changed before every
+    // recheck so that no cached read of it could hide one.
+    let neighbour = f
+        .paths
+        .sessions
+        .join(PROJECT)
+        .join("2026-01-01T00-00-00-000Z_neighbour.jsonl");
+    let mut neighbour_body = format!(
+        "{}\n",
+        json!({"type": "session", "version": 3, "id": "neighbour", "timestamp": iso(t), "cwd": CWD})
+    );
+    let mut recheck = |f: &Fixture| {
+        neighbour_body.push_str(&format!("{}\n", user("n1", None, t)));
+        fs::write(&neighbour, &neighbour_body).unwrap();
+        crate::pi::sessions::LOADED.with(|loaded| loaded.borrow_mut().clear());
+        let scan = scan_key(&f.paths, &f.key, SESSION_ID);
+        let loaded = crate::pi::sessions::LOADED.with(|loaded| loaded.take());
+        assert!(
+            loaded.iter().all(|path| path.ends_with(&f.key)),
+            "{loaded:?}"
+        );
+        scan
+    };
+
+    // Pi renames the session after the reply; the registration then goes
+    // away with the process.
+    f.push([row(
+        "session_info",
+        "i1",
+        Some("a1"),
+        t + 2,
+        json!({"name": "Renamed"}),
+    )]);
+    assert!(current(&recheck(&f)));
+    f.unregister();
+    assert!(current(&recheck(&f)));
+
+    // Occupancy is judged now: a Pi process in the session's directory may
+    // still follow up the reply it just wrote.
+    f.unregistered_process();
+    assert!(!current(&recheck(&f)));
+    f.unregister();
+    assert!(current(&recheck(&f)));
+
+    // Another file under the same key is another source.
+    #[cfg(unix)]
+    {
+        let copy = f.path().with_extension("copy");
+        fs::copy(f.path(), &copy).unwrap();
+        fs::rename(&copy, f.path()).unwrap();
+        assert!(!current(&recheck(&f)));
+    }
+
+    // So is a file that holds another session, and a file that is gone.
+    assert!(scan_key(&f.paths, &f.key, "other").streams.is_empty());
+    fs::remove_file(f.path()).unwrap();
+    let gone = scan_key(&f.paths, &f.key, SESSION_ID);
+    assert_eq!((gone.errors, gone.streams.len()), (0, 0));
+
+    // A file that cannot be read keeps the event pending.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            f.push([user("u2", Some("i1"), t + 3)]);
+            let project = f.paths.sessions.join(PROJECT);
+            fs::set_permissions(&project, fs::Permissions::from_mode(0o000)).unwrap();
+            let blocked = scan_key(&f.paths, &f.key, SESSION_ID);
+            fs::set_permissions(&project, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!((blocked.errors, blocked.streams.len()), (1, 0));
+        }
+    }
+}
+
+#[test]
 fn old_unregistered_sessions_are_listed_without_events() {
     let mut f = Fixture::new();
     let t = now_ms() - 3 * RECENT_MS;
@@ -724,6 +821,62 @@ fn wake_up_reads_only_the_registered_session() {
 }
 
 #[test]
+fn settle_ahead_of_its_reply_on_a_user_line_is_read_again() {
+    let mut f = Fixture::new();
+    let t = now_ms() - 5_000;
+    let wake = |leaf: Value, aborted: bool| json!({"wake": true, "settled": {"atMs": now_ms(), "leafId": leaf, "aborted": aborted}});
+    // The file still ends with the user message that started the run.
+    f.push([user("u1", None, t)]);
+    f.register(wake(json!("a1"), false));
+    let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+    assert!(!settled, "the hook reads the session again");
+    assert!(scan.needs_followup);
+    assert!(scan.streams[0].events.is_empty());
+    assert!(f.scan().needs_followup, "the monitor scans again next tick");
+
+    // The reply arrives.
+    f.push([assistant("a1", "u1", t + 1, "stop", "Done.")]);
+    let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+    assert!(settled);
+    assert!(!scan.needs_followup);
+    assert_eq!(
+        summary(&scan.streams[0]),
+        [(2, "turn:a1".to_owned(), "completion".to_owned())]
+    );
+    assert!(!f.scan().needs_followup);
+
+    // The next run settles while only its user message is on file.
+    f.push([user("u2", Some("a1"), t + 2)]);
+    f.register(wake(json!("a2"), false));
+    let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+    assert!(!settled);
+    assert!(scan.streams[0].events.is_empty());
+    assert!(f.scan().needs_followup);
+    f.push([assistant("a2", "u2", t + 3, "stop", "Done again.")]);
+    let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+    assert!(settled);
+    assert_eq!(
+        summary(&scan.streams[0]),
+        [(4, "turn:a2".to_owned(), "completion".to_owned())]
+    );
+
+    // Nothing to wait for: an aborted run, a settle without a leaf id, or a
+    // leaf off a branch that has entries newer than the settle.
+    f.push([user("u3", Some("a2"), t + 4)]);
+    for registration in [
+        wake(json!("a3"), true),
+        wake(Value::Null, false),
+        json!({"wake": true, "settled": {"atMs": t + 3, "leafId": "elsewhere", "aborted": false}}),
+    ] {
+        f.register(registration.clone());
+        let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+        assert!(settled, "{registration}");
+        assert!(!scan.needs_followup, "{registration}");
+        assert!(!f.scan().needs_followup, "{registration}");
+    }
+}
+
+#[test]
 fn pi_runs_that_cannot_wake_the_monitor_ask_for_follow_up_scans() {
     let mut f = Fixture::new();
     f.push([user("u1", None, now_ms() - 5_000)]);
@@ -747,4 +900,41 @@ fn pi_runs_that_cannot_wake_the_monitor_ask_for_follow_up_scans() {
     assert!(f.scan().needs_followup);
     test_processes(None);
     assert!(f.scan().needs_followup, "the process list is unavailable");
+}
+
+#[test]
+fn monitor_checks_wake_gaps_without_reading_any_session() {
+    let mut f = Fixture::new();
+    f.push([user("u1", None, now_ms() - 5_000)]);
+    crate::pi::sessions::LOADED.with(|loaded| loaded.borrow_mut().clear());
+    assert!(!wake_gaps(&f.paths), "no Pi process runs");
+    // A pi process started after the last scan, without the extension.
+    f.unregistered_process();
+    assert!(wake_gaps(&f.paths));
+    // A registration written by an extension without a wake-up command.
+    f.register(json!({}));
+    assert!(wake_gaps(&f.paths));
+    f.register(json!({"wake": true}));
+    assert!(!wake_gaps(&f.paths));
+    test_processes(None);
+    assert!(wake_gaps(&f.paths), "the process list is unavailable");
+    assert!(crate::pi::sessions::LOADED
+        .with(|loaded| loaded.take())
+        .is_empty());
+}
+
+#[test]
+fn missing_session_root_still_reports_pi_runs_that_cannot_wake_the_monitor() {
+    let f = Fixture::new();
+    fs::remove_dir_all(&f.paths.sessions).unwrap();
+    assert!(!f.scan().needs_followup, "no Pi process runs");
+    // The process creates the root with its first session.
+    f.unregistered_process();
+    let scan = f.scan();
+    assert!(scan.streams.is_empty());
+    assert!(scan.needs_followup);
+    f.register(json!({}));
+    assert!(f.scan().needs_followup);
+    f.register(json!({"wake": true}));
+    assert!(!f.scan().needs_followup);
 }
