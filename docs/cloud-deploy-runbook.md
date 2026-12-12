@@ -52,6 +52,8 @@ SSH 复用现有密钥、agent 与跳板配置，不复制私钥或保存密码�
 bash scripts/deploy-cloud.sh SSH_HOST ./dist/agenthub-webd-linux-x86_64.tar.gz
 ```
 
+部署已发布版本时可另设 `AGENTHUB_RELEASE_URL` 为该服务包在 GitHub Release 的下载地址（版本须与归档一致）：服务器先自行下载，失败时再从本机上传；两种方式都在服务器上按本机已验签归档的 SHA-256 核对后才安装。
+
 v2.1.46 支持新安装及已由 v2.1.0 完成迁移的配置。更早版本先升级至 v2.1.0；早于 schema 3 的数据库须先经过 v2.0.10。协议保持 2、数据库 schema 保持 3。先升级服务再升级 App；保留安装回退、健康检查、现用密钥和通知队列，不再执行 HTTP/Nginx、旧目录或旧配置迁移。
 
 ## 更新与回滚

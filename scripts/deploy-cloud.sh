@@ -28,6 +28,10 @@ fi
 
 [[ "${HOST}" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@:-]*$ ]] || { echo "invalid HOST" >&2; exit 1; }
 [[ "${EXPECTED_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid version" >&2; exit 1; }
+# Optional: the GitHub release address of ARCHIVE, for the host to fetch it itself.
+RELEASE_URL="${AGENTHUB_RELEASE_URL:-}"
+URL_PATTERN="^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/releases/download/v${EXPECTED_VERSION//./\\.}/agenthub-webd-linux-x86_64\.tar\.gz$"
+[[ -z "${RELEASE_URL}" || "${RELEASE_URL}" =~ ${URL_PATTERN} ]] || { echo "invalid release URL" >&2; exit 1; }
 # Bootstrap from the trusted checkout, including on hosts whose old updater did not verify signatures.
 python3 deploy/agenthub-webd/install-safety.py verify "${ARCHIVE}" "${ARCHIVE}.sha256" "${ARCHIVE}.sig" deploy/agenthub-webd/updater.pub "${EXPECTED_VERSION}" >/dev/null
 ssh "${HOST}" 'command -v minisign >/dev/null' || { echo "install minisign from the host package manager before deployment" >&2; exit 1; }
@@ -35,7 +39,15 @@ STAGE="$(mktemp -d "${TMPDIR:-/tmp}/agenthub-deploy.XXXXXXXX")"
 REMOTE_STAGE="$(ssh "${HOST}" 'mktemp -d /tmp/agenthub-deploy.XXXXXXXX')"
 [[ "${REMOTE_STAGE}" =~ ^/tmp/agenthub-deploy\.[a-zA-Z0-9]+$ ]] || { echo "invalid remote staging path" >&2; exit 1; }
 trap 'echo "Deployment staging retained for diagnosis: ${STAGE} and ${REMOTE_STAGE}" >&2' ERR
-scp "${ARCHIVE}" "${HOST}:${REMOTE_STAGE}/release.tar.gz"
+# The host's own link to GitHub is usually far better than this machine's
+# upload, so it fetches the release itself when given its address and gets a
+# copy from here otherwise. Either way the checksum below is checked there.
+if [[ -n "${RELEASE_URL}" ]] && ssh "${HOST}" "curl -fsSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 900 -o '${REMOTE_STAGE}/release.tar.gz' '${RELEASE_URL}'"; then
+  echo "release archive: fetched by ${HOST} from the release"
+else
+  [[ -z "${RELEASE_URL}" ]] || echo "release archive: ${HOST} could not fetch it, copying it from here"
+  scp "${ARCHIVE}" "${HOST}:${REMOTE_STAGE}/release.tar.gz"
+fi
 tar -C deploy -czf "${STAGE}/deploy.tar.gz" agenthub-webd
 scp "${STAGE}/deploy.tar.gz" "${HOST}:${REMOTE_STAGE}/deploy.tar.gz"
 ARCHIVE_SHA="$(shasum -a 256 -- "${ARCHIVE}" | cut -d ' ' -f 1)"
