@@ -654,6 +654,17 @@ impl PanelDb {
         &self,
         provider: Option<NativeProvider>,
     ) -> Result<usize> {
+        self.recover_interrupted_native_thread_deliveries(provider, None)
+    }
+
+    /// Interrupted deliveries of one thread when `thread_id` is given. The
+    /// thread is selected before any payload is decrypted, so other threads'
+    /// rows are neither read, retired, nor able to fail the call.
+    pub fn recover_interrupted_native_thread_deliveries(
+        &self,
+        provider: Option<NativeProvider>,
+        thread_id: Option<&str>,
+    ) -> Result<usize> {
         let (deliveries, retired) = {
             let mut conn = self.conn.lock().expect("db mutex");
             let mut good = Vec::new();
@@ -663,11 +674,12 @@ impl PanelDb {
             let mut first_decrypt_err: Option<anyhow::Error> = None;
             {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT event_key,ciphertext,nonce FROM native_probe_deliveries WHERE status='delivering' AND updated_at < ?1 AND (?2 IS NULL OR provider=?2) ORDER BY created_at,event_key",
+                    "SELECT event_key,ciphertext,nonce FROM native_probe_deliveries WHERE status='delivering' AND updated_at < ?1 AND (?2 IS NULL OR provider=?2) AND (?3 IS NULL OR (json_valid(event_json) AND json_extract(event_json,'$.thread_id')=?3)) ORDER BY created_at,event_key",
                 )?;
                 let mut rows = stmt.query(params![
                     Self::now() - 120,
-                    provider.map(NativeProvider::as_str)
+                    provider.map(NativeProvider::as_str),
+                    thread_id
                 ])?;
                 while let Some(row) = rows.next()? {
                     let key: String = row.get(0)?;
@@ -1423,6 +1435,79 @@ mod tests {
         assert_eq!(pending[0].session_key, "target");
         assert_eq!(pending[0].event.body, "test reply");
         assert_eq!(db.conn.lock().unwrap().query_row("SELECT count(*) FROM native_probe_deliveries WHERE provider='claude_code' AND status='pending'", [], |r| r.get::<_, usize>(0)).unwrap(), 101);
+    }
+
+    #[test]
+    fn interrupted_thread_recovery_skips_other_threads_before_decryption() {
+        let db = PanelDb::open_with_secret_box(
+            ":memory:",
+            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        let config = config();
+        let stage = |scan: &NativeScan| {
+            db.stage_native_notifications_from_config(
+                NativeProvider::Grok,
+                scan,
+                &|| Ok(config.clone()),
+                false,
+                true,
+            )
+            .unwrap()
+        };
+        stage(&NativeScan::default());
+        let now = jiff::Timestamp::now().as_millisecond() + 1000;
+        let mut target = scan("target", 1, now);
+        target.streams[0].id = "target-thread".into();
+        assert_eq!(stage(&target), 1);
+        let key = db
+            .pending_native_thread_deliveries_with_retired(
+                1,
+                Some(NativeProvider::Grok),
+                Some("target-thread"),
+            )
+            .unwrap()
+            .0[0]
+            .event_key
+            .clone();
+        assert!(db.claim_native_delivery(&key).unwrap());
+        let stale = PanelDb::now() - 300;
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE native_probe_deliveries SET updated_at=?1 WHERE status='delivering'",
+                [stale],
+            )
+            .unwrap();
+            // Another thread's interrupted send whose payload no longer decrypts.
+            conn.execute("INSERT INTO native_probe_deliveries(event_key,provider,event_json,status,ciphertext,nonce,created_at,updated_at) VALUES('other','grok','{\"thread_id\":\"other\"}','delivering',X'00112233',zeroblob(12),0,?1)", [stale]).unwrap();
+        }
+        let row = |key: &str| -> (String, bool) {
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT status,ciphertext IS NOT NULL FROM native_probe_deliveries WHERE event_key=?1",
+                    [key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            db.recover_interrupted_native_thread_deliveries(
+                Some(NativeProvider::Grok),
+                Some("target-thread"),
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(row(&key), ("unknown".into(), false));
+        assert_eq!(row("other"), ("delivering".into(), true));
+        // Provider-wide recovery still reads every thread.
+        assert!(db
+            .recover_interrupted_native_deliveries(Some(NativeProvider::Grok))
+            .is_err());
+        assert_eq!(row("other"), ("delivering".into(), true));
     }
 
     #[test]
