@@ -254,6 +254,21 @@ impl PanelDb {
         } else {
             0
         };
+        // Without a working hook, a Claude event still joins the claim a hook
+        // already made for its prompt and category, so a hook removed,
+        // disabled, or replaced since then is not sent again. A database
+        // without an instance has no hook claims.
+        let claim_instance = match &instance {
+            Some(instance) => Some(instance.clone()),
+            None if provider == NativeProvider::Claude => tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key='notification_instance_id'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?,
+            None => None,
+        };
         let mut staged = NativeStaged::default();
         if !scan.streams.is_empty() {
             let mut read_cursor = tx.prepare_cached("SELECT identity,cursor FROM native_probe_streams WHERE provider=?1 AND session_key=?2")?;
@@ -318,18 +333,34 @@ impl PanelDb {
                             && stream.identity.starts_with("cli:")
                             && old.is_none()
                             && event.timestamp_ms < antigravity_cli_resume_cutoff_ms;
-                        let delivery = NativeDelivery {
-                            event_key: if let (
-                                NativeProvider::Claude,
-                                Some(instance),
-                                Some(prompt),
-                            ) =
-                                (provider, instance.as_deref(), event.prompt_id.as_deref())
+                        let event_key = match (
+                            provider,
+                            claim_instance.as_deref(),
+                            event.prompt_id.as_deref(),
+                        ) {
+                            (NativeProvider::Claude, Some(instance), Some(prompt))
+                                if claude_hooks =>
                             {
                                 stream.prompt_event_key(prompt, &event.kind, instance)
-                            } else {
-                                stream.event_key(event)
-                            },
+                            }
+                            (NativeProvider::Claude, Some(instance), Some(prompt)) => {
+                                let claim = stream.prompt_event_key(
+                                    prompt,
+                                    crate::native_probe::event_category(event),
+                                    instance,
+                                );
+                                if hook_claimed
+                                    .query_row(params![claim, claim], |r| r.get::<_, bool>(0))?
+                                {
+                                    claim
+                                } else {
+                                    stream.event_key(event)
+                                }
+                            }
+                            _ => stream.event_key(event),
+                        };
+                        let delivery = NativeDelivery {
+                            event_key,
                             provider,
                             session_key: stream.session_key.clone(),
                             thread_id: stream.id.clone(),

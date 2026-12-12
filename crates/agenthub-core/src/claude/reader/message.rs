@@ -302,6 +302,7 @@ impl Parser {
                     self.pending.remove(call);
                     self.questions.remove(call);
                     self.settle_permission(call);
+                    self.settle_call(call, position);
                     if self.summary_only {
                         self.saw_any_event = true;
                         continue;
@@ -436,6 +437,13 @@ impl Parser {
                     );
                 }
             }
+        }
+        if !call.is_empty() && (!self.summary_only || self.retain_probe_events) {
+            self.turn_calls.push(crate::claude::ClaudeToolCall {
+                call_id: call.into(),
+                settled: None,
+                question: self.questions.get(call).cloned(),
+            });
         }
     }
 }

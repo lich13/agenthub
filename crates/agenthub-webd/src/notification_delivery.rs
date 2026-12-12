@@ -1,7 +1,7 @@
 //! Durable Bark delivery claims and bounded retries; credentials stay outside the queue.
 use super::{async_question_monitor, bark, question_monitor, ProbeBarkOutcome, ProbeBarkRequest};
 use agenthub_core::{
-    claude::ClaudeNotificationState,
+    claude::{ClaudeNotificationState, ClaudePermissionTarget},
     codex,
     config::Config,
     db::{NativeDelivery, NotificationChannel, PanelDb},
@@ -591,6 +591,9 @@ pub(super) async fn claude_hook(
     Ok(())
 }
 
+/// Claims the delivery queue gives a source that is not ready yet.
+const CLAUDE_HOOK_ATTEMPTS: usize = 3;
+
 async fn process_claude_hook(
     load_config: &ConfigLoader<'_>,
     db: &PanelDb,
@@ -607,18 +610,30 @@ async fn process_claude_hook(
     let started = Instant::now();
     let hook = hook.clone();
     let original_proof = proof.clone();
+    let last_attempt = lease.chunk_attempts >= CLAUDE_HOOK_ATTEMPTS;
     let resolved = agenthub_core::read_tasks::spawn_blocking(move || -> Result<_> {
         let mut hook = hook;
         let context = super::claude_hook::context(&hook)?;
-        // An interactive question notifies as a permission prompt; claiming it
-        // under the transcript's own category keeps one claim and the question
-        // text instead of a duplicate generic reminder.
+        // A plan or question notifies as a permission prompt as well as
+        // through its PermissionRequest; claiming the call under the
+        // transcript's own category keeps one claim and the question text
+        // instead of a duplicate generic reminder.
         if hook.kind == "authorization" {
-            if let Some(question) =
-                context.pending_question(hook.prompt_id.as_deref().unwrap_or(""))
-            {
-                hook.kind = "reply_needed".into();
-                hook.body = question.body.clone();
+            match context.permission_target(
+                hook.prompt_id.as_deref().unwrap_or(""),
+                original_proof.as_ref().and_then(|p| p.record_count),
+            ) {
+                ClaudePermissionTarget::Question(question) => {
+                    hook.kind = "reply_needed".into();
+                    hook.body = question.body.clone();
+                }
+                ClaudePermissionTarget::Tool => {}
+                // The retry queue reads the transcript again once it shows
+                // the call; the last attempt keeps the permission category.
+                ClaudePermissionTarget::Unknown if !last_attempt => {
+                    anyhow::bail!("permission call pending")
+                }
+                ClaudePermissionTarget::Unknown => {}
             }
         }
         let state = context.hook_state(

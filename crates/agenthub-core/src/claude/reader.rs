@@ -221,6 +221,7 @@ pub(super) struct ClaudeProbeSnapshot {
     pub(super) native_events: Vec<crate::native_probe::NativeTurnEvent>,
     pub(super) prompts: HashMap<String, ClaudePrompt>,
     pub(super) current_turn: Option<String>,
+    pub(super) turn_calls: Vec<ClaudeToolCall>,
     pub(super) record_count: u64,
     pub(super) settled_count: u64,
 }
@@ -249,6 +250,7 @@ impl ClaudeProbeSnapshot {
             native_events: parsed.native_events.clone(),
             prompts: parsed.prompts.clone(),
             current_turn: parsed.current_turn.clone(),
+            turn_calls: parsed.turn_calls.clone(),
             record_count: parsed.record_count,
             settled_count: parsed.settled_count,
         }
@@ -389,6 +391,11 @@ pub(super) fn read_probe_snapshot(path: &Path) -> Result<Arc<ClaudeProbeSnapshot
                             .prompts
                             .keys()
                             .map(|k| 96 + k.capacity())
+                            .sum::<usize>()
+                        + snap
+                            .turn_calls
+                            .iter()
+                            .map(ClaudeToolCall::weight)
                             .sum::<usize>()) as u64
                     + state.inner.retained_records as u64 * 96;
                 state.snapshot = Some(Arc::new(snap));
@@ -1005,6 +1012,7 @@ struct Parser {
     calls: HashMap<String, usize>,
     pending: HashSet<String>,
     questions: HashMap<String, crate::native_probe::NativeTurnEvent>,
+    turn_calls: Vec<ClaudeToolCall>,
     permission_calls: HashMap<String, String>,
     seen: HashMap<String, SeenUuid>,
     last_assistant_text: Option<String>,
@@ -1201,6 +1209,7 @@ impl Parser {
                 if let Some(call) = self.permission_calls.remove(field(record, "request_id")) {
                     self.questions.remove(&call);
                     self.settle_permission(&call);
+                    self.settle_call(&call, position);
                 }
                 if self.summary_only {
                     self.saw_any_event = true;
@@ -1293,6 +1302,7 @@ impl Parser {
         self.parsed.last_turn_at = millis(field(record, "timestamp"));
         self.pending.clear();
         self.questions.clear();
+        self.turn_calls.clear();
         self.permission_calls.clear();
         self.calls.clear();
         self.last_assistant_text = None;
@@ -1573,6 +1583,7 @@ impl Parser {
         self.last_assistant_events.clear();
         self.last_assistant_text = None;
         self.questions.clear();
+        self.turn_calls.clear();
         if !self.summary_only {
             let events = Arc::make_mut(&mut self.parsed.events);
             for call in &self.pending {
@@ -1582,6 +1593,17 @@ impl Parser {
             }
         }
         self.pending.clear();
+    }
+    /// The call stopped waiting for the user at this record.
+    fn settle_call(&mut self, call: &str, position: usize) {
+        if let Some(entry) = self
+            .turn_calls
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.call_id == call && entry.settled.is_none())
+        {
+            entry.settled = Some(position as u64 + 1);
+        }
     }
     fn settle_permission(&mut self, call: &str) {
         if self.summary_only {
@@ -1821,6 +1843,7 @@ impl Parser {
                 self.parsed.prompts.clone()
             },
             current_turn: self.turn.clone(),
+            turn_calls: self.turn_calls.clone(),
             record_count,
             settled_count: record_count,
         }
