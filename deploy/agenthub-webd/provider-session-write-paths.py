@@ -107,10 +107,15 @@ def configured_roots(values: dict[str, str], config: dict | None = None) -> dict
 
 
 def custom_session_roots(values: dict[str, str], config: dict | None = None) -> list[Path]:
+    configured = configured_roots(values, config)
     roots = set()
-    for key, root in configured_roots(values, config).items():
+    for key, root in configured.items():
         if key in SUBDIRECTORY_HOMES:
-            roots.update(normalize_session_root(str(root / name), key) for name in SUBDIRECTORY_HOMES[key][1])
+            names = SUBDIRECTORY_HOMES[key][1]
+            # pi reads PI_CODING_AGENT_SESSION_DIR instead of <agent dir>/sessions when both are set.
+            if key == "PI_CODING_AGENT_DIR" and "PI_CODING_AGENT_SESSION_DIR" in configured:
+                names = tuple(name for name in names if name != "sessions")
+            roots.update(normalize_session_root(str(root / name), key) for name in names)
         else:
             roots.add(root)
     return sorted(roots - DEFAULT_ROOTS, key=str)

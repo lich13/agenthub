@@ -50,6 +50,9 @@ class ProviderWritePathsTests(unittest.TestCase):
         # A relocated session directory keeps the default extension directory of the base unit.
         output = provider_paths.render({"PI_CODING_AGENT_DIR": "/root/.pi/agent", "PI_CODING_AGENT_SESSION_DIR": "/srv/missing-fixture-pi-sessions"})
         self.assertEqual(output, '[Service]\nReadWritePaths="-/srv/missing-fixture-pi-sessions"\n')
+        # The session directory replaces <agent dir>/sessions, so only the extensions stay derived.
+        values = {"PI_CODING_AGENT_DIR": "/srv/missing-fixture-pi", "PI_CODING_AGENT_SESSION_DIR": "/srv/missing-fixture-pi-sessions"}
+        self.assertEqual(sorted(provider_paths.custom_session_roots(values)), sorted([Path("/srv/missing-fixture-pi/extensions"), Path("/srv/missing-fixture-pi-sessions")]))
         unit = (args.module.parent / "systemd.service").read_text()
         self.assertIn("-/root/.pi/agent/sessions -/root/.pi/agent/extensions", unit)
         self.assertNotIn("-/root/.pi ", unit)

@@ -15,7 +15,7 @@ AgentHub 的 Linux 版本通过 SSH 和私有 Unix 套接字提供业务 RPC 与
 - 日志：`/var/log/agenthub-webd/`
 - 通信：`/run/agenthub-webd/rpc.sock`，systemd 运行目录 0700、套接字 0600；固定 `rpc-stdio` 代理只转发通信
 
-保留 `ProtectSystem=full`、`ProtectHome=read-only`、`NoNewPrivileges=true` 和 `PrivateTmp=true`。Grok／Claude／Antigravity／DSH 数据根使用可选的 `ReadWritePaths`，覆盖主会话、旁路、共享索引及原子替换所需的父目录。其凭据和配置文件使用可选的 `ReadOnlyPaths`；只开放 sessions／projects 或单个索引文件不能支持完整删除。Pi 没有共享索引，只开放 agent 目录下的 `sessions` 与 `extensions`（默认 `~/.pi/agent/sessions` 和 `~/.pi/agent/extensions`），不开放存放 `auth.json` 的 agent 目录本身，因此没有对应的 `ReadOnlyPaths`。自定义根从 `GROK_HOME`、`CLAUDE_CONFIG_DIR`、`ANTIGRAVITY_HOME`、`ANTIGRAVITY_CLI_HOME`、`DSH_HOME`、`PI_CODING_AGENT_DIR`（取其下 `sessions` 与 `extensions`）、`PI_CODING_AGENT_SESSION_DIR`、`CODEX_HOME` 和配置中的 `codex.home` 生成；新增目录或修改根配置后，重新运行安装器生成 drop-in、执行 `daemon-reload` 并重启服务。
+保留 `ProtectSystem=full`、`ProtectHome=read-only`、`NoNewPrivileges=true` 和 `PrivateTmp=true`。Grok／Claude／Antigravity／DSH 数据根使用可选的 `ReadWritePaths`，覆盖主会话、旁路、共享索引及原子替换所需的父目录。其凭据和配置文件使用可选的 `ReadOnlyPaths`；只开放 sessions／projects 或单个索引文件不能支持完整删除。Pi 没有共享索引，只开放 agent 目录下的 `sessions` 与 `extensions`（默认 `~/.pi/agent/sessions` 和 `~/.pi/agent/extensions`），不开放存放 `auth.json` 的 agent 目录本身，因此没有对应的 `ReadOnlyPaths`。自定义根从 `GROK_HOME`、`CLAUDE_CONFIG_DIR`、`ANTIGRAVITY_HOME`、`ANTIGRAVITY_CLI_HOME`、`DSH_HOME`、`PI_CODING_AGENT_DIR`（取其下 `extensions`；未设置 `PI_CODING_AGENT_SESSION_DIR` 时另取 `sessions`，设置时会话目录只认后者，与 pi 一致）、`PI_CODING_AGENT_SESSION_DIR`、`CODEX_HOME` 和配置中的 `codex.home` 生成；新增目录或修改根配置后，重新运行安装器生成 drop-in、执行 `daemon-reload` 并重启服务。
 
 可选的 `ReadWritePaths` 只在服务启动时对已存在的目录生效。Pi 的 `sessions` 或 `extensions` 在服务启动时不存在的话，之后即使建立也仍是只读：由服务账号先建立目录（例如 `mkdir -p ~/.pi/agent/sessions ~/.pi/agent/extensions`），再重启 `agenthub-webd`（账号实例重启 `agenthub-webd@<账号>`），改名、删除、空会话清理和扩展安装才能写入；读取不受影响。
 
@@ -90,9 +90,9 @@ Claude Code 从 CLAUDE_CONFIG_DIR/projects 或用户配置目录读取已有 JSO
 
 Codex 删除直接处理确认的目标和原生后代，不依赖本机原生 helper。覆盖普通／归档 rollout、压缩副本、旁路、状态和分页历史数据库及名称索引；外部引用不阻止执行，也不扩大目标。文件系统或数据库失败逐项报告，其他目标继续。API 协议保持 2，先升级服务 再安装 App。
 
-Pi 的会话目录按 `PI_CODING_AGENT_SESSION_DIR`、`PI_CODING_AGENT_DIR/sessions`、`~/.pi/agent/sessions` 的顺序确定，只认服务环境变量与默认目录，`settings.json` 的 `sessionDir` 和 `--session-dir` 指向的位置不会被发现。服务只写 `sessions`（改名追加 `session_info`、删除与空会话清理）和 `extensions`（受管扩展 `agenthub-status.ts`），对扩展写出的 `agenthub-status/` 状态登记只读，不读取 `auth.json`。只呈现会话的活动分支，v1／v2 旧格式会话只读。改名、删除与清理只在确认会话未被任何 pi 进程打开时执行；同一工作目录下有未登记的 pi 进程时，未能确认的会话按占用不明处理并阻止这些操作，未登记的 pi 以 `--session <路径>` 打开其他目录的会话则无法识别。
+Pi 的会话目录按 `PI_CODING_AGENT_SESSION_DIR`、`PI_CODING_AGENT_DIR/sessions`、`~/.pi/agent/sessions` 的顺序确定，只认服务环境变量与默认目录，`settings.json` 的 `sessionDir` 和 `--session-dir` 指向的位置不会被发现。服务只写 `sessions`（改名追加 `session_info`、删除与空会话清理）和 `extensions`（受管扩展 `agenthub-status.ts`），对扩展写出的 `agenthub-status/` 状态登记只读，不读取 `auth.json`。只呈现会话的活动分支，v1／v2 旧格式会话不能改名，删除与清理照常。改名、删除与清理只在确认会话未被任何 pi 进程打开时执行；同一工作目录下有未登记的 pi 进程时，未能确认的会话按占用不明处理并阻止这些操作，未登记的 pi 以 `--session <路径>` 打开其他目录的会话则无法识别。
 
-Pi 受管扩展在 App 的 Probe 页对所选机器明确安装或移除，路径与内容固定，是唯一可经远端 RPC 安装的受管扩展；部署服务和安装 App 都不自动安装。服务升级后启动时会重写未被用户改动的旧版受管文件，改动过的文件保留并显示未安装。远端的扩展不唤醒服务：完成／失败与对话框由 Probe 轮询（`poll_seconds`，5–3600 秒）发现，两次轮询之间开启又关闭的对话框不通知。没有扩展登记的 pi（未安装、`--no-extensions`、其他 `--agent-dir`，或安装前已在运行且未 `/reload`）只有按文件静止推断的完成／失败通知，并带宽限延迟。
+Pi 受管扩展在 App 的 Probe 页对所选机器明确安装或移除，路径与内容固定，是唯一可经远端 RPC 安装的受管扩展；部署服务和安装 App 都不自动安装。服务升级后启动时会重写未被用户改动的旧版受管文件，改动过的文件保留并显示未安装。远端的扩展不唤醒服务：完成／失败与对话框由 Probe 轮询（`poll_seconds`，5–3600 秒）发现，两次轮询之间开启又关闭的对话框不通知；新会话发出第一条消息前（pi 尚未建立会话文件）弹出的对话框也不通知。没有扩展登记的 pi（未安装、`--no-extensions`、其他 `--agent-dir`，或安装前已在运行且未 `/reload`）只有按文件静止推断的完成／失败通知，并带宽限延迟。
 
 Claude hooks 仅由本机 macOS 设置页明确安装，发布和安装 App 不自动启用。远端继续轮询，不新增 hooks 配置写权限。Claude 有效旧完成可跨回合补发；Bark 新事件使用单条摘要，旧队列保留内容和分段确认。默认开关、启用基线、成功去重、凭据及 Codex 逐问题提醒保持。
 
