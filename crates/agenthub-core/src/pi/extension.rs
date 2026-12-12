@@ -231,7 +231,7 @@ pub fn manage(
             paths.agent_dir.is_dir(),
             "未找到 Pi 配置目录，请先运行一次 Pi"
         );
-        replace(&path, &existing, &rendered)?;
+        replace(&path, &existing, &rendered).map_err(|error| read_only_hint(error, &path))?;
     } else {
         match &existing {
             Existing::Missing => return Ok(report(paths, &existing, &rendered, false)),
@@ -241,11 +241,32 @@ pub fn manage(
                     inspect(&path)? == existing,
                     "Pi 扩展文件已被其他程序修改，请刷新后重试"
                 );
-                fs::remove_file(&path).context("无法删除 Pi 扩展文件")?;
+                fs::remove_file(&path)
+                    .context("无法删除 Pi 扩展文件")
+                    .map_err(|error| read_only_hint(error, &path))?;
             }
         }
     }
     Ok(report(paths, &inspect(&path)?, &rendered, true))
+}
+
+/// The Linux service may write only the Pi directories that existed when it
+/// started. Pi never creates `extensions` itself, so a fresh install hits a
+/// read-only file system; say how to make it writable.
+fn read_only_hint(error: anyhow::Error, path: &Path) -> anyhow::Error {
+    let read_only = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ReadOnlyFilesystem)
+    });
+    if !read_only {
+        return error;
+    }
+    let dir = path.parent().unwrap_or(path);
+    anyhow::anyhow!(
+        "服务无权写入 {}：Linux 服务只能写入启动时已存在的 Pi 目录。请用服务账号建立该目录后重启 agenthub-webd，再重试",
+        dir.display()
+    )
 }
 
 /// Brings an installed extension that nobody edited up to this release and
@@ -401,6 +422,24 @@ mod tests {
             })
         );
         assert_eq!(Wake::for_platform(&PlatformPaths::linux_server()), None);
+    }
+
+    #[test]
+    fn read_only_service_sandbox_explains_how_to_make_the_directory_writable() {
+        let path = Path::new("/home/example/.pi/agent/extensions/agenthub-status.ts");
+        let sandboxed =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem))
+                .context("无法创建 Pi 扩展目录");
+        let message = read_only_hint(sandboxed, path).to_string();
+        assert!(message.contains("/home/example/.pi/agent/extensions："));
+        assert!(message.contains("重启 agenthub-webd"));
+
+        let other = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            .context("无法创建 Pi 扩展目录");
+        assert_eq!(
+            read_only_hint(other, path).to_string(),
+            "无法创建 Pi 扩展目录"
+        );
     }
 
     #[test]
