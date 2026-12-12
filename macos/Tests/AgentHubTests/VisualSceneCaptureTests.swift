@@ -571,7 +571,12 @@ final class VisualSceneCaptureTests: XCTestCase {
             narrowHost.frame = NSRect(origin: .zero, size: narrowSize)
             narrowWin.contentView = narrowHost
             narrowWin.orderBack(nil)
-            try await pumpMainRunLoop(ms: 350)
+            try await pumpMainRunLoop(ms: 350) {
+                let texts = collectAllRenderedStrings(in: narrowHost)
+                return texts.contains(where: { $0.contains("owner/repo") })
+                    && texts.contains(where: { $0.contains("example.invalid") })
+                    && texts.contains(where: { $0.contains("Bark") })
+            }
             let rendered = collectAllRenderedStrings(in: narrowHost)
             XCTAssertTrue(rendered.contains(where: { $0.contains("owner/repo") }), "1000pt narrow Probe must mount CI repository filter field")
             XCTAssertTrue(rendered.contains(where: { $0.contains("example.invalid") }), "1000pt narrow Probe must mount Bark URL field")
@@ -606,7 +611,11 @@ final class VisualSceneCaptureTests: XCTestCase {
             ] {
                 store.setTheme(scheme == .light ? .light : .dark)
                 wsWin.appearance = NSAppearance(named: appName)
-                try await pumpMainRunLoop(ms: 420)
+                try await pumpMainRunLoop(ms: 420) {
+                    let texts = collectAllRenderedStrings(in: shellHost)
+                    return texts.contains("搜索标题、ID 或工作目录")
+                        && texts.contains(where: { $0.contains("程序开发/AgentHub") || $0.contains("read_workspace_v2") || $0.contains("revision") })
+                }
                 let allTexts = collectAllRenderedStrings(in: shellHost)
                 XCTAssertTrue(allTexts.contains("搜索标题、ID 或工作目录"), "\(expectedTitle) sidebar search field must mount")
                 XCTAssertTrue(
@@ -767,6 +776,18 @@ final class VisualSceneCaptureTests: XCTestCase {
     private func pumpMainRunLoop(ms: UInt64) async throws {
         try await Task.sleep(nanoseconds: ms * 1_000_000)
         await Task.yield()
+    }
+
+    /// Pumps at least `ms`, then until `mounted` holds or five seconds pass:
+    /// a slow runner may still be laying out lazy rows after the minimum. The
+    /// caller asserts the same condition, so a timeout still fails the test.
+    @MainActor
+    private func pumpMainRunLoop(ms: UInt64, until mounted: () -> Bool) async throws {
+        try await pumpMainRunLoop(ms: ms)
+        let deadline = Date().addingTimeInterval(5)
+        while !mounted(), Date() < deadline {
+            try await pumpMainRunLoop(ms: 50)
+        }
     }
 
     @MainActor
