@@ -194,8 +194,18 @@ impl Fixture {
         let mut command = Command::new(&self.binary);
         command
             .args(["--config", self.config_path.to_str().unwrap()])
+            // Every provider root the CLI may read stays inside the fixture.
+            .env("HOME", self.root.join("home"))
             .env("CLAUDE_CONFIG_DIR", &self.paths.config)
-            .env("GROK_BUILD_HOME", self.root.join("grok"));
+            .env("GROK_HOME", self.root.join("grok"))
+            .env("PI_CODING_AGENT_DIR", self.root.join("pi-agent"))
+            .env(
+                "PI_CODING_AGENT_SESSION_DIR",
+                self.root.join("pi-agent/sessions"),
+            )
+            .env("ANTIGRAVITY_HOME", self.root.join("antigravity"))
+            .env("ANTIGRAVITY_CLI_HOME", self.root.join("antigravity-cli"))
+            .env("DSH_HOME", self.root.join("dsh"));
         command
     }
     fn hook(&self, value: &Value) {
