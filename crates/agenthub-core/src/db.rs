@@ -18,7 +18,7 @@ use uuid::Uuid;
 mod encrypted_records;
 mod native_probe;
 mod notification_channels;
-pub use native_probe::NativeDelivery;
+pub use native_probe::{NativeDelivery, NativeStaged};
 pub use notification_channels::{
     notification_retry_delay_ms, NotificationChannel, NotificationDelivery, NotificationLease,
     NOTIFICATION_LIFETIME_MS,

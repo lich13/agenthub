@@ -419,9 +419,15 @@ async fn parent_dir_permission_denial_preserves_markers_and_unreadable_bark_row_
     monitor_config.probe.notifications.notify_dsh = false;
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     fixture.question("call-after-unreadable");
-    crate::run_probe_error_monitor_once(&fixture.db, &|| Ok(monitor_config.clone()))
-        .await
-        .unwrap();
+    crate::run_probe_error_monitor_once(
+        &fixture.db,
+        &|| Ok(monitor_config.clone()),
+        &mut crate::provider_monitor::ScanSchedule::new(std::path::Path::new(
+            "/Users/example/config.toml",
+        )),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         fixture.requests.lock().unwrap().len(),
         2,

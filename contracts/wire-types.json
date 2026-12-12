@@ -4367,6 +4367,13 @@
               "serde (default , deserialize_with = \"millis\")"
             ],
             "type": "i64"
+          },
+          {
+            "name": "wake",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
           }
         ],
         "kind": "struct",

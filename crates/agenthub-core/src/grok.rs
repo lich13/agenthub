@@ -295,6 +295,54 @@ pub(crate) fn notification_for_event(
     notification_snapshots_from_dirs(&root, by_id, Some(event.position))
 }
 
+/// The session a Grok hook names, located without listing the others. The
+/// flag is true once its latest turn has ended and that turn's terminal
+/// records are all on disk.
+pub(crate) fn notification_for_session(
+    paths: &GrokPaths,
+    id: &str,
+) -> Result<(crate::native_probe::NativeScan, bool)> {
+    let root = match paths.sessions().canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Default::default(), false))
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let dirs = locate_sessions(paths, id)?;
+    let by_id = SessionDirectories::from([(id.to_owned(), dirs.clone())]);
+    let scan = notification_snapshots_from_dirs(&root, by_id, None)?;
+    let settled = scan.errors == 0
+        && scan
+            .streams
+            .first()
+            .is_some_and(|stream| stream.settled_count >= stream.record_count)
+        && dirs.first().is_some_and(|dir| {
+            crate::native_probe::read_jsonl(&dir.join("events.jsonl"))
+                .is_ok_and(|events| latest_turn_ended(&events))
+        });
+    Ok((scan, settled))
+}
+
+/// Whether the last turn record is an ending: the hook fires as a turn
+/// ends, possibly before Grok has written that record.
+fn latest_turn_ended(events: &[Value]) -> bool {
+    events
+        .iter()
+        .rev()
+        .find_map(|row| match row["type"].as_str() {
+            Some("turn_ended") => Some(true),
+            Some("turn_started") => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// How long after its last write a Grok session whose turn ended without all
+/// of its terminal records keeps asking for another scan. Records that never
+/// arrive (an ambiguous or empty ending) stop costing scans after this.
+const UNSETTLED_FOLLOWUP: std::time::Duration = std::time::Duration::from_secs(300);
+
 fn notification_snapshots_from_dirs(
     root: &Path,
     by_id: SessionDirectories,
@@ -305,6 +353,7 @@ fn notification_snapshots_from_dirs(
     };
     let mut scan = NativeScan::default();
     for (id, dirs) in by_id {
+        let mut written = None;
         let read = (|| -> Result<Option<NativeStreamSnapshot>> {
             if dirs.is_empty() {
                 return Ok(None);
@@ -326,6 +375,7 @@ fn notification_snapshots_from_dirs(
             let event_path = canonical_dir.join("events.jsonl");
             let updates_path = canonical_dir.join("updates.jsonl");
             let (identity, stamp) = grok_probe_cache_stamp(&event_path, &updates_path)?;
+            written = stamp.1.max(stamp.3);
             let current_events = if let Some(position) = current_position {
                 let events = read_jsonl(&event_path)?;
                 if !event_position_current(&events, position) {
@@ -375,7 +425,18 @@ fn notification_snapshots_from_dirs(
             Ok(Some(snapshot))
         })();
         match read {
-            Ok(Some(stream)) => scan.streams.push(stream),
+            Ok(Some(stream)) => {
+                // A turn ended but its prompt, reply, or ending is still
+                // missing; a later read may complete it.
+                if stream.settled_count < stream.record_count
+                    && !written
+                        .and_then(|at: std::time::SystemTime| at.elapsed().ok())
+                        .is_some_and(|age| age >= UNSETTLED_FOLLOWUP)
+                {
+                    scan.needs_followup = true;
+                }
+                scan.streams.push(stream)
+            }
             Ok(None) => {}
             Err(_) => scan.errors += 1,
         }

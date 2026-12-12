@@ -24,7 +24,7 @@ pub(crate) fn notification_title(title: &str, id: &str, cwd: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NativeProvider {
     Grok,
@@ -156,6 +156,11 @@ impl NativeStreamSnapshot {
 pub struct NativeScan {
     pub streams: Vec<NativeStreamSnapshot>,
     pub errors: usize,
+    /// Something this scan saw can end a turn that no hook will report: a
+    /// Grok turn ended while its terminal records were still being written,
+    /// or a Pi process runs without a registration that wakes the monitor.
+    /// A turn merely in progress does not count.
+    pub needs_followup: bool,
 }
 
 pub fn event_category(event: &NativeTurnEvent) -> &str {
@@ -221,6 +226,21 @@ pub fn scan_event(
         NativeProvider::Claude | NativeProvider::Antigravity => {
             anyhow::bail!("native event scan is not supported for {provider:?}")
         }
+    }
+}
+
+/// The one session a hook names, read without the provider's other sessions.
+/// The flag is false while the session's terminal records are still being
+/// written, so the hook may read it again within its time budget.
+pub fn scan_session(provider: NativeProvider, id: &str) -> Result<(NativeScan, bool)> {
+    match provider {
+        NativeProvider::Grok => {
+            crate::grok::notification_for_session(&crate::grok::GrokPaths::default_for_user()?, id)
+        }
+        NativeProvider::Pi => {
+            crate::pi::notifications::scan_registered(&crate::pi::PiPaths::default_for_user()?, id)
+        }
+        _ => anyhow::bail!("native session scan is not supported for {provider:?}"),
     }
 }
 

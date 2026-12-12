@@ -639,7 +639,16 @@ impl Walk {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Session files whose entries this test thread has read.
+    pub(crate) static LOADED: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn load(path: &Path) -> Result<(Fold, BranchState)> {
+    #[cfg(test)]
+    LOADED.with(|loaded| loaded.borrow_mut().push(path.to_path_buf()));
     let mut walk = Walk::default();
     let (index, truncated) = walk_branch(path, |seq, id, row| walk.visit(seq, id, row))?;
     let read_warning = index.read_warning(truncated);
@@ -1078,6 +1087,8 @@ struct Catalog {
     activities: Vec<SessionActivity>,
     /// Directories, entries, and session files that could not be read.
     unreadable: usize,
+    /// See [`activity::Snapshot::wake_gaps`].
+    wake_gaps: bool,
 }
 
 impl Catalog {
@@ -1134,6 +1145,7 @@ impl Catalog {
             sessions,
             activities,
             unreadable,
+            wake_gaps: snapshot.wake_gaps(),
         }))
     }
 
@@ -1373,17 +1385,17 @@ pub(crate) struct NotificationSource {
     pub activity: SessionActivity,
 }
 
-/// Every session with its occupancy. `fresh` observes processes now;
-/// otherwise a snapshot up to two seconds old may be reused.
-/// Every readable session with its occupancy, and how many directories or
-/// session files could not be read: a source missing for that reason is not
-/// proof that it is gone.
+/// Every readable session with its occupancy, how many directories or
+/// session files could not be read (a source missing for that reason is not
+/// proof that it is gone), and whether a Pi run could end without waking the
+/// monitor. `fresh` observes processes now; otherwise a snapshot up to two
+/// seconds old may be reused.
 pub(crate) fn notification_sources(
     paths: &PiPaths,
     fresh: bool,
-) -> Result<(Vec<NotificationSource>, usize)> {
+) -> Result<(Vec<NotificationSource>, usize, bool)> {
     let Some(catalog) = Catalog::read(paths, fresh)? else {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, false));
     };
     let sources = catalog
         .sessions
@@ -1400,7 +1412,60 @@ pub(crate) fn notification_sources(
             activity,
         })
         .collect();
-    Ok((sources, catalog.unreadable))
+    Ok((sources, catalog.unreadable, catalog.wake_gaps))
+}
+
+/// The session that a live status registration names for `session_id`,
+/// read on its own: the extension's wake-up names one session, so neither
+/// the directory listing nor any other session file is read. `None` when no
+/// live registration of this account names it inside the session root, or
+/// the file holds another session; the caller then reads the catalog.
+pub(crate) fn registered_notification_source(
+    paths: &PiPaths,
+    session_id: &str,
+) -> Result<Option<NotificationSource>> {
+    let Some(root) = session_root(paths)? else {
+        return Ok(None);
+    };
+    let snapshot = activity::Snapshot::capture(paths);
+    let Some(key) = snapshot
+        .registered_session_file(&root, session_id)
+        .and_then(|file| file.strip_prefix(&root).ok())
+        .and_then(Path::to_str)
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+    let Ok(path) = locate(&root, &key) else {
+        return Ok(None);
+    };
+    let fold = cached_fold(&path)?;
+    if fold.id != session_id {
+        return Ok(None);
+    }
+    let facts = SessionFacts {
+        path: path.clone(),
+        session_id: fold.id.clone(),
+        cwd: None,
+        modified_ms: None,
+    };
+    let Some(activity) = snapshot
+        .assess(&root, &[facts])
+        .pop()
+        .filter(|activity| activity.registration.is_some())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(NotificationSource {
+        id: fold.id.clone(),
+        title: title(&fold),
+        cwd: fold.cwd.clone(),
+        record_count: fold.record_count,
+        modified_ms: modified_millis(&path),
+        key,
+        path,
+        activity,
+    }))
 }
 
 /// Pi stores a name as one trimmed line. Other control characters would

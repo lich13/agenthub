@@ -72,6 +72,11 @@ pub(crate) struct Registration {
     pub prompt: Option<RegisteredPrompt>,
     #[serde(default, deserialize_with = "millis")]
     pub updated_at_ms: i64,
+    /// The extension runs `pi-hook` when a run settles or a dialog opens.
+    /// Registrations of older extensions lack it, and their turns are only
+    /// found by scanning.
+    #[serde(default)]
+    pub wake: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -105,6 +110,16 @@ pub(crate) struct RegisteredPrompt {
 impl Registration {
     pub(crate) fn is_running(&self) -> bool {
         self.state == "running"
+    }
+
+    /// Its pid is in the process table and started when the extension says.
+    fn is_live(&self, processes: &[PiProcess]) -> bool {
+        processes.iter().any(|process| {
+            process.pid == self.pid
+                && process.started_ms.is_some_and(|started| {
+                    (started - self.started_at_ms).abs() <= START_TOLERANCE_MS
+                })
+        })
     }
 
     /// Which of several processes holding one session speaks for it: a
@@ -382,13 +397,8 @@ pub(crate) fn assess_sessions(
     let mut registered_pids = HashSet::new();
     let mut holders: HashMap<&Path, &Registration> = HashMap::new();
     for registration in registrations {
-        let live = processes.iter().any(|process| {
-            process.pid == registration.pid
-                && process.started_ms.is_some_and(|started| {
-                    (started - registration.started_at_ms).abs() <= START_TOLERANCE_MS
-                })
-        });
-        if !live || !registration.session_file.starts_with(sessions_root) {
+        if !registration.is_live(processes) || !registration.session_file.starts_with(sessions_root)
+        {
             continue;
         }
         registered_pids.insert(registration.pid);
@@ -532,6 +542,46 @@ impl Snapshot {
             ));
         }
         snapshot
+    }
+
+    /// Whether a Pi run could end without waking the monitor: the process
+    /// list is unavailable, a `pi` process has no live registration, or a
+    /// live registration comes from an extension that does not wake it.
+    pub(crate) fn wake_gaps(&self) -> bool {
+        let Some(processes) = &self.processes else {
+            return true;
+        };
+        let live: Vec<&Registration> = self
+            .registrations
+            .iter()
+            .filter(|registration| registration.is_live(processes))
+            .collect();
+        live.iter().any(|registration| !registration.wake)
+            || processes.iter().any(|process| {
+                process.named
+                    && !live
+                        .iter()
+                        .any(|registration| registration.pid == process.pid)
+            })
+    }
+
+    /// The session file that a live registration inside `sessions_root`
+    /// reports for `session_id`, as [`assess_sessions`] picks among several.
+    pub(crate) fn registered_session_file(
+        &self,
+        sessions_root: &Path,
+        session_id: &str,
+    ) -> Option<&Path> {
+        let processes = self.processes.as_deref()?;
+        self.registrations
+            .iter()
+            .filter(|registration| {
+                registration.session_id == session_id
+                    && registration.is_live(processes)
+                    && registration.session_file.starts_with(sessions_root)
+            })
+            .max_by_key(|registration| registration.precedence())
+            .map(|registration| registration.session_file.as_path())
     }
 
     /// Whether any Pi process is running. Without one, no session needs its

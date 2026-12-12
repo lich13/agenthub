@@ -277,6 +277,7 @@ fn real_cli_hooks_and_polling_share_one_claim_per_prompt_category() {
         &NativeScan {
             streams: vec![context.stream],
             errors: 0,
+            needs_followup: false,
         },
         &|| Ok(f.config.clone()),
         true,
@@ -305,6 +306,7 @@ fn real_cli_hooks_and_polling_share_one_claim_per_prompt_category() {
         &NativeScan {
             streams: vec![context.stream],
             errors: 0,
+            needs_followup: false,
         },
         &|| Ok(f.config.clone()),
         true,
@@ -394,6 +396,7 @@ fn idle_never_replays_a_baselined_terminal_record() {
     let scan = NativeScan {
         streams: vec![context.stream],
         errors: 0,
+        needs_followup: false,
     };
     let mut disabled = f.config.clone();
     disabled.probe.notifications.notify_claude = false;
@@ -428,6 +431,7 @@ fn installing_hooks_preserves_an_existing_successful_native_delivery() {
         &NativeScan {
             streams: vec![context.stream],
             errors: 0,
+            needs_followup: false,
         },
         &|| Ok(f.config.clone()),
         false,
@@ -549,6 +553,7 @@ fn polling_rechecks_failed_turns_but_delivers_valid_historical_completion() {
             &NativeScan {
                 streams: vec![context.stream],
                 errors: 0,
+                needs_followup: false,
             },
             &|| Ok(f.config.clone()),
             false,

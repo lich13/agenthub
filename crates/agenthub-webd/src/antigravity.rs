@@ -715,6 +715,16 @@ async fn scan_offline_stores(
     .await?
 }
 
+/// Whether an offline read of the hook's conversation can stop: it found the
+/// conversation with an event or nothing left unsettled. Stop may run before
+/// the store holds the conversation, or while it is being written, so a
+/// missing or unreadable conversation is read again.
+fn offline_target_settled(scan: &NativeScan) -> bool {
+    scan.streams
+        .first()
+        .is_some_and(|s| !s.events.is_empty() || s.settled_count == s.record_count)
+}
+
 async fn scan_offline_one_with_retry(
     cascade_id: &str,
     include_primary_offline: bool,
@@ -725,12 +735,9 @@ async fn scan_offline_one_with_retry(
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let scan = scan_offline_stores(Some(cascade_id), include_primary_offline).await?;
-        let settled_or_absent = match scan.streams.first() {
-            Some(s) => !s.events.is_empty() || s.settled_count == s.record_count,
-            None => scan.errors == 0,
-        };
+        let settled = offline_target_settled(&scan);
         last_scan = scan;
-        if settled_or_absent {
+        if settled {
             break;
         }
     }
@@ -757,6 +764,7 @@ pub(crate) async fn scan() -> Result<NativeScan> {
             let mut live_scan = NativeScan {
                 streams: Vec::new(),
                 errors: ambiguous_ids.len(),
+                needs_followup: false,
             };
             for (endpoint, port, mut summaries) in instances {
                 if !ambiguous_ids.is_empty() {
@@ -817,6 +825,7 @@ pub(crate) async fn scan_one(cascade_id: &str) -> Result<NativeScan> {
         return Ok(NativeScan {
             streams: Vec::new(),
             errors: 1,
+            needs_followup: false,
         });
     }
     let (endpoint, port, mut summaries) = matching.remove(0);

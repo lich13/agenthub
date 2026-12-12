@@ -19,6 +19,16 @@ pub struct NativeDelivery {
     pub event: NativeTurnEvent,
 }
 
+/// What one staging pass queued for delivery.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativeStaged {
+    pub queued: usize,
+    /// Event time of the oldest queued event that no Claude hook had already
+    /// queued for delivery. Hooks of the other providers stage through this
+    /// same table, so their events are never queued twice.
+    pub oldest_unhooked_ms: Option<i64>,
+}
+
 fn identity_record(delivery: &NativeDelivery, identity: &str) -> Result<String> {
     let mut record = serde_json::to_value(delivery)?;
     record["title"] = json!("");
@@ -96,6 +106,7 @@ impl PanelDb {
             claude_hooks,
             full_scan,
         )
+        .map(|staged| staged.queued)
     }
 
     pub fn stage_native_notifications_with_precheck(
@@ -106,7 +117,7 @@ impl PanelDb {
         load_config: &(dyn Fn() -> Result<Config> + Sync),
         claude_hooks: bool,
         full_scan: bool,
-    ) -> Result<usize> {
+    ) -> Result<NativeStaged> {
         let instance = if claude_hooks {
             Some(self.notification_instance_id()?)
         } else {
@@ -148,7 +159,7 @@ impl PanelDb {
                         )?
                         .query_row([provider.as_str()], |r| r.get(0))?;
                     if !has_residual {
-                        return Ok(0);
+                        return Ok(NativeStaged::default());
                     }
                 }
             }
@@ -187,7 +198,7 @@ impl PanelDb {
             tx.execute("UPDATE native_probe_deliveries SET status='skipped',ciphertext=NULL,nonce=NULL,updated_at=?2 WHERE provider=?1 AND status='pending'", params![provider.as_str(),Self::now()])?;
             tx.execute("UPDATE native_probe_deliveries SET ciphertext=NULL,nonce=NULL WHERE provider=?1 AND status!='delivering' AND ciphertext IS NOT NULL", [provider.as_str()])?;
             tx.commit()?;
-            return Ok(0);
+            return Ok(NativeStaged::default());
         }
         // The message-level notification upgrade has one fixed cutoff. Later
         // empty scans must not move it past a newly arrived message.
@@ -243,7 +254,7 @@ impl PanelDb {
         } else {
             0
         };
-        let mut queued = 0;
+        let mut staged = NativeStaged::default();
         if !scan.streams.is_empty() {
             let mut read_cursor = tx.prepare_cached("SELECT identity,cursor FROM native_probe_streams WHERE provider=?1 AND session_key=?2")?;
             let mut insert_delivery = tx.prepare_cached("INSERT OR IGNORE INTO native_probe_deliveries(event_key,provider,event_json,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)")?;
@@ -251,6 +262,7 @@ impl PanelDb {
                 "UPDATE native_probe_deliveries SET ciphertext=?2,nonce=?3 WHERE event_key=?1",
             )?;
             let mut touch_delivery = tx.prepare_cached("UPDATE native_probe_deliveries SET updated_at=?2 WHERE event_key=?1 AND status IN ('sent','failed','skipped','unknown') AND updated_at<?3")?;
+            let mut hook_claimed = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM probe_notification_deliveries WHERE channel='bark' AND event_key IN ('native:' || ?1, 'native:' || ?2))")?;
             let mut write_cursor = tx.prepare_cached("INSERT INTO native_probe_streams(provider,session_key,identity,cursor,updated_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(provider,session_key) DO UPDATE SET identity=excluded.identity,cursor=excluded.cursor,updated_at=excluded.updated_at WHERE identity!=excluded.identity OR cursor!=excluded.cursor")?;
             for stream in &scan.streams {
                 let old = read_cursor
@@ -351,13 +363,37 @@ impl PanelDb {
                                 ciphertext,
                                 nonce
                             ])?;
+                            // The Claude hook queues its prompt under the same
+                            // key, or under the category of a permission prompt.
+                            let hooked = match (instance.as_deref(), event.prompt_id.as_deref()) {
+                                (Some(instance), Some(prompt))
+                                    if provider == NativeProvider::Claude =>
+                                {
+                                    let category = crate::native_probe::event_category(event);
+                                    hook_claimed.query_row(
+                                        params![
+                                            delivery.event_key,
+                                            stream.prompt_event_key(prompt, category, instance)
+                                        ],
+                                        |r| r.get::<_, bool>(0),
+                                    )?
+                                }
+                                _ => false,
+                            };
+                            if !hooked {
+                                staged.oldest_unhooked_ms = Some(
+                                    staged.oldest_unhooked_ms.map_or(event.timestamp_ms, |ms| {
+                                        ms.min(event.timestamp_ms)
+                                    }),
+                                );
+                            }
                         }
                         if inserted == 0 && (cursor_exempt || event.position > stream.settled_count)
                         {
                             touch_delivery.execute(params![delivery.event_key, now, now - 3600])?;
                         }
                         if status == "pending" {
-                            queued += inserted;
+                            staged.queued += inserted;
                         }
                     }
                 }
@@ -372,7 +408,7 @@ impl PanelDb {
             }
         }
         tx.commit()?;
-        Ok(queued)
+        Ok(staged)
     }
 
     pub(crate) fn native_notification_settings_changed(
@@ -515,6 +551,18 @@ impl PanelDb {
         limit: usize,
         provider: Option<NativeProvider>,
     ) -> Result<(Vec<NativeDelivery>, usize)> {
+        self.pending_native_thread_deliveries_with_retired(limit, provider, None)
+    }
+
+    /// Pending deliveries of one thread when `thread_id` is given. The thread
+    /// is selected before the limit and before any payload is decrypted, so
+    /// a backlog of other threads cannot crowd it out.
+    pub fn pending_native_thread_deliveries_with_retired(
+        &self,
+        limit: usize,
+        provider: Option<NativeProvider>,
+        thread_id: Option<&str>,
+    ) -> Result<(Vec<NativeDelivery>, usize)> {
         let target = limit.clamp(1, 100);
         let mut conn = self.conn.lock().expect("db mutex");
         let mut decoded = Vec::new();
@@ -524,9 +572,9 @@ impl PanelDb {
         let mut first_decrypt_err: Option<anyhow::Error> = None;
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT event_key,ciphertext,nonce FROM native_probe_deliveries WHERE status='pending' AND (?1 IS NULL OR provider=?1) ORDER BY created_at,event_key",
+                "SELECT event_key,ciphertext,nonce FROM native_probe_deliveries WHERE status='pending' AND (?1 IS NULL OR provider=?1) AND (?2 IS NULL OR (json_valid(event_json) AND json_extract(event_json,'$.thread_id')=?2)) ORDER BY created_at,event_key",
             )?;
-            let mut rows = stmt.query([provider.map(NativeProvider::as_str)])?;
+            let mut rows = stmt.query(params![provider.map(NativeProvider::as_str), thread_id])?;
             while let Some(row) = rows.next()? {
                 let key: String = row.get(0)?;
                 match self.decode_native_payload_classified(&key, row.get_ref(1)?, row.get_ref(2)?)
@@ -1134,6 +1182,7 @@ mod tests {
             let partial = NativeScan {
                 streams: vec![old.streams[0].clone(), fresh.streams[0].clone()],
                 errors: 0,
+                needs_followup: false,
             };
             assert_eq!(
                 db.stage_native_notifications_from_config(
@@ -1374,6 +1423,122 @@ mod tests {
         assert_eq!(pending[0].session_key, "target");
         assert_eq!(pending[0].event.body, "test reply");
         assert_eq!(db.conn.lock().unwrap().query_row("SELECT count(*) FROM native_probe_deliveries WHERE provider='claude_code' AND status='pending'", [], |r| r.get::<_, usize>(0)).unwrap(), 101);
+    }
+
+    #[test]
+    fn pending_thread_filter_precedes_limit_and_decryption() {
+        let db = PanelDb::open_with_secret_box(
+            ":memory:",
+            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        let config = config();
+        let stage = |scan: &NativeScan| {
+            db.stage_native_notifications_from_config(
+                NativeProvider::Grok,
+                scan,
+                &|| Ok(config.clone()),
+                false,
+                true,
+            )
+            .unwrap()
+        };
+        stage(&NativeScan::default());
+        let now = jiff::Timestamp::now().as_millisecond() + 1000;
+        assert_eq!(stage(&scan("backlog", 3, now)), 3);
+        let mut target = scan("target", 1, now);
+        target.streams[0].id = "target-thread".into();
+        assert_eq!(stage(&target), 1);
+        {
+            let conn = db.conn.lock().unwrap();
+            for i in 0..101 {
+                // Older rows of other threads must never be loaded, decrypted, or retired.
+                conn.execute("INSERT INTO native_probe_deliveries(event_key,provider,event_json,status,created_at,updated_at) VALUES(?1,'grok','{\"thread_id\":\"other\"}','pending',0,0)", [format!("other-{i}")]).unwrap();
+            }
+            conn.execute("INSERT INTO native_probe_deliveries(event_key,provider,event_json,status,created_at,updated_at) VALUES('broken','grok','not json','pending',0,0)", []).unwrap();
+        }
+        let (pending, retired) = db
+            .pending_native_thread_deliveries_with_retired(
+                1,
+                Some(NativeProvider::Grok),
+                Some("target-thread"),
+            )
+            .unwrap();
+        assert_eq!(retired, 0);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].thread_id, "target-thread");
+        assert_eq!(pending[0].session_key, "target");
+        assert_eq!(
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM native_probe_deliveries WHERE status='pending'",
+                    [],
+                    |r| r.get::<_, usize>(0)
+                )
+                .unwrap(),
+            106
+        );
+    }
+
+    #[test]
+    fn staging_reports_the_oldest_event_that_no_claude_hook_queued() {
+        let db = PanelDb::open_with_secret_box(
+            ":memory:",
+            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        let config = config();
+        let stage = |provider, scan: &NativeScan, claude_hooks| {
+            db.stage_native_notifications_with_precheck(
+                provider,
+                scan,
+                None,
+                &|| Ok(config.clone()),
+                claude_hooks,
+                true,
+            )
+            .unwrap()
+        };
+        let now = jiff::Timestamp::now().as_millisecond() + 1000;
+        let event = |position: u64, prompt: &str, timestamp_ms: i64| NativeTurnEvent {
+            prompt_id: Some(prompt.into()),
+            position,
+            turn_id: format!("turn-{position}"),
+            kind: "completion".into(),
+            body: "Fixture reply".into(),
+            timestamp_ms,
+        };
+        for provider in [NativeProvider::Grok, NativeProvider::Claude] {
+            assert_eq!(
+                stage(provider, &NativeScan::default(), false),
+                NativeStaged::default()
+            );
+        }
+        let mut grok = scan("grok", 2, now);
+        std::sync::Arc::make_mut(&mut grok.streams[0].events)[1].timestamp_ms = now - 5;
+        let staged = stage(NativeProvider::Grok, &grok, false);
+        assert_eq!(staged.queued, 2);
+        assert_eq!(staged.oldest_unhooked_ms, Some(now - 5));
+        // Events already queued, by a hook or an earlier scan, are not new.
+        assert_eq!(
+            stage(NativeProvider::Grok, &grok, false),
+            NativeStaged::default()
+        );
+
+        let mut claude = scan("claude", 0, now);
+        claude.streams[0].provider = NativeProvider::Claude;
+        claude.streams[0].record_count = 2;
+        claude.streams[0].settled_count = 2;
+        claude.streams[0].events =
+            vec![event(1, "hooked", now - 10), event(2, "missed", now)].into();
+        let instance = db.notification_instance_id().unwrap();
+        let hooked = claude.streams[0].prompt_event_key("hooked", "completion", &instance);
+        db.conn.lock().unwrap().execute("INSERT INTO probe_notification_deliveries(event_key,channel,status,created_ms,updated_ms) VALUES(?1,'bark','sent',0,0)", [format!("native:{hooked}")]).unwrap();
+        let staged = stage(NativeProvider::Claude, &claude, true);
+        assert_eq!(staged.queued, 2);
+        assert_eq!(staged.oldest_unhooked_ms, Some(now));
     }
 
     #[test]
@@ -1816,6 +1981,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .into(),
             }],
+            needs_followup: false,
         }
     }
     #[test]
@@ -1931,6 +2097,7 @@ mod tests {
         let mut empty = NativeScan {
             streams: vec![],
             errors: 0,
+            needs_followup: false,
         };
         db.stage_native_notifications_from_config(
             NativeProvider::Grok,
@@ -2128,6 +2295,7 @@ mod local_provider_tests {
                 }]
                 .into(),
             }],
+            needs_followup: false,
         }
     }
     #[test]
@@ -2207,6 +2375,7 @@ mod local_provider_tests {
                 &NativeScan {
                     streams: vec![],
                     errors: 1,
+                    needs_followup: false,
                 },
                 &|| Ok(config.clone()),
                 false,
@@ -2495,6 +2664,7 @@ mod local_provider_tests {
                 settled_count: 5,
                 events: vec![].into(),
             }],
+            needs_followup: false,
         };
         assert_eq!(
             db.stage_native_notifications_from_config(
@@ -2637,6 +2807,7 @@ mod local_provider_tests {
                 make_cli_stream("old-cli-1", pre_upgrade_cli_ms),
                 make_cli_stream("new-cli-2", post_upgrade_cli_ms),
             ],
+            needs_followup: false,
         };
         assert_eq!(
             db.stage_native_notifications_from_config(

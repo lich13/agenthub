@@ -1277,3 +1277,89 @@ fn empty_cleanup_batch_reverifies_ownership_per_item_while_direct_delete_stays_i
 
     fs::remove_dir_all(paths.home).unwrap();
 }
+
+fn write_turn(path: &Path, id: &str, ended: bool, completed: bool) {
+    let mut events = format!(
+        "{{\"type\":\"turn_started\",\"session_id\":\"{id}\",\"session_relationship\":\"primary\",\"ts\":\"2026-10-30T01:00:00Z\"}}\n"
+    );
+    if ended {
+        events.push_str(
+            "{\"type\":\"turn_ended\",\"outcome\":\"completed\",\"ts\":\"2026-10-30T01:00:02Z\"}\n",
+        );
+    }
+    let mut updates = format!(
+        "{{\"timestamp\":\"2026-10-30T01:00:01Z\",\"params\":{{\"sessionId\":\"{id}\",\"_meta\":{{\"promptId\":\"p1\"}},\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"Fixture answer.\"}}}}}}}}\n"
+    );
+    if completed {
+        updates.push_str(&format!(
+            "{{\"timestamp\":\"2026-10-30T01:00:02Z\",\"params\":{{\"sessionId\":\"{id}\",\"update\":{{\"sessionUpdate\":\"turn_completed\",\"prompt_id\":\"p1\",\"stop_reason\":\"end_turn\"}}}}}}\n"
+        ));
+    }
+    fs::write(path.join("events.jsonl"), events).unwrap();
+    fs::write(path.join("updates.jsonl"), updates).unwrap();
+}
+
+#[test]
+fn hook_session_read_skips_other_sessions_and_waits_for_terminal_records() {
+    let (paths, id, path) = fixture();
+    let other_id = uuid::Uuid::new_v4().to_string();
+    let other = path.parent().unwrap().join(&other_id);
+    fs::create_dir_all(&other).unwrap();
+    fs::write(
+        other.join("summary.json"),
+        serde_json::json!({"info": {"id": other_id, "cwd": "/work"}, "generated_title": "Other"})
+            .to_string(),
+    )
+    .unwrap();
+    write_turn(&other, &other_id, true, true);
+
+    // Running, then ended without its terminal update: read again.
+    for (ended, completed) in [(false, false), (true, false), (false, true)] {
+        write_turn(&path, &id, ended, completed);
+        PROBE_READS.with(|c| c.set(0));
+        let (scan, settled) = notification_for_session(&paths, &id).unwrap();
+        assert!(!settled, "ended={ended} completed={completed}");
+        assert_eq!(scan.errors, 0);
+        assert_eq!(scan.streams.len(), 1);
+        assert!(scan.streams[0].events.is_empty());
+        assert_eq!(PROBE_READS.with(|c| c.get()), 1, "only the named session");
+    }
+    write_turn(&path, &id, true, true);
+    let (scan, settled) = notification_for_session(&paths, &id).unwrap();
+    assert!(settled);
+    assert_eq!(scan.streams.len(), 1);
+    assert_eq!(scan.streams[0].id, id);
+    assert_eq!(scan.streams[0].events.len(), 1);
+
+    // A session not written yet is read again too; a bad id is refused.
+    let missing = uuid::Uuid::new_v4().to_string();
+    let (scan, settled) = notification_for_session(&paths, &missing).unwrap();
+    assert!(!settled && scan.streams.is_empty() && scan.errors == 0);
+    assert!(notification_for_session(&paths, "../work").is_err());
+    fs::remove_dir_all(paths.home).unwrap();
+}
+
+#[test]
+fn unsettled_ending_asks_for_a_follow_up_scan_but_a_running_turn_does_not() {
+    let (paths, id, path) = fixture();
+    write_turn(&path, &id, false, false);
+    assert!(!notification_snapshots(&paths).unwrap().needs_followup);
+    write_turn(&path, &id, true, false);
+    assert!(notification_snapshots(&paths).unwrap().needs_followup);
+    // An ending whose records never arrive stops asking once it went quiet.
+    let quiet = std::time::SystemTime::now() - UNSETTLED_FOLLOWUP;
+    for name in ["events.jsonl", "updates.jsonl"] {
+        fs::File::options()
+            .write(true)
+            .open(path.join(name))
+            .unwrap()
+            .set_modified(quiet)
+            .unwrap();
+    }
+    assert!(!notification_snapshots(&paths).unwrap().needs_followup);
+    write_turn(&path, &id, true, true);
+    let scan = notification_snapshots(&paths).unwrap();
+    assert!(!scan.needs_followup);
+    assert_eq!(scan.streams[0].events.len(), 1);
+    fs::remove_dir_all(paths.home).unwrap();
+}

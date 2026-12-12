@@ -959,3 +959,42 @@ async fn summary_parent_index_keeps_both_fields_and_excludes_settled_senders() {
     calls.sort();
     assert_eq!(calls, vec![root, child, direct, nested]);
 }
+
+#[test]
+fn offline_hook_reads_again_until_the_stopped_conversation_is_on_disk() {
+    use agenthub_core::native_probe::{NativeProvider, NativeTurnEvent};
+    let stream = |events: Vec<NativeTurnEvent>, settled_count: u64| NativeStreamSnapshot {
+        provider: NativeProvider::Antigravity,
+        session_key: "fixture".into(),
+        id: "fixture".into(),
+        title: "Fixture".into(),
+        identity: "cli:fixture".into(),
+        record_count: 4,
+        settled_count,
+        events: events.into(),
+    };
+    let scan = |streams: Vec<NativeStreamSnapshot>, errors: usize| NativeScan {
+        streams,
+        errors,
+        needs_followup: false,
+    };
+    // Stop ran before the store held the conversation, or while it was
+    // being written: read again.
+    assert!(!offline_target_settled(&scan(vec![], 0)));
+    assert!(!offline_target_settled(&scan(vec![], 1)));
+    assert!(!offline_target_settled(&scan(vec![stream(vec![], 2)], 0)));
+    // The turn's event or a settled conversation ends the reads.
+    assert!(offline_target_settled(&scan(vec![stream(vec![], 4)], 0)));
+    let event = NativeTurnEvent {
+        prompt_id: None,
+        position: 4,
+        turn_id: "turn".into(),
+        kind: "completion".into(),
+        body: "Fixture done".into(),
+        timestamp_ms: 1,
+    };
+    assert!(offline_target_settled(&scan(
+        vec![stream(vec![event], 2)],
+        0
+    )));
+}
