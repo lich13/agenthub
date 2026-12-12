@@ -115,14 +115,6 @@ struct ProbeWorkspaceView: View {
         )
     }
 
-    /// Whether the Hook and Pi rows can be read on the selected machine; flips when a remote reports its capabilities.
-    private var integrationAvailability: [Bool] {
-        [
-            store.capabilities.providerHooksAvailable(target: store.target),
-            store.capabilities.piExtensionAvailable(target: store.target),
-        ]
-    }
-
     private var jobBusy: Bool {
         if startingJob { return true }
         guard let id = activeJobId else { return false }
@@ -359,9 +351,6 @@ struct ProbeWorkspaceView: View {
                   activeJobAction == "probe.installHooks" || activeJobAction == "probe.removeHooks"
             else { return }
             Task { await refreshAll(force: true) }
-        }
-        .onChange(of: integrationAvailability) { _ in
-            Task { await refreshIntegrationStatuses() }
         }
         .task(id: store.machineScope) {
             machineEpoch &+= 1
@@ -1411,27 +1400,6 @@ struct ProbeWorkspaceView: View {
             hookStatuses.removeValue(forKey: PiExtensionClient.hookKey)
             hookErrors.removeValue(forKey: PiExtensionClient.hookKey)
         }
-    }
-
-    /// A remote's capabilities usually arrive after the machine switch started `refreshAll`, so the Hook and Pi
-    /// rows are read again once they become available instead of showing "未安装" until the next manual refresh.
-    private func refreshIntegrationStatuses() async {
-        let rev = store.revision
-        let scope = store.machineScope
-        let hooksAvailable = store.capabilities.providerHooksAvailable(target: store.target)
-        let piAvailable = store.capabilities.piExtensionAvailable(target: store.target)
-        let epoch = machineEpoch
-        async let hooksOutcome: [String: Result<ClaudeHooksStatus, Error>]? = hooksAvailable
-            ? fetchHookStatuses(at: rev)
-            : nil
-        async let piOutcome: Result<ClaudeHooksStatus, Error>? = piAvailable
-            ? fetchPiExtensionResult(at: rev)
-            : nil
-        let resolvedHooks = await hooksOutcome
-        let resolvedPi = await piOutcome
-        guard store.revision == rev, store.machineScope == scope, machineEpoch == epoch else { return }
-        applyIntegrationStatuses(hooks: resolvedHooks, pi: resolvedPi)
-        syncAutoOpenIssues(machineScope: scope)
     }
 
     private func refreshStatusAndEvents(
