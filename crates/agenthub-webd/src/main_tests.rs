@@ -129,6 +129,19 @@ fn hook_request_user_input_cli_subcommand_is_internal_and_argument_free() {
 }
 
 #[test]
+fn pi_hook_matches_the_command_the_pi_extension_runs() {
+    let cli = Cli::try_parse_from([
+        "agenthub-webd",
+        "--config",
+        "/Users/example/config.toml",
+        agenthub_core::pi::extension::HOOK_COMMAND,
+    ])
+    .unwrap();
+    assert!(matches!(cli.command, Command::PiHook));
+    assert!(Cli::try_parse_from(["agenthub-webd", "pi-hook", "--thread-id", "thread-a"]).is_err());
+}
+
+#[test]
 fn legacy_import_is_hidden_and_retired() {
     use clap::CommandFactory;
     let mut command = Cli::command();
