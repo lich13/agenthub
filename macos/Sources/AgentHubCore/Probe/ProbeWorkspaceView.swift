@@ -61,8 +61,7 @@ struct ProbeWorkspaceView: View {
     @State private var startingJob = false
     @State private var activeJobAction: String?
 
-    @State private var hookStatuses: [String: ClaudeHooksStatus] = [:]
-    @State private var hookErrors: [String: String] = [:]
+    @State private var integrationStatus = ProbeIntegrationStatusState()
     @State private var pendingHookDialog: PendingHookDialog?
     @State private var hookBusy: Bool = false
     @State private var machineEpoch: UInt64 = 0
@@ -85,6 +84,14 @@ struct ProbeWorkspaceView: View {
 
     private var draft: ProbeSettingsDraft? {
         settingsSync.draft
+    }
+
+    private var hookStatuses: [String: ClaudeHooksStatus] {
+        integrationStatus.statuses
+    }
+
+    private var hookErrors: [String: String] {
+        integrationStatus.errors
     }
 
     private var settingsError: String? {
@@ -372,8 +379,7 @@ struct ProbeWorkspaceView: View {
             activeJobId = nil
             activeJobAction = nil
             pendingHookDialog = nil
-            hookStatuses = [:]
-            hookErrors = [:]
+            integrationStatus.reset()
             await refreshAll(force: false)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
@@ -1338,6 +1344,7 @@ struct ProbeWorkspaceView: View {
         refreshToken &+= 1
         let token = refreshToken
         let readFence = settingsSync.beginSettingsRead()
+        let integrationFence = integrationStatus.beginRead()
         loadingStatus = true
         defer {
             if refreshToken == token {
@@ -1368,38 +1375,19 @@ struct ProbeWorkspaceView: View {
             settingsSync.applySettingsReadError(error.localizedDescription, readFence: readFence)
         }
 
-        applyIntegrationStatuses(hooks: resolvedHooks, pi: resolvedPi)
+        applyIntegrationStatuses(hooks: resolvedHooks, pi: resolvedPi, readFence: integrationFence)
         syncAutoOpenIssues(machineScope: scope)
     }
 
     private func applyIntegrationStatuses(
         hooks: [String: Result<ClaudeHooksStatus, Error>]?,
-        pi: Result<ClaudeHooksStatus, Error>?
+        pi: Result<ClaudeHooksStatus, Error>?,
+        readFence: ProbeIntegrationStatusState.ReadFence
     ) {
         for provider in ProviderHooksClient.all.map(\.id) {
-            switch hooks?[provider] {
-            case let .success(st)?:
-                hookStatuses[provider] = st
-                hookErrors.removeValue(forKey: provider)
-            case let .failure(error)?:
-                hookStatuses.removeValue(forKey: provider)
-                hookErrors[provider] = error.localizedDescription
-            case nil:
-                hookStatuses.removeValue(forKey: provider)
-                hookErrors.removeValue(forKey: provider)
-            }
+            integrationStatus.applyRead(hooks?[provider], for: provider, readFence: readFence)
         }
-        switch pi {
-        case let .success(st)?:
-            hookStatuses[PiExtensionClient.hookKey] = st
-            hookErrors.removeValue(forKey: PiExtensionClient.hookKey)
-        case let .failure(error)?:
-            hookStatuses.removeValue(forKey: PiExtensionClient.hookKey)
-            hookErrors[PiExtensionClient.hookKey] = error.localizedDescription
-        case nil:
-            hookStatuses.removeValue(forKey: PiExtensionClient.hookKey)
-            hookErrors.removeValue(forKey: PiExtensionClient.hookKey)
-        }
+        integrationStatus.applyRead(pi, for: PiExtensionClient.hookKey, readFence: readFence)
     }
 
     private func refreshStatusAndEvents(
@@ -1582,8 +1570,7 @@ struct ProbeWorkspaceView: View {
                     at: dialog.revision
                 )
             guard store.revision == dialog.revision, machineEpoch == epoch else { return }
-            hookStatuses[dialog.provider] = st
-            hookErrors.removeValue(forKey: dialog.provider)
+            integrationStatus.applyWrite(st, for: dialog.provider)
             actionMessage = (.success, dialog.isPiExtension ? "\(dialog.name) 扩展已更新" : "\(dialog.name) Hook 已更新")
         } catch {
             guard store.revision == dialog.revision, machineEpoch == epoch else { return }

@@ -37,6 +37,16 @@ private enum HooksFixture {
         (jsonObject(args)?["provider"] as? String) ?? (forwarded(args)?.args["provider"] as? String) ?? ""
     }
 
+    /// One provider's status read, captured the way the Probe refresh collects it.
+    @MainActor
+    static func statusResult(provider: String, store: RuntimeConnectionStore, at revision: UInt64) async -> Result<ClaudeHooksStatus, Error> {
+        do {
+            return .success(try await ProviderHooksClient.status(provider: provider, store: store, at: revision))
+        } catch {
+            return .failure(error)
+        }
+    }
+
     static func probeResponse(_ cmd: String) -> Data? {
         switch cmd {
         case "probe.status":
@@ -394,5 +404,103 @@ final class ProviderHooksRemoteTests: XCTestCase {
             XCTAssertEqual(Set(HooksFixture.jsonObject(call.args)?.keys.map { $0 } ?? []), ["provider"], "status carries no request object")
         }
         XCTAssertFalse(transport.recordedCalls.contains { $0.command == "claude.hooks" }, "mounting the panel writes nothing")
+    }
+
+    // MARK: - 6. A slow status read issued before a confirmed install or remove never overwrites the write's result
+
+    @MainActor
+    func testSlowRemoteHookStatusReadIssuedBeforeInstallIsDroppedAfterInstallSucceeds() async throws {
+        final class RemoteHooks: @unchecked Sendable {
+            let lock = NSLock()
+            var installed: Set<String> = []
+            var holdGrokStatus = true
+            var heldReads = 0
+            var released = false
+        }
+        let state = RemoteHooks()
+        let transport = MockRuntimeTransport { cmd, args in
+            switch cmd {
+            case "remote.get":
+                return Data(HooksFixture.remoteConnection.utf8)
+            case "remote.invoke":
+                guard let inner = HooksFixture.forwarded(args) else { return Data("{}".utf8) }
+                let provider = inner.args["provider"] as? String ?? ""
+                switch inner.command {
+                case "system.capabilities":
+                    return protocol2CapabilitiesFixture(remote: true)
+                case "claude.hooksStatus":
+                    // The remote reads the file when the request arrives; its reply may land much later
+                    let (installed, hold) = state.lock.withLock { () -> (Bool, Bool) in
+                        let hold = provider == "grok" && state.holdGrokStatus
+                        if hold { state.heldReads += 1 }
+                        return (state.installed.contains(provider), hold)
+                    }
+                    if hold {
+                        let deadline = Date().addingTimeInterval(5)
+                        while !state.lock.withLock({ state.released }), Date() < deadline {
+                            try await Task.sleep(nanoseconds: 10_000_000)
+                        }
+                    }
+                    return Data(HooksFixture.status(installed: installed, path: HooksFixture.path(for: provider)).utf8)
+                case "claude.hooks":
+                    let request = inner.args["request"] as? [String: Any] ?? [:]
+                    let install = request["action"] as? String == "install"
+                    state.lock.withLock {
+                        if install { state.installed.insert(provider) } else { state.installed.remove(provider) }
+                    }
+                    return Data(HooksFixture.status(installed: install, path: HooksFixture.path(for: provider)).utf8)
+                default:
+                    return HooksFixture.probeResponse(inner.command) ?? Data("{}".utf8)
+                }
+            default:
+                return Data("{}".utf8)
+            }
+        }
+        let suite = "com.lich13.agenthub.hooks.fence.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RuntimeConnectionStore(transport: transport, defaults: defaults)
+        await store.bootstrap()
+        XCTAssertEqual(store.target, .remote)
+        let rev = store.revision
+
+        // A refresh takes its fence, then reads every provider; Grok's reply is held on the slow remote
+        var rows = ProbeIntegrationStatusState()
+        let refreshFence = rows.beginRead()
+        let slowGrok = Task { @MainActor in
+            await HooksFixture.statusResult(provider: "grok", store: store, at: rev)
+        }
+        let claudeRead = await HooksFixture.statusResult(provider: "claude", store: store, at: rev)
+        let heldDeadline = Date().addingTimeInterval(5)
+        while state.lock.withLock({ state.heldReads }) == 0, Date() < heldDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(state.lock.withLock { state.heldReads }, 1, "Grok's status read is in flight")
+
+        // The confirmed install finishes while that read is still out
+        let installed = try await ProviderHooksClient.apply(provider: "grok", action: "install", store: store, at: rev)
+        rows.applyWrite(installed, for: "grok")
+        XCTAssertEqual(rows.statuses["grok"]?.installed, true)
+
+        state.lock.withLock { state.released = true }
+        let staleGrok = await slowGrok.value
+        XCTAssertEqual(try staleGrok.get().installed, false, "the slow reply carries the state from before the install")
+        XCTAssertFalse(rows.applyRead(staleGrok, for: "grok", readFence: refreshFence), "a read issued before the install is dropped")
+        XCTAssertEqual(rows.statuses["grok"]?.installed, true, "the row keeps the install result")
+        XCTAssertFalse(rows.applyRead(.failure(AgentHubFFIError("读取超时")), for: "grok", readFence: refreshFence))
+        XCTAssertNil(rows.errors["grok"], "a stale read error does not replace the install result either")
+        XCTAssertTrue(rows.applyRead(claudeRead, for: "claude", readFence: refreshFence), "the same refresh still applies providers nobody wrote")
+        XCTAssertEqual(rows.statuses["claude"]?.installed, false)
+
+        // A read issued after the install applies as usual; a later remove fences that read in turn
+        state.lock.withLock { state.holdGrokStatus = false }
+        let nextFence = rows.beginRead()
+        let freshGrok = await HooksFixture.statusResult(provider: "grok", store: store, at: rev)
+        XCTAssertTrue(rows.applyRead(freshGrok, for: "grok", readFence: nextFence))
+        XCTAssertEqual(rows.statuses["grok"]?.installed, true)
+        let removed = try await ProviderHooksClient.apply(provider: "grok", action: "remove", store: store, at: rev)
+        rows.applyWrite(removed, for: "grok")
+        XCTAssertFalse(rows.applyRead(freshGrok, for: "grok", readFence: nextFence), "a read from before the remove is dropped")
+        XCTAssertEqual(rows.statuses["grok"]?.installed, false, "the row keeps the remove result")
     }
 }
