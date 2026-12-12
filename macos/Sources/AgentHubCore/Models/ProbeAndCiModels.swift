@@ -774,6 +774,19 @@ public struct ClaudeHooksStatus: Codable, Equatable, Sendable {
     public var installed: Bool
     public var managedCount: Int
     public var configPath: String?
+    /// Claude Code `disableAllHooks: true` switches every Hook off; services before v2.1.46 omit it.
+    public var disabled = false
+    /// Why the service refuses to write here, such as an ownership conflict or a read-only mount.
+    public var blockedReason: String?
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        installed = try c.decode(Bool.self, forKey: .installed)
+        managedCount = try c.decode(Int.self, forKey: .managedCount)
+        configPath = try c.decodeIfPresent(String.self, forKey: .configPath)
+        disabled = try c.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
+        blockedReason = try c.decodeIfPresent(String.self, forKey: .blockedReason)
+    }
 }
 
 // MARK: - GitHub CI Snapshot & Pure Domain Functions

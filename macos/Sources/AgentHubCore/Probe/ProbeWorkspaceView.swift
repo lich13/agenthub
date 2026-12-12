@@ -24,9 +24,9 @@ private struct PendingHookDialog: Equatable, Sendable {
 
 private enum HostIntegrationEntryKind: Equatable {
     case codex(hookStatus: String?, actualCount: Int, staleCount: Int, path: String, unavailable: Bool)
-    case localProvider(provider: String, installed: Bool, count: Int, path: String, error: String?)
+    case providerHook(provider: String, status: ClaudeHooksStatus?, path: String, error: String?)
     case piExtension(installed: Bool, count: Int, path: String, error: String?)
-    case remoteReadOnly
+    case upgradeRequired
     case dshDirect(path: String)
 }
 
@@ -115,6 +115,14 @@ struct ProbeWorkspaceView: View {
         )
     }
 
+    /// Whether the Hook and Pi rows can be read on the selected machine; flips when a remote reports its capabilities.
+    private var integrationAvailability: [Bool] {
+        [
+            store.capabilities.providerHooksAvailable(target: store.target),
+            store.capabilities.piExtensionAvailable(target: store.target),
+        ]
+    }
+
     private var jobBusy: Bool {
         if startingJob { return true }
         guard let id = activeJobId else { return false }
@@ -154,41 +162,36 @@ struct ProbeWorkspaceView: View {
             )
         )
 
-        var localCapableProviders: [(id: String, brand: AgentBrandId, name: String)] = [
-            ("claude", .claude, "Claude Code"),
-            ("grok", .grok, "Grok Build"),
-        ]
-        if store.capabilities.antigravityNotifications {
-            localCapableProviders.append(("antigravity", .antigravity, "Antigravity"))
-        }
-        for p in localCapableProviders {
-            if store.target == .remote {
-                items.append(
-                    HostIntegrationEntry(
-                        id: p.id,
-                        brand: p.brand,
-                        name: p.name,
-                        isReady: statusError == nil,
-                        hasError: false,
-                        needsRepair: false,
-                        kind: .remoteReadOnly
+        let hooksAvailable = store.capabilities.providerHooksAvailable(target: store.target)
+        let hooksNeedUpgrade = store.capabilities.providerHooksNeedUpgrade(target: store.target)
+        if hooksAvailable || hooksNeedUpgrade {
+            for p in ProviderHooksClient.visibleProviders(store.capabilities) {
+                guard hooksAvailable else {
+                    items.append(
+                        HostIntegrationEntry(
+                            id: p.id,
+                            brand: p.brand,
+                            name: p.name,
+                            isReady: false,
+                            hasError: false,
+                            needsRepair: false,
+                            kind: .upgradeRequired
+                        )
                     )
-                )
-            } else {
+                    continue
+                }
                 let st = hookStatuses[p.id]
                 let err = hookErrors[p.id]
-                let installed = st?.installed ?? false
-                let count = st?.managedCount ?? 0
                 let path = st?.configPath ?? (err == nil ? "未返回路径" : "状态不可用")
                 items.append(
                     HostIntegrationEntry(
                         id: p.id,
                         brand: p.brand,
                         name: p.name,
-                        isReady: installed && err == nil,
+                        isReady: (st?.installed ?? false) && err == nil,
                         hasError: err != nil,
-                        needsRepair: false,
-                        kind: .localProvider(provider: p.id, installed: installed, count: count, path: path, error: err)
+                        needsRepair: st?.attentionNotes.isEmpty == false,
+                        kind: .providerHook(provider: p.id, status: st, path: path, error: err)
                     )
                 )
             }
@@ -356,6 +359,9 @@ struct ProbeWorkspaceView: View {
                   activeJobAction == "probe.installHooks" || activeJobAction == "probe.removeHooks"
             else { return }
             Task { await refreshAll(force: true) }
+        }
+        .onChange(of: integrationAvailability) { _ in
+            Task { await refreshIntegrationStatuses() }
         }
         .task(id: store.machineScope) {
             machineEpoch &+= 1
@@ -784,22 +790,46 @@ struct ProbeWorkspaceView: View {
                 }
             }
         ) {
-            VStack(spacing: 0) {
-                ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                    if index > 0 {
-                        Rectangle()
-                            .fill(palette.borderSubtle.color)
-                            .frame(height: 1)
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(spacing: 0) {
+                    ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                        if index > 0 {
+                            Rectangle()
+                                .fill(palette.borderSubtle.color)
+                                .frame(height: 1)
+                        }
+                        hostEntryRow(entry, isNarrow: isNarrow)
                     }
-                    hostEntryRow(entry, isNarrow: isNarrow)
+                }
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.elevated.color))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
+                )
+
+                if entries.contains(where: { $0.kind == .upgradeRequired }) {
+                    providerHooksUpgradeNotice
                 }
             }
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.elevated.color))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
-            )
         }
+    }
+
+    /// Same prompt as an unsupported provider workspace: an older remote service cannot read or write Hooks.
+    private var providerHooksUpgradeNotice: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("当前远端服务尚未支持写入 Hook")
+                .font(DesignFonts.body(13, weight: .semibold))
+                .foregroundStyle(palette.textPrimary.color)
+            Text("请前往「设置 → 更新与维护」升级远端 agenthub-webd 服务。")
+                .font(DesignFonts.body(12))
+                .foregroundStyle(palette.textMuted.color)
+            Button("前往更新远端服务") {
+                store.activeWorkspace = .ops
+                store.settingsSection = .maintenance
+            }
+            .buttonStyle(SecondaryButtonStyle())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -890,15 +920,20 @@ struct ProbeWorkspaceView: View {
                 .padding(.vertical, 6)
             }
 
-        case let .localProvider(provider, installed, count, path, hookErr):
+        case let .providerHook(provider, st, path, hookErr):
+            let installed = st?.installed ?? false
+            let count = st?.managedCount ?? 0
             managedIntegrationRow(
                 entry,
                 provider: provider,
                 installed: installed,
+                stateChip: providerHookStateChip(st),
                 countChip: "\(count) 条托管",
+                canInstall: st?.installBlocked != true,
                 canRemove: installed || count > 0,
                 path: path,
                 hookErr: hookErr,
+                notes: st?.attentionNotes ?? [],
                 writeTitle: installed ? "重新写入 Hook" : "写入通知 Hook",
                 removeTitle: "移除 Hook",
                 isNarrow: isNarrow
@@ -909,23 +944,25 @@ struct ProbeWorkspaceView: View {
                 entry,
                 provider: PiExtensionClient.hookKey,
                 installed: installed,
+                stateChip: nil,
                 countChip: nil,
+                canInstall: true,
                 canRemove: installed || count > 0,
                 path: path,
                 hookErr: hookErr,
+                notes: [],
                 writeTitle: installed ? "重新安装扩展" : "安装通知扩展",
                 removeTitle: "移除扩展",
                 isNarrow: isNarrow
             )
 
-        case .remoteReadOnly:
+        case .upgradeRequired:
             HStack(spacing: 8) {
                 AgentBrandIcon(entry.brand, size: 16)
                 Text(entry.name)
                     .font(DesignFonts.body(13, weight: .semibold))
                     .foregroundStyle(palette.textPrimary.color)
-                StatusChip("仅限本机", tone: .neutral)
-                StatusChip("远端只读轮询", tone: .info)
+                StatusChip("远端服务待升级", tone: .warning)
                 Spacer(minLength: 8)
             }
             .padding(.horizontal, 12)
@@ -953,16 +990,31 @@ struct ProbeWorkspaceView: View {
         }
     }
 
+    /// A refused write or Hooks switched off by Claude Code outranks the installed state.
+    private func providerHookStateChip(_ st: ClaudeHooksStatus?) -> (text: String, tone: StatusChipTone)? {
+        guard let st else { return nil }
+        if st.installBlocked { return (text: "无法写入", tone: .warning) }
+        if st.disabled { return (text: "已停用", tone: .warning) }
+        return nil
+    }
+
+    private func installedChip(_ installed: Bool) -> (text: String, tone: StatusChipTone) {
+        installed ? (text: "已安装", tone: .success) : (text: "未安装", tone: .warning)
+    }
+
     /// Row for an integration this app writes and removes itself: provider Hooks and the Pi extension.
     @ViewBuilder
     private func managedIntegrationRow(
         _ entry: HostIntegrationEntry,
         provider: String,
         installed: Bool,
+        stateChip: (text: String, tone: StatusChipTone)?,
         countChip: String?,
+        canInstall: Bool,
         canRemove: Bool,
         path: String,
         hookErr: String?,
+        notes: [String],
         writeTitle: String,
         removeTitle: String,
         isNarrow: Bool
@@ -977,7 +1029,7 @@ struct ProbeWorkspaceView: View {
             )
         }
         .buttonStyle(SecondaryButtonStyle())
-        .disabled(hookBusy)
+        .disabled(hookBusy || !canInstall)
 
         let removeBtn = Button(removeTitle) {
             pendingHookDialog = PendingHookDialog(
@@ -991,7 +1043,8 @@ struct ProbeWorkspaceView: View {
         .buttonStyle(SecondaryButtonStyle())
         .disabled(hookBusy || !canRemove)
 
-        if isNarrow || (hookErr?.isEmpty == false) {
+        let chip = stateChip ?? installedChip(installed)
+        if isNarrow || (hookErr?.isEmpty == false) || !notes.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     AgentBrandIcon(entry.brand, size: 16)
@@ -1001,7 +1054,7 @@ struct ProbeWorkspaceView: View {
                     if hookErr != nil {
                         StatusChip("读取失败", tone: .danger)
                     } else {
-                        StatusChip(installed ? "已安装" : "未安装", tone: installed ? .success : .warning)
+                        StatusChip(chip.text, tone: chip.tone)
                     }
                     if let countChip {
                         StatusChip(countChip, tone: .neutral)
@@ -1017,6 +1070,13 @@ struct ProbeWorkspaceView: View {
                     Text(hookErr)
                         .font(DesignFonts.body(12))
                         .foregroundStyle(palette.errFg.color)
+                } else {
+                    ForEach(notes, id: \.self) { note in
+                        Text(note)
+                            .font(DesignFonts.body(12))
+                            .foregroundStyle(palette.warnFg.color)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 FlowButtonRow(spacing: 8, lineSpacing: 8) {
                     writeBtn
@@ -1032,7 +1092,7 @@ struct ProbeWorkspaceView: View {
                     .foregroundStyle(palette.textPrimary.color)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-                StatusChip(installed ? "已安装" : "未安装", tone: installed ? .success : .warning)
+                StatusChip(chip.text, tone: chip.tone)
                 if let countChip {
                     StatusChip(countChip, tone: .neutral)
                 }
@@ -1257,31 +1317,22 @@ struct ProbeWorkspaceView: View {
 
     private func fetchSingleHookResult(provider: String, at rev: UInt64) async -> Result<ClaudeHooksStatus, Error> {
         do {
-            let st: ClaudeHooksStatus = try await store.rpc(
-                "claude.hooks",
-                args: [
-                    "request": .object(["action": .string("status"), "confirmed": .bool(false)]),
-                    "provider": .string(provider),
-                ],
-                localOnly: true,
-                at: rev
-            )
-            return .success(st)
+            return .success(try await ProviderHooksClient.status(provider: provider, store: store, at: rev))
         } catch {
             return .failure(error)
         }
     }
 
-    private func fetchLocalHookStatuses(at rev: UInt64) async -> [String: Result<ClaudeHooksStatus, Error>] {
-        // Unconditionally fetch all 3 local-capable hook providers so startup capability races
-        // never transiently render Antigravity as "未安装".
-        async let claude = fetchSingleHookResult(provider: "claude", at: rev)
-        async let grok = fetchSingleHookResult(provider: "grok", at: rev)
-        async let antigravity = fetchSingleHookResult(provider: "antigravity", at: rev)
+    private func fetchHookStatuses(at rev: UInt64) async -> [String: Result<ClaudeHooksStatus, Error>] {
+        // Fetch all three Hook providers regardless of the Antigravity capability so startup capability
+        // races never transiently render Antigravity as "未安装".
+        async let claude = fetchSingleHookResult(provider: ProviderHooksClient.claude.id, at: rev)
+        async let grok = fetchSingleHookResult(provider: ProviderHooksClient.grok.id, at: rev)
+        async let antigravity = fetchSingleHookResult(provider: ProviderHooksClient.antigravity.id, at: rev)
         return [
-            "claude": await claude,
-            "grok": await grok,
-            "antigravity": await antigravity,
+            ProviderHooksClient.claude.id: await claude,
+            ProviderHooksClient.grok.id: await grok,
+            ProviderHooksClient.antigravity.id: await antigravity,
         ]
     }
 
@@ -1296,7 +1347,7 @@ struct ProbeWorkspaceView: View {
     private func refreshAll(force: Bool) async {
         let rev = store.revision
         let scope = store.machineScope
-        let isLocal = (store.target == .local)
+        let hooksAvailable = store.capabilities.providerHooksAvailable(target: store.target)
         let piAvailable = store.capabilities.piExtensionAvailable(target: store.target)
         refreshToken &+= 1
         let token = refreshToken
@@ -1310,10 +1361,10 @@ struct ProbeWorkspaceView: View {
 
         async let statusAndEvents: Void = refreshStatusAndEvents(force: force, boundRevision: rev, boundScope: scope)
         async let settingsOutcome = fetchSettingsResult(at: rev)
-        async let hooksOutcome: [String: Result<ClaudeHooksStatus, Error>] = isLocal
-            ? fetchLocalHookStatuses(at: rev)
-            : [:]
-        // The Pi extension lives on the selected machine, so its status is read there, local or remote.
+        // Provider Hooks and the Pi extension live on the selected machine, so their status is read there.
+        async let hooksOutcome: [String: Result<ClaudeHooksStatus, Error>]? = hooksAvailable
+            ? fetchHookStatuses(at: rev)
+            : nil
         async let piOutcome: Result<ClaudeHooksStatus, Error>? = piAvailable
             ? fetchPiExtensionResult(at: rev)
             : nil
@@ -1331,22 +1382,28 @@ struct ProbeWorkspaceView: View {
             settingsSync.applySettingsReadError(error.localizedDescription, readFence: readFence)
         }
 
-        if isLocal {
-            for (provider, result) in resolvedHooks {
-                switch result {
-                case let .success(st):
-                    hookStatuses[provider] = st
-                    hookErrors.removeValue(forKey: provider)
-                case let .failure(error):
-                    hookStatuses.removeValue(forKey: provider)
-                    hookErrors[provider] = error.localizedDescription
-                }
+        applyIntegrationStatuses(hooks: resolvedHooks, pi: resolvedPi)
+        syncAutoOpenIssues(machineScope: scope)
+    }
+
+    private func applyIntegrationStatuses(
+        hooks: [String: Result<ClaudeHooksStatus, Error>]?,
+        pi: Result<ClaudeHooksStatus, Error>?
+    ) {
+        for provider in ProviderHooksClient.all.map(\.id) {
+            switch hooks?[provider] {
+            case let .success(st)?:
+                hookStatuses[provider] = st
+                hookErrors.removeValue(forKey: provider)
+            case let .failure(error)?:
+                hookStatuses.removeValue(forKey: provider)
+                hookErrors[provider] = error.localizedDescription
+            case nil:
+                hookStatuses.removeValue(forKey: provider)
+                hookErrors.removeValue(forKey: provider)
             }
-        } else {
-            hookStatuses.removeAll()
-            hookErrors.removeAll()
         }
-        switch resolvedPi {
+        switch pi {
         case let .success(st)?:
             hookStatuses[PiExtensionClient.hookKey] = st
             hookErrors.removeValue(forKey: PiExtensionClient.hookKey)
@@ -1357,6 +1414,26 @@ struct ProbeWorkspaceView: View {
             hookStatuses.removeValue(forKey: PiExtensionClient.hookKey)
             hookErrors.removeValue(forKey: PiExtensionClient.hookKey)
         }
+    }
+
+    /// A remote's capabilities usually arrive after the machine switch started `refreshAll`, so the Hook and Pi
+    /// rows are read again once they become available instead of showing "未安装" until the next manual refresh.
+    private func refreshIntegrationStatuses() async {
+        let rev = store.revision
+        let scope = store.machineScope
+        let hooksAvailable = store.capabilities.providerHooksAvailable(target: store.target)
+        let piAvailable = store.capabilities.piExtensionAvailable(target: store.target)
+        let epoch = machineEpoch
+        async let hooksOutcome: [String: Result<ClaudeHooksStatus, Error>]? = hooksAvailable
+            ? fetchHookStatuses(at: rev)
+            : nil
+        async let piOutcome: Result<ClaudeHooksStatus, Error>? = piAvailable
+            ? fetchPiExtensionResult(at: rev)
+            : nil
+        let resolvedHooks = await hooksOutcome
+        let resolvedPi = await piOutcome
+        guard store.revision == rev, store.machineScope == scope, machineEpoch == epoch else { return }
+        applyIntegrationStatuses(hooks: resolvedHooks, pi: resolvedPi)
         syncAutoOpenIssues(machineScope: scope)
     }
 
@@ -1530,21 +1607,15 @@ struct ProbeWorkspaceView: View {
             }
         }
         do {
-            let st: ClaudeHooksStatus
-            if dialog.isPiExtension {
-                // Unlike the provider Hooks, the Pi extension is written on the selected machine, remote included.
-                st = try await PiExtensionClient.apply(action: dialog.action, store: store, at: dialog.revision)
-            } else {
-                st = try await store.rpc(
-                    "claude.hooks",
-                    args: [
-                        "request": .object(["action": .string(dialog.action), "confirmed": .bool(true)]),
-                        "provider": .string(dialog.provider),
-                    ],
-                    localOnly: true,
+            // Both are written on the selected machine, remote included.
+            let st = dialog.isPiExtension
+                ? try await PiExtensionClient.apply(action: dialog.action, store: store, at: dialog.revision)
+                : try await ProviderHooksClient.apply(
+                    provider: dialog.provider,
+                    action: dialog.action,
+                    store: store,
                     at: dialog.revision
                 )
-            }
             guard store.revision == dialog.revision, machineEpoch == epoch else { return }
             hookStatuses[dialog.provider] = st
             hookErrors.removeValue(forKey: dialog.provider)
