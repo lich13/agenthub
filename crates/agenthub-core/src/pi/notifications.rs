@@ -48,11 +48,29 @@ pub fn scan(paths: &PiPaths) -> Result<NativeScan> {
     scan_matching(paths, true, |_| true)
 }
 
-/// `selected` is a session id; the delivery queue rechecks one thread.
+/// `selected` is a session id, looked up in the whole catalog.
 pub fn scan_selected(paths: &PiPaths, selected: Option<&str>) -> Result<NativeScan> {
     scan_matching(paths, true, |source| {
         selected.is_none_or(|id| id == source.id)
     })
+}
+
+/// The session a queued event came from, located by the key it was staged
+/// under: the delivery queue rechecks one event right before sending it, so
+/// only that file is read, against processes observed now. A file that is
+/// gone or now holds another session yields no stream; one that cannot be
+/// read is a scan error, which keeps the event pending.
+pub(crate) fn scan_key(paths: &PiPaths, key: &str, session_id: &str) -> NativeScan {
+    let mut scan = NativeScan::default();
+    match sessions::keyed_notification_source(paths, key, session_id) {
+        Ok(Some(source)) => match stream(paths, &source, jiff::Timestamp::now().as_millisecond()) {
+            Ok((stream, _)) => scan.streams.push(stream),
+            Err(_) => scan.errors = 1,
+        },
+        Ok(None) => {}
+        Err(_) => scan.errors = 1,
+    }
+    scan
 }
 
 /// Whether a Pi run could end, or a dialog open, without waking the monitor:

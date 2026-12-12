@@ -1449,29 +1449,83 @@ pub(crate) fn registered_notification_source(
     if fold.id != session_id {
         return Ok(None);
     }
+    Ok(lone_source(&root, &snapshot, key, path, &fold)
+        .filter(|source| source.activity.registration.is_some()))
+}
+
+/// The session file at `key`, read on its own for the delivery queue's
+/// recheck of one queued event: neither the directory listing nor any other
+/// session file is read, and processes are observed now. `None` when the
+/// file is gone, is not one the catalog would list, or holds another session
+/// than `session_id`; an error when it cannot be read, which is no proof
+/// that it is gone.
+pub(crate) fn keyed_notification_source(
+    paths: &PiPaths,
+    key: &str,
+    session_id: &str,
+) -> Result<Option<NotificationSource>> {
+    let Some(root) = session_root(paths)? else {
+        return Ok(None);
+    };
+    if validate_session_key(key).is_err() {
+        return Ok(None);
+    }
+    if let Err(error) = fs::symlink_metadata(root.join(key)) {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(error).context("无法读取 Pi 会话文件");
+    }
+    // Links, and files below a linked directory, are not listed either.
+    let Ok(path) = locate(&root, key) else {
+        return Ok(None);
+    };
+    let fold = match cached_fold(&path) {
+        Ok(fold) => fold,
+        Err(error) if unreadable_session(&error) => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    if fold.id != session_id {
+        return Ok(None);
+    }
+    let snapshot = activity::Snapshot::capture(paths);
+    Ok(lone_source(&root, &snapshot, key.to_owned(), path, &fold))
+}
+
+/// One session with its occupancy, judged without the other sessions of the
+/// root. They only decide whether an unregistered process in the same
+/// directory counts as holding this session or as possibly holding it; both
+/// keep it from being inactive, which is all its notifications depend on.
+fn lone_source(
+    root: &Path,
+    snapshot: &activity::Snapshot,
+    key: String,
+    path: PathBuf,
+    fold: &Fold,
+) -> Option<NotificationSource> {
+    let attribute = snapshot.has_pi_processes();
+    let cwd = fold.cwd.as_str();
     let facts = SessionFacts {
         path: path.clone(),
         session_id: fold.id.clone(),
-        cwd: None,
-        modified_ms: None,
+        cwd: (attribute && !cwd.is_empty()).then(|| {
+            Path::new(cwd)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(cwd))
+        }),
+        modified_ms: attribute.then(|| modified_millis(&path)).flatten(),
     };
-    let Some(activity) = snapshot
-        .assess(&root, &[facts])
-        .pop()
-        .filter(|activity| activity.registration.is_some())
-    else {
-        return Ok(None);
-    };
-    Ok(Some(NotificationSource {
+    let activity = snapshot.assess(root, &[facts]).pop()?;
+    Some(NotificationSource {
         id: fold.id.clone(),
-        title: title(&fold),
+        title: title(fold),
         cwd: fold.cwd.clone(),
         record_count: fold.record_count,
         modified_ms: modified_millis(&path),
         key,
         path,
         activity,
-    }))
+    })
 }
 
 /// Pi stores a name as one trimmed line. Other control characters would

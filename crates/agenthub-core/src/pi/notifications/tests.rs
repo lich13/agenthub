@@ -486,6 +486,103 @@ fn recheck_by_session_id_reproduces_the_staged_event() {
 }
 
 #[test]
+fn delivery_recheck_reads_only_the_queued_session_file() {
+    let mut f = Fixture::new();
+    let t = now_ms() - 5_000;
+    f.push([
+        user("u1", None, t),
+        assistant("a1", "u1", t + 1, "stop", "Done."),
+    ]);
+    f.register(settled(Some("a1"), false));
+    let staged = f.stream();
+    let event = staged.events[0].clone();
+    let current = |scan: &NativeScan| {
+        assert_eq!(scan.errors, 0);
+        scan.streams.iter().any(|stream| {
+            stream.session_key == staged.session_key
+                && stream.event_key(&event) == staged.event_key(&event)
+                && stream
+                    .events
+                    .iter()
+                    .any(|current| native_probe::same_event(current, &event))
+        })
+    };
+    // A neighbour that a catalog read would open, changed before every
+    // recheck so that no cached read of it could hide one.
+    let neighbour = f
+        .paths
+        .sessions
+        .join(PROJECT)
+        .join("2026-01-01T00-00-00-000Z_neighbour.jsonl");
+    let mut neighbour_body = format!(
+        "{}\n",
+        json!({"type": "session", "version": 3, "id": "neighbour", "timestamp": iso(t), "cwd": CWD})
+    );
+    let mut recheck = |f: &Fixture| {
+        neighbour_body.push_str(&format!("{}\n", user("n1", None, t)));
+        fs::write(&neighbour, &neighbour_body).unwrap();
+        crate::pi::sessions::LOADED.with(|loaded| loaded.borrow_mut().clear());
+        let scan = scan_key(&f.paths, &f.key, SESSION_ID);
+        let loaded = crate::pi::sessions::LOADED.with(|loaded| loaded.take());
+        assert!(
+            loaded.iter().all(|path| path.ends_with(&f.key)),
+            "{loaded:?}"
+        );
+        scan
+    };
+
+    // Pi renames the session after the reply; the registration then goes
+    // away with the process.
+    f.push([row(
+        "session_info",
+        "i1",
+        Some("a1"),
+        t + 2,
+        json!({"name": "Renamed"}),
+    )]);
+    assert!(current(&recheck(&f)));
+    f.unregister();
+    assert!(current(&recheck(&f)));
+
+    // Occupancy is judged now: a Pi process in the session's directory may
+    // still follow up the reply it just wrote.
+    f.unregistered_process();
+    assert!(!current(&recheck(&f)));
+    f.unregister();
+    assert!(current(&recheck(&f)));
+
+    // Another file under the same key is another source.
+    #[cfg(unix)]
+    {
+        let copy = f.path().with_extension("copy");
+        fs::copy(f.path(), &copy).unwrap();
+        fs::rename(&copy, f.path()).unwrap();
+        assert!(!current(&recheck(&f)));
+    }
+
+    // So is a file that holds another session, and a file that is gone.
+    assert!(scan_key(&f.paths, &f.key, "other").streams.is_empty());
+    fs::remove_file(f.path()).unwrap();
+    let gone = scan_key(&f.paths, &f.key, SESSION_ID);
+    assert_eq!((gone.errors, gone.streams.len()), (0, 0));
+
+    // A file that cannot be read keeps the event pending.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            f.push([user("u2", Some("i1"), t + 3)]);
+            let project = f.paths.sessions.join(PROJECT);
+            fs::set_permissions(&project, fs::Permissions::from_mode(0o000)).unwrap();
+            let blocked = scan_key(&f.paths, &f.key, SESSION_ID);
+            fs::set_permissions(&project, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!((blocked.errors, blocked.streams.len()), (1, 0));
+        }
+    }
+}
+
+#[test]
 fn old_unregistered_sessions_are_listed_without_events() {
     let mut f = Fixture::new();
     let t = now_ms() - 3 * RECENT_MS;

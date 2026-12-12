@@ -1188,7 +1188,12 @@ async fn native_source_state(candidate: &Candidate) -> Option<Result<bool>> {
         } else {
             let target = delivery.clone();
             agenthub_core::read_tasks::spawn_blocking(move || {
-                native_probe::scan_event(target.provider, &target.thread_id, &target.event)
+                native_probe::scan_event(
+                    target.provider,
+                    &target.session_key,
+                    &target.thread_id,
+                    &target.event,
+                )
             })
             .await
             .map_err(anyhow::Error::from)
