@@ -3,6 +3,7 @@
 //! confirmed request, or the startup repair of this instance's own stale
 //! entries, writes a settings file; every other entry and setting is kept.
 use super::*;
+use crate::shell::{shell_quote, QuoteStyle};
 use serde_json::json;
 use std::io::Write;
 use std::sync::Mutex;
@@ -25,6 +26,8 @@ const EVENTS: [(&str, &str); 4] = [
 ];
 const ANTIGRAVITY_CONFLICT: &str =
     "Antigravity 设置中已有名为 agenthub 的 Hook 分组，无法确认由 AgentHub 管理，未作修改";
+const UNRECOGNIZED: &str =
+    "设置中有运行 AgentHub 通知程序但参数无法识别的 Hook 条目，无法确认由 AgentHub 管理，未作修改";
 
 fn events(handler: &str) -> &'static [(&'static str, &'static str)] {
     if handler == GROK_HANDLER {
@@ -123,10 +126,7 @@ pub struct ClaudeHooksStatus {
 }
 
 fn quoted(path: &Path) -> String {
-    crate::shell::shell_quote(
-        &path.display().to_string(),
-        crate::shell::QuoteStyle::Always,
-    )
+    shell_quote(&path.display().to_string(), QuoteStyle::Always)
 }
 
 /// The shell command Claude Code and Grok Build run. Grok reads only
@@ -135,45 +135,91 @@ fn command_line(binary: &Path, config: &Path, handler: &str) -> String {
     format!("{} --config {} {handler}", quoted(binary), quoted(config))
 }
 
-/// Older releases wrote the exec form, `command` plus `args`, which Grok does
-/// not run. Returns the handler of such an entry for `binary`.
-fn legacy_handler<'a>(value: &'a Value, binary: &Path) -> Option<&'a str> {
-    let args = value["args"].as_array()?;
-    (value["type"] == "command"
-        && value["command"].as_str() == binary.to_str()
-        && args.len() == 3
-        && args[0] == "--config"
-        && args[1].is_string())
-    .then(|| args[2].as_str())
-    .flatten()
-    .filter(|name| HANDLERS.contains(name))
+/// The value of one shell word as `shell_quote` writes it: safe characters
+/// and single-quoted runs, with `\'` for a quote. A space, an expansion, or
+/// any other escape is not such a word.
+fn unquote(word: &str) -> Option<String> {
+    let mut value = String::new();
+    let mut chars = word.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    quoted => value.push(quoted),
+                }
+            },
+            '\\' if chars.next()? == '\'' => value.push('\''),
+            safe if safe.is_ascii_alphanumeric() || matches!(safe, '/' | '.' | '_' | '-' | ':') => {
+                value.push(safe)
+            }
+            _ => return None,
+        }
+    }
+    Some(value)
 }
 
-fn shell_handler(value: &Value, binary: &Path) -> Option<&'static str> {
-    let command = value["command"]
-        .as_str()
-        .filter(|_| value["type"] == "command")?;
-    let rest = command.strip_prefix(&format!("{} --config '", quoted(binary)))?;
-    HANDLERS
-        .into_iter()
-        .find(|handler| rest.ends_with(&format!(" {handler}")))
+/// The config path and handler of an entry AgentHub writes or once wrote:
+/// `binary --config <one path> <handler>`, as a shell string (single-quoted
+/// for Claude and Grok, quoted only where needed for Antigravity), or as the
+/// exec form, `command` plus `args`, of older releases, which Grok does not
+/// run. Anything else, such as an extra argument, is not AgentHub's.
+fn managed(value: &Value, binary: &Path) -> Option<(String, &'static str)> {
+    if value["type"] != "command" {
+        return None;
+    }
+    let command = value["command"].as_str()?;
+    if let Some(args) = value.get("args") {
+        let args = args.as_array()?;
+        let [flag, config, handler] = args.as_slice() else {
+            return None;
+        };
+        let handler = HANDLERS.into_iter().find(|name| handler == name)?;
+        return (Some(command) == binary.to_str() && flag == "--config")
+            .then(|| config.as_str())
+            .flatten()
+            .map(|config| (config.to_owned(), handler));
+    }
+    let binary = binary.display().to_string();
+    [
+        (QuoteStyle::Always, &HANDLERS[..]),
+        (QuoteStyle::Minimal, &[ANTIGRAVITY_HANDLER][..]),
+    ]
+    .into_iter()
+    .find_map(|(style, handlers)| {
+        let rest = command.strip_prefix(&format!("{} --config ", shell_quote(&binary, style)))?;
+        handlers.iter().find_map(|handler| {
+            let word = rest.strip_suffix(&format!(" {handler}"))?;
+            let config = unquote(word).filter(|config| !config.is_empty())?;
+            (shell_quote(&config, style) == word).then_some((config, *handler))
+        })
+    })
 }
 
-fn managed_any_agenthub_handler(value: &Value, binary: &Path) -> bool {
-    legacy_handler(value, binary).is_some()
-        || shell_handler(value, binary).is_some()
-        || is_managed_antigravity_stop_entry(value, binary)
+/// An entry that runs `binary` with one of AgentHub's handlers in a form
+/// AgentHub never wrote, such as with an argument of its own: it is left
+/// alone and reported, not taken for AgentHub's.
+fn unrecognized(value: &Value, binary: &Path) -> bool {
+    let Some(command) = value["command"].as_str() else {
+        return false;
+    };
+    let path = binary.display().to_string();
+    let runs_binary = Some(command) == binary.to_str()
+        || [QuoteStyle::Always, QuoteStyle::Minimal]
+            .into_iter()
+            .any(|style| command.starts_with(&format!("{} ", shell_quote(&path, style))));
+    let names_handler = HANDLERS.into_iter().any(|handler| {
+        command.ends_with(&format!(" {handler}"))
+            || value["args"]
+                .as_array()
+                .is_some_and(|args| args.iter().any(|arg| arg == handler))
+    });
+    value["type"] == "command" && runs_binary && names_handler && managed(value, binary).is_none()
 }
 
 /// Whether a managed entry runs with `config`.
 fn points_to(value: &Value, binary: &Path, config: &Path) -> bool {
-    if legacy_handler(value, binary).is_some() {
-        return value["args"][1].as_str() == config.to_str();
-    }
-    let command = value["command"].as_str();
-    shell_handler(value, binary)
-        .is_some_and(|handler| command == Some(command_line(binary, config, handler).as_str()))
-        || command == Some(antigravity_command_string(binary, config).as_str())
+    managed(value, binary).is_some_and(|(path, _)| config.to_str() == Some(path.as_str()))
 }
 
 fn expected_for_handler(binary: &Path, config: &Path, handler: &str) -> Value {
@@ -205,14 +251,8 @@ fn group_matcher_matches(group: &Value, handler: &str, expected_matcher: &str) -
 fn antigravity_command_string(binary: &Path, config: &Path) -> String {
     format!(
         "{} --config {} {}",
-        crate::shell::shell_quote(
-            &binary.display().to_string(),
-            crate::shell::QuoteStyle::Minimal
-        ),
-        crate::shell::shell_quote(
-            &config.display().to_string(),
-            crate::shell::QuoteStyle::Minimal
-        ),
+        shell_quote(&binary.display().to_string(), QuoteStyle::Minimal),
+        shell_quote(&config.display().to_string(), QuoteStyle::Minimal),
         ANTIGRAVITY_HANDLER
     )
 }
@@ -223,21 +263,6 @@ fn expected_for_antigravity(binary: &Path, config: &Path) -> Value {
         "command": antigravity_command_string(binary, config),
         "timeout": 10
     })
-}
-
-fn is_managed_antigravity_stop_entry(value: &Value, binary: &Path) -> bool {
-    let prefix = format!(
-        "{} --config ",
-        crate::shell::shell_quote(
-            &binary.display().to_string(),
-            crate::shell::QuoteStyle::Minimal
-        )
-    );
-    let suffix = format!(" {ANTIGRAVITY_HANDLER}");
-    value["type"] == "command"
-        && value["command"]
-            .as_str()
-            .is_some_and(|cmd| cmd.starts_with(&prefix) && cmd.ends_with(&suffix))
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -301,12 +326,12 @@ fn checked(bytes: Option<&[u8]>) -> Result<Value> {
     Ok(root)
 }
 
-/// Managed entries for `binary` under `hooks`, and for Grok also under the
-/// top-level event keys an older release wrote by mistake.
-fn managed_entries<'a>(root: &'a Value, binary: &Path, handler: &str) -> Vec<&'a Value> {
+/// The entries under `hooks`, and for Grok also under the top-level event
+/// keys an older release wrote by mistake.
+fn hook_entries<'a>(root: &'a Value, handler: &'a str) -> impl Iterator<Item = &'a Value> {
     let misplaced = events(handler)
         .iter()
-        .filter(|_| handler == GROK_HANDLER)
+        .filter(move |_| handler == GROK_HANDLER)
         .filter_map(|(event, _)| root.get(*event));
     root["hooks"]
         .as_object()
@@ -315,21 +340,26 @@ fn managed_entries<'a>(root: &'a Value, binary: &Path, handler: &str) -> Vec<&'a
         .chain(misplaced)
         .flat_map(|groups| groups.as_array().into_iter().flatten())
         .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
-        .filter(|hook| managed_any_agenthub_handler(hook, binary))
-        .collect()
 }
 
 struct Inspection {
     status: ClaudeHooksStatus,
     /// Every managed entry runs this instance's binary with its config.
     owned: bool,
-    /// The entries are this release's, whether or not hooks are disabled.
+    /// The entries are this release's, whether or not hooks are switched off.
     current: bool,
+    /// Antigravity's `agenthub` group is switched on; always true elsewhere.
+    enabled: bool,
 }
 
 fn inspect(path: &Path, root: &Value, binary: &Path, config: &Path, handler: &str) -> Inspection {
-    let mut entries = managed_entries(root, binary, handler);
-    let (current, disabled, blocked_reason) = if handler == ANTIGRAVITY_HANDLER {
+    let mut entries: Vec<&Value> = hook_entries(root, handler)
+        .filter(|hook| managed(hook, binary).is_some())
+        .collect();
+    let unrecognized = hook_entries(root, handler)
+        .any(|hook| unrecognized(hook, binary))
+        .then(|| UNRECOGNIZED.to_owned());
+    let (current, enabled, disabled, blocked_reason) = if handler == ANTIGRAVITY_HANDLER {
         let group = &root["agenthub"];
         let stop = group["Stop"].as_array();
         // The group is AgentHub's only while it holds nothing but entries
@@ -339,23 +369,27 @@ fn inspect(path: &Path, root: &Value, binary: &Path, config: &Path, handler: &st
             .is_some_and(|group| group.keys().all(|key| key == "enabled" || key == "Stop"))
             && stop.is_some_and(|items| {
                 !items.is_empty()
-                    && items
-                        .iter()
-                        .all(|hook| is_managed_antigravity_stop_entry(hook, binary))
+                    && items.iter().all(|hook| {
+                        managed(hook, binary).is_some_and(|(_, name)| name == ANTIGRAVITY_HANDLER)
+                    })
             });
         if ours {
             entries.extend(stop.into_iter().flatten());
         }
         let expected = expected_for_antigravity(binary, config);
+        // Whether the group is switched on is the user's choice, apart from
+        // the format of its entries.
         let current = ours
             && entries.len() == 1
-            && group["enabled"] == true
             && stop.is_some_and(|items| items.len() == 1 && items[0] == expected);
         let conflict = !group.is_null() && !ours;
         (
             current,
+            group["enabled"] == true,
             false,
-            conflict.then(|| ANTIGRAVITY_CONFLICT.to_owned()),
+            conflict
+                .then(|| ANTIGRAVITY_CONFLICT.to_owned())
+                .or(unrecognized),
         )
     } else {
         let expected = expected_for_handler(binary, config, handler);
@@ -372,8 +406,9 @@ fn inspect(path: &Path, root: &Value, binary: &Path, config: &Path, handler: &st
             });
         (
             current,
+            true,
             handler == HANDLER && root["disableAllHooks"] == true,
-            None,
+            unrecognized,
         )
     };
     let owned = blocked_reason.is_none()
@@ -381,7 +416,7 @@ fn inspect(path: &Path, root: &Value, binary: &Path, config: &Path, handler: &st
         && entries.iter().all(|hook| points_to(hook, binary, config));
     Inspection {
         status: ClaudeHooksStatus {
-            installed: current && !disabled,
+            installed: current && enabled && !disabled,
             managed_count: entries.len(),
             changed: false,
             config_path: path.display().to_string(),
@@ -390,6 +425,7 @@ fn inspect(path: &Path, root: &Value, binary: &Path, config: &Path, handler: &st
         },
         owned,
         current,
+        enabled,
     }
 }
 
@@ -486,8 +522,8 @@ pub fn manage_provider(
 
 /// Brings this instance's own stale entries, an older release's format or
 /// events, up to date. Entries that run another config, a group AgentHub
-/// cannot claim, and current entries stay as they are. Returns whether the
-/// file was rewritten.
+/// cannot claim, and current entries stay as they are, and an Antigravity
+/// group switched off stays off. Returns whether the file was rewritten.
 pub fn repair_provider(provider: HookProvider, binary: &Path, config: &Path) -> Result<bool> {
     repair_file(
         &provider.default_settings_path()?,
@@ -505,16 +541,17 @@ fn repair_file(
     binary: &Path,
     config: &Path,
 ) -> Result<bool> {
-    let root = checked(read(path)?.as_deref())?;
-    let inspection = inspect(path, &root, binary, config, handler);
-    if !inspection.owned || inspection.current {
-        return Ok(false);
-    }
-    let request = ClaudeHooksRequest {
-        action: ClaudeHooksAction::Install,
-        confirmed: true,
-    };
-    Ok(manage_file(path, handler, label, binary, config, request)?.changed)
+    Ok(update(path, handler, label, binary, config, Change::Repair)?.changed)
+}
+
+/// What a call may do with the settings file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Status,
+    Install,
+    Remove,
+    /// Rewrites this instance's own stale entries, nothing else.
+    Repair,
 }
 
 pub fn manage_file(
@@ -525,41 +562,115 @@ pub fn manage_file(
     config: &Path,
     request: ClaudeHooksRequest,
 ) -> Result<ClaudeHooksStatus> {
+    let change = match request.action {
+        ClaudeHooksAction::Status => Change::Status,
+        action => {
+            ensure!(request.confirmed, "{label} hooks 安装或移除需要明确确认");
+            if action == ClaudeHooksAction::Install {
+                Change::Install
+            } else {
+                Change::Remove
+            }
+        }
+    };
+    update(path, handler, label, binary, config, change)
+}
+
+/// Whether reading failed because the service may not read the file.
+fn denied(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+    })
+}
+
+fn update(
+    path: &Path,
+    handler: &str,
+    label: &str,
+    binary: &Path,
+    config: &Path,
+    change: Change,
+) -> Result<ClaudeHooksStatus> {
     let _lock = SETTINGS
         .lock()
         .map_err(|_| anyhow::anyhow!("{label} 设置管理锁不可用"))?;
-    let before = read(path)?;
-    let before_stamp = before
+    // The owners come from metadata, before the content is read: another
+    // account's private directory or file cannot be read at all.
+    let account = filesystem_blocked(path, handler, label);
+    if let Some(reason) = account
         .as_ref()
-        .map(|_| super::reader::stamp(path))
-        .transpose()?;
-    let mut root = checked(before.as_deref())?;
+        .filter(|_| matches!(change, Change::Install | Change::Remove))
+    {
+        anyhow::bail!("{reason}");
+    }
+    let snapshot = read(path).and_then(|before| {
+        let stamp = before
+            .as_ref()
+            .map(|_| super::reader::stamp(path))
+            .transpose()?;
+        let root = checked(before.as_deref())?;
+        Ok((before, stamp, root))
+    });
+    let (before, before_stamp, mut root) = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let Some(reason) = account.or_else(|| {
+                denied(&error).then(|| {
+                    format!(
+                        "{} 无权读取，未作修改：服务账号须与运行 {label} 的账号相同",
+                        path.display()
+                    )
+                })
+            }) else {
+                return Err(error);
+            };
+            ensure!(change == Change::Status, "{reason}");
+            return Ok(ClaudeHooksStatus {
+                installed: false,
+                managed_count: 0,
+                changed: false,
+                config_path: path.display().to_string(),
+                disabled: false,
+                blocked_reason: Some(reason),
+            });
+        }
+    };
     let Inspection {
         status: mut prior,
+        owned,
         current,
-        ..
+        enabled,
     } = inspect(path, &root, binary, config, handler);
     if prior.blocked_reason.is_none() {
-        prior.blocked_reason = filesystem_blocked(path, handler, label);
+        prior.blocked_reason = account;
     }
-    if request.action == ClaudeHooksAction::Status {
-        return Ok(prior);
+    match change {
+        Change::Status => return Ok(prior),
+        // Judged on the snapshot the write replaces, so entries removed or
+        // pointed at another config meanwhile are not brought back.
+        Change::Repair if !owned || current => return Ok(prior),
+        _ => {}
     }
-    ensure!(request.confirmed, "{label} hooks 安装或移除需要明确确认");
     if let Some(reason) = &prior.blocked_reason {
         anyhow::bail!("{reason}");
     }
-    if (request.action == ClaudeHooksAction::Install && current)
-        || (request.action == ClaudeHooksAction::Remove && prior.managed_count == 0)
+    if (change == Change::Install && current && enabled)
+        || (change == Change::Remove && prior.managed_count == 0)
     {
         return Ok(prior);
     }
-    if request.action == ClaudeHooksAction::Install {
+    let install = change != Change::Remove;
+    if install {
         ensure!(
             binary.is_absolute() && binary.is_file(),
             "AgentHub 通知程序不可用，请修复 AgentHub 安装"
         );
     }
+    // A repair keeps an Antigravity group the user switched off; a confirmed
+    // install switches it on.
+    let group_enabled = change != Change::Repair || root["agenthub"]["enabled"] != false;
     let object = root
         .as_object_mut()
         .context("Claude 设置必须为 JSON 对象，未作修改")?;
@@ -573,7 +684,7 @@ pub fn manage_file(
                     return true;
                 };
                 let before_len = handlers.len();
-                handlers.retain(|h| !managed_any_agenthub_handler(h, binary));
+                handlers.retain(|h| managed(h, binary).is_none());
                 // Preserve pre-existing empty groups and any user/plugin handlers.
                 before_len == handlers.len() || !handlers.is_empty()
             });
@@ -597,7 +708,7 @@ pub fn manage_file(
                         return true;
                     };
                     let before_len = handlers.len();
-                    handlers.retain(|h| !managed_any_agenthub_handler(h, binary));
+                    handlers.retain(|h| managed(h, binary).is_none());
                     if handlers.len() != before_len {
                         removed_any = true;
                     }
@@ -614,18 +725,18 @@ pub fn manage_file(
         }
     }
     if handler == ANTIGRAVITY_HANDLER {
-        if request.action == ClaudeHooksAction::Install {
+        if install {
             object.insert(
                 "agenthub".into(),
                 json!({
-                    "enabled": true,
+                    "enabled": group_enabled,
                     "Stop": [expected_for_antigravity(binary, config)]
                 }),
             );
         } else {
             object.remove("agenthub");
         }
-    } else if request.action == ClaudeHooksAction::Install {
+    } else if install {
         let hooks = object
             .entry("hooks")
             .or_insert_with(|| json!({}))
