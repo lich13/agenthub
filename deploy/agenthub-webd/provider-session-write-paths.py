@@ -19,8 +19,14 @@ DEFAULT_ROOTS = {
     Path("/root/.dsh/storages"),
     Path("/root/.gemini/antigravity"),
     Path("/root/.gemini/antigravity-cli"),
+    Path("/root/.pi/agent/sessions"),
+    Path("/root/.pi/agent/extensions"),
 }
-DEFAULT_DSH_HOMES = {Path("/root/.dsh")}
+# Homes that are granted through fixed subdirectories only; the rest of each home stays read-only.
+SUBDIRECTORY_HOMES = {
+    "DSH_HOME": (Path("/root/.dsh"), ("sessions", "storages")),
+    "PI_CODING_AGENT_DIR": (Path("/root/.pi/agent"), ("sessions", "extensions")),
+}
 PROTECTED_FILES = {
     "GROK_HOME": ("auth.json", "config.toml", "endpoint.env", "sandbox.toml", "trusted_folders.toml"),
     "CLAUDE_CONFIG_DIR": (".credentials.json", ".claude.json", "settings.json", "settings.local.json"),
@@ -41,6 +47,8 @@ SUPPORTED_KEYS = {
     "DSH_HOME",
     "ANTIGRAVITY_HOME",
     "ANTIGRAVITY_CLI_HOME",
+    "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
 }
 
 
@@ -74,7 +82,7 @@ def normalize_session_root(value: str, source: str) -> Path:
         raise ValueError(f"{source} must be an absolute path")
     if path in FORBIDDEN_ROOTS:
         raise ValueError(f"{source} is too broad for ReadWritePaths: {path}")
-    if source == "DSH_HOME" and path in DEFAULT_DSH_HOMES:
+    if source in SUBDIRECTORY_HOMES and path == SUBDIRECTORY_HOMES[source][0]:
         return path
     if path in DEFAULT_ROOTS:
         return path
@@ -101,8 +109,8 @@ def configured_roots(values: dict[str, str], config: dict | None = None) -> dict
 def custom_session_roots(values: dict[str, str], config: dict | None = None) -> list[Path]:
     roots = set()
     for key, root in configured_roots(values, config).items():
-        if key == "DSH_HOME":
-            roots.update(normalize_session_root(str(root / name), key) for name in ("sessions", "storages"))
+        if key in SUBDIRECTORY_HOMES:
+            roots.update(normalize_session_root(str(root / name), key) for name in SUBDIRECTORY_HOMES[key][1])
         else:
             roots.add(root)
     return sorted(roots - DEFAULT_ROOTS, key=str)
