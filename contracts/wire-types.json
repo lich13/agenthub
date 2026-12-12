@@ -1235,7 +1235,7 @@
         ],
         "kind": "struct",
         "serde": [
-          "serde (rename_all = \"camelCase\" , deny_unknown_fields)"
+          "serde (rename_all = \"camelCase\" , deny_unknown_fields , remote = \"Self\")"
         ]
       },
       "ClaudeHooksStatus": {
@@ -1320,7 +1320,7 @@
         ],
         "kind": "struct",
         "serde": [
-          "serde (rename_all = \"camelCase\" , deny_unknown_fields)"
+          "serde (rename_all = \"camelCase\" , deny_unknown_fields , remote = \"Self\")"
         ]
       },
       "ProviderHooksStatusRequest": {
@@ -1333,7 +1333,7 @@
         ],
         "kind": "struct",
         "serde": [
-          "serde (rename_all = \"camelCase\" , deny_unknown_fields)"
+          "serde (rename_all = \"camelCase\" , deny_unknown_fields , remote = \"Self\")"
         ]
       }
     },
