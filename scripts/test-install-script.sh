@@ -50,9 +50,16 @@ for boundary in ["Environment=GROK_LEADER_SOCKET=/var/lib/agenthub-webd/grok-lea
         raise SystemExit("native Grok runtime isolation boundary missing")
 write_paths = next(line for line in unit.splitlines() if line.startswith("ReadWritePaths="))
 read_paths = next(line for line in unit.splitlines() if line.startswith("ReadOnlyPaths="))
-for provider in (".grok", ".claude", ".gemini/antigravity", ".gemini/antigravity-cli"):
+for provider in (".grok", ".claude", ".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/config"):
     if f"-/root/{provider} " not in write_paths:
         raise SystemExit("provider data root must support atomic shared-index replacement")
+# Managed hooks replace Claude's settings.json and Antigravity's hooks.json;
+# Antigravity's own configuration beside them stays read-only.
+if "-/root/.claude/settings.json" in read_paths:
+    raise SystemExit("Claude settings must stay replaceable for managed hooks")
+for name in ("config.json", "mcp_config.json"):
+    if f"-/root/.gemini/config/{name}" not in read_paths:
+        raise SystemExit("Antigravity configuration protection missing")
 import importlib.util
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("provider_paths", root / "deploy/agenthub-webd/provider-session-write-paths.py")

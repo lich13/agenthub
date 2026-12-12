@@ -26,8 +26,14 @@ class ProviderWritePathsTests(unittest.TestCase):
         self.assertEqual(provider_paths.render({"GROK_HOME": "/root/.grok", "CLAUDE_CONFIG_DIR": "/root/.claude", "ANTIGRAVITY_HOME": "/root/.gemini/antigravity", "ANTIGRAVITY_CLI_HOME": "/root/.gemini/antigravity-cli"}), "")
         self.assertEqual(provider_paths.render({"CODEX_HOME": "auto"}, {"codex": {"home": "auto"}}), "")
         unit = (args.module.parent / "systemd.service").read_text()
-        self.assertIn("-/root/.gemini/antigravity -/root/.gemini/antigravity-cli", unit)
+        self.assertIn("-/root/.gemini/antigravity -/root/.gemini/antigravity-cli -/root/.gemini/config ", unit)
         self.assertIn("-/root/.gemini/antigravity-cli/settings.json", unit)
+        # Managed hooks: Claude's settings and Antigravity's hooks.json are
+        # replaceable; the rest of Antigravity's configuration stays read-only.
+        self.assertIn("-/root/.gemini/config/config.json -/root/.gemini/config/mcp_config.json ", unit)
+        self.assertNotIn("-/root/.claude/settings.json", unit)
+        self.assertIn(Path("/root/.gemini/config"), provider_paths.DEFAULT_ROOTS)
+        self.assertNotIn("settings.json", provider_paths.PROTECTED_FILES["CLAUDE_CONFIG_DIR"])
 
     def test_dsh_only_grants_sessions_and_storages_including_missing_directories(self):
         self.assertEqual(provider_paths.render({"DSH_HOME": "/root/.dsh"}), "")
@@ -95,6 +101,7 @@ class ProviderWritePathsTests(unittest.TestCase):
         for key, names in provider_paths.PROTECTED_FILES.items():
             for name in names:
                 self.assertIn(f'ReadOnlyPaths="-{values[key]}/{name}"\n', output)
+        self.assertNotIn('ReadOnlyPaths="-/srv/fixture-claude/settings.json"', output)
         self.assertNotIn("/sessions\"", output)
         self.assertNotIn("/projects\"", output)
 
@@ -136,19 +143,33 @@ def systemd_fixture():
             "CODEX_HOME": str(root / "codex"),
             "ANTIGRAVITY_CLI_HOME": str(root / "antigravity-cli"),
         }
-        for key, value in values.items():
+        # Antigravity's hook configuration has a fixed place in the base unit;
+        # the fixture mirrors those entries onto its own directory.
+        unit = (args.module.parent / "systemd.service").read_text()
+        gemini_config = str(root / "gemini-config")
+        gemini_entries = {"ReadWritePaths": [], "ReadOnlyPaths": []}
+        for line in unit.splitlines():
+            key, _, entries = line.partition("=")
+            if key in gemini_entries:
+                gemini_entries[key] = [entry.replace("-/root/.gemini/config", "-" + gemini_config, 1) for entry in entries.split() if entry.startswith("-/root/.gemini/config")]
+        roots = {**values, "GEMINI_CONFIG": gemini_config}
+        protected = {**provider_paths.PROTECTED_FILES, "GEMINI_CONFIG": [Path(entry).name for entry in gemini_entries["ReadOnlyPaths"]]}
+        # The managed hook files each provider reads; the service replaces them atomically.
+        writable = {"CLAUDE_CONFIG_DIR": ["settings.json"], "GROK_HOME": ["hooks/agenthub.json"], "GEMINI_CONFIG": ["hooks.json"]}
+        for key, value in roots.items():
             directory = Path(value)
             directory.mkdir()
             (directory / "sessions").mkdir()
             (directory / "projects").mkdir()
             (directory / "active_sessions.json").write_text('[{"id":"selected"},{"id":"retained"}]\n')
             (directory / "history.jsonl").write_text('{"id":"selected"}\n{"id":"retained"}\n')
-            for name in provider_paths.PROTECTED_FILES.get(key, ()):
+            for name in protected.get(key, ()):
                 (directory / name).write_text("protected fixture\n")
+        (root / "claude" / "settings.json").write_text('{"theme":"fixture"}\n')
         worker = root / "worker.py"
         worker.write_text('''import errno, json, os, sys
 from pathlib import Path
-roots=json.loads(sys.argv[1]); protected=json.loads(sys.argv[2]); legacy=sys.argv[3]=='legacy'
+roots=json.loads(sys.argv[1]); protected=json.loads(sys.argv[2]); legacy=sys.argv[3]=='legacy'; writable=json.loads(sys.argv[4])
 for key, value in roots.items():
     root=Path(value)
     index=root/'active_sessions.json'
@@ -177,10 +198,16 @@ for key, value in roots.items():
         except OSError as error: assert error.errno in (errno.EROFS,errno.EBUSY)
         else: raise AssertionError('protected file was replaced')
         temporary.unlink()
+    for name in writable.get(key,[]):
+        path=root/name
+        path.parent.mkdir(exist_ok=True)
+        temporary.write_text('{"hooks":{}}')
+        os.replace(temporary,path)
+        assert path.read_text()=='{"hooks":{}}', (key,name)
 print('namespace '+sys.argv[3]+': ok')
 ''')
         for legacy in (True, False):
-            writes = [value + ("/sessions" if legacy and key != "CODEX_HOME" else "") for key, value in values.items()]
+            writes = [value + ("/sessions" if legacy and key != "CODEX_HOME" else "") for key, value in roots.items()]
             properties = ["ProtectSystem=full", "ProtectHome=read-only", "NoNewPrivileges=true", "PrivateTmp=true",
                           "ReadWritePaths=" + " ".join([*writes, "-" + str(root / "absent-provider")])]
             if not legacy:
@@ -188,9 +215,11 @@ print('namespace '+sys.argv[3]+': ok')
                 for line in provider_paths.render(values).splitlines()[1:]:
                     key, value = line.split("=", 1)
                     generated[key].extend(shlex.split(value))
+                for key, entries in gemini_entries.items():
+                    generated[key].extend(entries)
                 properties = properties[:-1] + [key + "=" + " ".join(paths) for key, paths in generated.items()]
                 properties[4] += " -" + str(root / "absent-provider")
-            command = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", *["--property=" + value for value in properties], sys.executable, str(worker), json.dumps(values), json.dumps(provider_paths.PROTECTED_FILES), "legacy" if legacy else "fixed"]
+            command = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", *["--property=" + value for value in properties], sys.executable, str(worker), json.dumps(roots), json.dumps(protected), "legacy" if legacy else "fixed", json.dumps(writable)]
             completed = subprocess.run(command, capture_output=True, text=True)
             if completed.returncode:
                 raise RuntimeError(completed.stderr + completed.stdout)

@@ -19,6 +19,7 @@ DEFAULT_ROOTS = {
     Path("/root/.dsh/storages"),
     Path("/root/.gemini/antigravity"),
     Path("/root/.gemini/antigravity-cli"),
+    Path("/root/.gemini/config"),
     Path("/root/.pi/agent/sessions"),
     Path("/root/.pi/agent/extensions"),
 }
@@ -29,7 +30,8 @@ SUBDIRECTORY_HOMES = {
 }
 PROTECTED_FILES = {
     "GROK_HOME": ("auth.json", "config.toml", "endpoint.env", "sandbox.toml", "trusted_folders.toml"),
-    "CLAUDE_CONFIG_DIR": (".credentials.json", ".claude.json", "settings.json", "settings.local.json"),
+    # settings.json stays writable for the managed Claude Code hooks.
+    "CLAUDE_CONFIG_DIR": (".credentials.json", ".claude.json", "settings.local.json"),
     "ANTIGRAVITY_CLI_HOME": ("settings.json",),
 }
 FORBIDDEN_ROOTS = {
