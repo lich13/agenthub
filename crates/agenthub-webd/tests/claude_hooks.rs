@@ -194,8 +194,18 @@ impl Fixture {
         let mut command = Command::new(&self.binary);
         command
             .args(["--config", self.config_path.to_str().unwrap()])
+            // Every provider root the CLI may read stays inside the fixture.
+            .env("HOME", self.root.join("home"))
             .env("CLAUDE_CONFIG_DIR", &self.paths.config)
-            .env("GROK_BUILD_HOME", self.root.join("grok"));
+            .env("GROK_HOME", self.root.join("grok"))
+            .env("PI_CODING_AGENT_DIR", self.root.join("pi-agent"))
+            .env(
+                "PI_CODING_AGENT_SESSION_DIR",
+                self.root.join("pi-agent/sessions"),
+            )
+            .env("ANTIGRAVITY_HOME", self.root.join("antigravity"))
+            .env("ANTIGRAVITY_CLI_HOME", self.root.join("antigravity-cli"))
+            .env("DSH_HOME", self.root.join("dsh"));
         command
     }
     fn hook(&self, value: &Value) {
@@ -267,6 +277,7 @@ fn real_cli_hooks_and_polling_share_one_claim_per_prompt_category() {
         &NativeScan {
             streams: vec![context.stream],
             errors: 0,
+            needs_followup: false,
         },
         &|| Ok(f.config.clone()),
         true,
@@ -295,6 +306,7 @@ fn real_cli_hooks_and_polling_share_one_claim_per_prompt_category() {
         &NativeScan {
             streams: vec![context.stream],
             errors: 0,
+            needs_followup: false,
         },
         &|| Ok(f.config.clone()),
         true,
@@ -384,6 +396,7 @@ fn idle_never_replays_a_baselined_terminal_record() {
     let scan = NativeScan {
         streams: vec![context.stream],
         errors: 0,
+        needs_followup: false,
     };
     let mut disabled = f.config.clone();
     disabled.probe.notifications.notify_claude = false;
@@ -418,13 +431,18 @@ fn installing_hooks_preserves_an_existing_successful_native_delivery() {
         &NativeScan {
             streams: vec![context.stream],
             errors: 0,
+            needs_followup: false,
         },
         &|| Ok(f.config.clone()),
         false,
         true,
     )
     .unwrap();
-    let delivery = f.db.pending_native_deliveries(10, None).unwrap().remove(0);
+    let delivery =
+        f.db.pending_native_deliveries_with_retired(10, None)
+            .unwrap()
+            .0
+            .remove(0);
     assert!(f.db.claim_native_delivery(&delivery.event_key).unwrap());
     f.db.finish_native_delivery(
         &delivery,
@@ -535,6 +553,7 @@ fn polling_rechecks_failed_turns_but_delivers_valid_historical_completion() {
             &NativeScan {
                 streams: vec![context.stream],
                 errors: 0,
+                needs_followup: false,
             },
             &|| Ok(f.config.clone()),
             false,

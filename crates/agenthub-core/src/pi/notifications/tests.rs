@@ -531,8 +531,9 @@ fn stage(db: &PanelDb, scan: &NativeScan) -> usize {
 /// Pending deliveries, sorted by turn id.
 fn pending(db: &PanelDb) -> Vec<(String, String)> {
     let mut pending: Vec<_> = db
-        .pending_native_deliveries(100, Some(NativeProvider::Pi))
+        .pending_native_deliveries_with_retired(100, Some(NativeProvider::Pi))
         .unwrap()
+        .0
         .into_iter()
         .map(|delivery| (delivery.event.turn_id, delivery.event.kind))
         .collect();
@@ -662,4 +663,88 @@ fn grace_boundaries_follow_the_quiet_time() {
     assert_eq!(settled, 2);
     // An unknown write time never counts as quiet.
     assert!(evaluate(&branch, &held, None, i64::MAX).0.is_empty());
+}
+
+#[test]
+fn wake_up_reads_only_the_registered_session() {
+    let mut f = Fixture::new();
+    let t = now_ms() - 5_000;
+    // A neighbour in the same directory, which a catalog read would open.
+    fs::write(
+        f.paths
+            .sessions
+            .join(PROJECT)
+            .join("2026-01-01T00-00-00-000Z_neighbour.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type": "session", "version": 3, "id": "neighbour", "timestamp": iso(t), "cwd": CWD}),
+            user("n1", None, t)
+        ),
+    )
+    .unwrap();
+    f.push([
+        user("u1", None, t),
+        assistant("a1", "u1", t + 1, "stop", "Done."),
+    ]);
+    let wake = |leaf: &str| json!({"wake": true, "settled": {"atMs": now_ms(), "leafId": leaf, "aborted": false}});
+    f.register(wake("a1"));
+    crate::pi::sessions::LOADED.with(|loaded| loaded.borrow_mut().clear());
+    let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+    assert!(settled);
+    assert_eq!(scan.errors, 0);
+    assert_eq!(
+        summary(&scan.streams[0]),
+        [(2, "turn:a1".to_owned(), "completion".to_owned())]
+    );
+    let loaded = crate::pi::sessions::LOADED.with(|loaded| loaded.take());
+    assert!(!loaded.is_empty());
+    assert!(
+        loaded.iter().all(|path| path.ends_with(&f.key)),
+        "{loaded:?}"
+    );
+
+    // The wake-up beat its reply to the file: the hook reads again.
+    f.register(wake("a2"));
+    let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+    assert!(!settled);
+    assert!(scan.streams[0].events.is_empty());
+    // A running turn or an open dialog is what the wake-up reported.
+    f.register(json!({"wake": true, "state": "running"}));
+    assert!(scan_registered(&f.paths, SESSION_ID).unwrap().1);
+
+    // Another session id, or no live registration, falls back to the catalog.
+    assert!(scan_registered(&f.paths, "neighbour").unwrap().0.streams[0]
+        .events
+        .is_empty());
+    f.unregister();
+    let (scan, settled) = scan_registered(&f.paths, SESSION_ID).unwrap();
+    assert!(settled);
+    assert_eq!(scan.streams.len(), 1);
+    assert_eq!(scan.streams[0].id, SESSION_ID);
+}
+
+#[test]
+fn pi_runs_that_cannot_wake_the_monitor_ask_for_follow_up_scans() {
+    let mut f = Fixture::new();
+    f.push([user("u1", None, now_ms() - 5_000)]);
+    assert!(!f.scan().needs_followup, "no Pi process runs");
+    // A registration written by an extension without a wake-up command.
+    f.register(json!({}));
+    assert!(f.scan().needs_followup);
+    f.register(json!({"wake": true}));
+    assert!(!f.scan().needs_followup);
+    // A second pi process the extension does not cover.
+    test_processes(Some(vec![
+        f.process(),
+        PiProcess {
+            pid: PID + 1,
+            ..f.process()
+        },
+    ]));
+    assert!(f.scan().needs_followup);
+    f.unregister();
+    f.unregistered_process();
+    assert!(f.scan().needs_followup);
+    test_processes(None);
+    assert!(f.scan().needs_followup, "the process list is unavailable");
 }

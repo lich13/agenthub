@@ -55,6 +55,38 @@ pub fn scan_selected(paths: &PiPaths, selected: Option<&str>) -> Result<NativeSc
     })
 }
 
+/// The session the extension's wake-up names. A live registration locates
+/// it, and only that file is read; without one the catalog is read for it.
+/// The flag is false while the registration reports a settled run whose
+/// reply has not reached the file yet.
+pub(crate) fn scan_registered(paths: &PiPaths, session_id: &str) -> Result<(NativeScan, bool)> {
+    let Some(source) = sessions::registered_notification_source(paths, session_id)? else {
+        return Ok((scan_selected(paths, Some(session_id))?, true));
+    };
+    let mut scan = NativeScan::default();
+    let settled = match stream(paths, &source, jiff::Timestamp::now().as_millisecond()) {
+        Ok(stream) => {
+            // A running turn or an open dialog is what the wake-up reported;
+            // only a settle whose reply is missing is worth reading again.
+            let reported = source
+                .activity
+                .registration
+                .as_ref()
+                .is_some_and(|registration| {
+                    registration.is_running() || registration.prompt.is_some()
+                });
+            let settled = reported || stream.settled_count >= stream.record_count;
+            scan.streams.push(stream);
+            settled
+        }
+        Err(_) => {
+            scan.errors = 1;
+            false
+        }
+    };
+    Ok((scan, settled))
+}
+
 /// Streams of the given session keys for Probe's live view, which may reuse
 /// a process snapshot up to two seconds old.
 pub(crate) fn scan_keys(paths: &PiPaths, keys: &HashSet<&str>) -> Result<NativeScan> {
@@ -67,9 +99,10 @@ fn scan_matching(
     selected: impl Fn(&NotificationSource) -> bool,
 ) -> Result<NativeScan> {
     let now_ms = jiff::Timestamp::now().as_millisecond();
-    let (sources, unreadable) = sessions::notification_sources(paths, fresh)?;
+    let (sources, unreadable, wake_gaps) = sessions::notification_sources(paths, fresh)?;
     let mut scan = NativeScan {
         errors: unreadable,
+        needs_followup: wake_gaps,
         ..NativeScan::default()
     };
     for source in sources {

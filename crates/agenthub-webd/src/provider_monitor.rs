@@ -4,16 +4,209 @@ use super::{
     ProbeBarkOutcome,
 };
 use agenthub_core::{
+    config::Config,
     db::PanelDb,
     native_probe::{self, NativeProvider, NativeScan},
 };
 use anyhow::Result;
-use std::time::Duration;
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const PROVIDERS: [NativeProvider; 6] = [
+    NativeProvider::Grok,
+    NativeProvider::GrokBot,
+    NativeProvider::Claude,
+    NativeProvider::Antigravity,
+    NativeProvider::Dsh,
+    NativeProvider::Pi,
+];
+/// Shortest interval between the reconciliation scans of a provider whose
+/// managed hook reports its turns.
+const RECONCILE_FLOOR: Duration = Duration::from_secs(300);
+/// An event at least this old, queued by a scan of a hooked provider, is one
+/// its hook missed.
+const HOOK_MISS_AGE_MS: i64 = 60_000;
+/// How often a hook reads its session while the session's terminal records
+/// are still being written, and how long it waits in between: the bound
+/// Antigravity's `scan_one` uses.
+const HOOK_READS: usize = 8;
+const HOOK_REREAD_DELAY: Duration = Duration::from_millis(250);
+
+/// When the monitor scans each native provider. A provider whose managed hook
+/// is effective (installed for this instance's binary and configuration, and
+/// not disabled) is scanned to reconcile: on the first tick, after the
+/// configuration, database, or data root changed, once the reconciliation
+/// interval has passed, and after a scan with read errors or one that asked
+/// for a follow-up. Every other provider, and one whose hook missed an event,
+/// is scanned on every tick. Kept in memory only: a new monitor process
+/// starts with a complete round.
+pub(crate) struct ScanSchedule {
+    config_path: PathBuf,
+    /// Configuration fingerprint and database the scans below belong to.
+    epoch: Option<(u64, PathBuf)>,
+    scans: HashMap<NativeProvider, LastScan>,
+    /// Providers whose hook missed an event in this process.
+    every_tick: HashSet<NativeProvider>,
+}
+
+/// The last complete scan of one provider.
+struct LastScan {
+    /// The data root it read.
+    root: PathBuf,
+    at: Instant,
+    errors: bool,
+    needs_followup: bool,
+}
+
+impl ScanSchedule {
+    pub(crate) fn new(config_path: &Path) -> Self {
+        Self {
+            config_path: config_path.to_path_buf(),
+            epoch: None,
+            scans: HashMap::new(),
+            every_tick: HashSet::new(),
+        }
+    }
+
+    /// Starts over when the configuration or the database changed.
+    fn begin_tick(&mut self, config: &Config, db: &Path) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_vec(config)
+            .unwrap_or_default()
+            .hash(&mut hasher);
+        let epoch = (hasher.finish(), db.to_path_buf());
+        if self.epoch.as_ref() != Some(&epoch) {
+            self.scans.clear();
+            self.epoch = Some(epoch);
+        }
+    }
+
+    /// Whether the provider's managed hook reports its turns to this
+    /// instance: the hook runs the same binary, which the monitor itself is,
+    /// with this configuration file.
+    fn hooked(&self, provider: NativeProvider) -> bool {
+        use agenthub_core::claude::hooks::{
+            manage_provider, ClaudeHooksAction, ClaudeHooksRequest, HookProvider,
+        };
+        let Ok(binary) = std::env::current_exe() else {
+            return false;
+        };
+        let hook = |hook| {
+            manage_provider(
+                hook,
+                &binary,
+                &self.config_path,
+                ClaudeHooksRequest {
+                    action: ClaudeHooksAction::Status,
+                    confirmed: false,
+                },
+            )
+            .is_ok_and(|status| status.installed)
+        };
+        match provider {
+            NativeProvider::Claude => hook(HookProvider::Claude),
+            NativeProvider::Grok => hook(HookProvider::Grok),
+            // Each live registration also has to come from an extension that
+            // wakes the monitor; the Pi scan reports those that do not.
+            NativeProvider::Pi => agenthub_core::pi::PiPaths::default_for_user()
+                .and_then(|paths| {
+                    agenthub_core::pi::extension::status(
+                        &paths,
+                        Some(&agenthub_core::pi::extension::Wake {
+                            daemon_binary: binary.clone(),
+                            config_file: self.config_path.clone(),
+                        }),
+                    )
+                })
+                .is_ok_and(|status| status.installed),
+            _ => false,
+        }
+    }
+
+    /// Whether to scan the provider on the tick that started at `now`.
+    fn due(
+        &self,
+        provider: NativeProvider,
+        hooked: bool,
+        root: Option<&Path>,
+        now: Instant,
+        interval: Duration,
+    ) -> bool {
+        if !hooked || self.every_tick.contains(&provider) {
+            return true;
+        }
+        match self.scans.get(&provider) {
+            Some(last) if Some(last.root.as_path()) == root => {
+                last.errors
+                    || last.needs_followup
+                    || now.saturating_duration_since(last.at) >= interval
+            }
+            _ => true,
+        }
+    }
+
+    fn record(
+        &mut self,
+        provider: NativeProvider,
+        root: Option<PathBuf>,
+        now: Instant,
+        scan: &NativeScan,
+    ) {
+        match root {
+            Some(root) => {
+                self.scans.insert(
+                    provider,
+                    LastScan {
+                        root,
+                        at: now,
+                        errors: scan.errors > 0,
+                        needs_followup: scan.needs_followup,
+                    },
+                );
+            }
+            None => {
+                self.scans.remove(&provider);
+            }
+        }
+    }
+
+    /// A scan of a hooked provider queued an event its hook should have
+    /// reported: the provider is scanned on every tick from now on.
+    fn missed(&mut self, provider: NativeProvider) {
+        if self.every_tick.insert(provider) {
+            tracing::warn!(
+                provider = provider.as_str(),
+                "native provider hook missed an event; scanning it on every tick"
+            );
+        }
+    }
+}
+
+/// The data root a provider's scan reads, for providers that have hooks.
+fn provider_root(provider: NativeProvider) -> Option<PathBuf> {
+    match provider {
+        NativeProvider::Claude => agenthub_core::claude::ClaudePaths::default_for_user()
+            .ok()
+            .map(|paths| paths.projects),
+        NativeProvider::Grok => agenthub_core::grok::GrokPaths::default_for_user()
+            .ok()
+            .map(|paths| paths.home),
+        NativeProvider::Pi => agenthub_core::pi::PiPaths::default_for_user()
+            .ok()
+            .map(|paths| paths.sessions),
+        _ => None,
+    }
+}
 
 pub(crate) async fn run_with_fresh_loader(
     tick_config: &ConfigLoader<'_>,
     fresh_config: &ConfigLoader<'_>,
     db: &PanelDb,
+    schedule: &mut ScanSchedule,
 ) -> Result<()> {
     static LAST_IDLE_EVICT: std::sync::Mutex<Option<std::time::Instant>> =
         std::sync::Mutex::new(None);
@@ -41,46 +234,68 @@ pub(crate) async fn run_with_fresh_loader(
         tracing::warn!(retired, "retired unreadable interrupted native deliveries");
     }
 
-    for provider in [
-        NativeProvider::Grok,
-        NativeProvider::GrokBot,
-        NativeProvider::Claude,
-        NativeProvider::Antigravity,
-        NativeProvider::Dsh,
-        NativeProvider::Pi,
-    ] {
+    let now = Instant::now();
+    schedule.begin_tick(config, db.path());
+    let interval =
+        Duration::from_secs(config.probe.poll_seconds.clamp(5, 3_600)).max(RECONCILE_FLOOR);
+    for provider in PROVIDERS {
         if provider.local_only() && !cfg!(target_os = "macos") {
             continue;
         }
-        let scan = if provider.enabled(config) {
-            match scan(provider).await {
-                Ok(scan) => scan,
-                Err(_) => NativeScan {
-                    streams: vec![],
-                    errors: 1,
-                },
-            }
-        } else {
-            NativeScan::default()
-        };
-        db.stage_native_notifications_with_precheck(
+        if !provider.enabled(config) {
+            // Re-enabling starts with a complete scan.
+            schedule.scans.remove(&provider);
+            db.stage_native_notifications_with_precheck(
+                provider,
+                &NativeScan::default(),
+                Some(config),
+                fresh_config,
+                false,
+                false,
+            )?;
+            continue;
+        }
+        let hooked = schedule.hooked(provider);
+        let root = provider_root(provider);
+        // A skipped tick stages nothing, so the provider's scan statistics
+        // keep describing its last complete scan.
+        if !schedule.due(provider, hooked, root.as_deref(), now, interval) {
+            continue;
+        }
+        let scan = scan(provider).await.unwrap_or(NativeScan {
+            errors: 1,
+            ..NativeScan::default()
+        });
+        let staged = db.stage_native_notifications_with_precheck(
             provider,
             &scan,
             Some(config),
             fresh_config,
-            provider == NativeProvider::Claude
-                && provider.enabled(config)
-                && super::claude_hook::config_path().is_some_and(super::claude_hook::installed),
-            provider.enabled(config),
+            provider == NativeProvider::Claude && hooked,
+            true,
         )?;
+        let miss_before = jiff::Timestamp::now().as_millisecond() - HOOK_MISS_AGE_MS;
+        if hooked
+            && staged
+                .oldest_unhooked_ms
+                .is_some_and(|event_ms| event_ms <= miss_before)
+        {
+            schedule.missed(provider);
+        }
+        schedule.record(provider, root, now, &scan);
     }
     db.maintain_notification_history_if_due(config.probe.observability.event_retention_days)?;
-    deliver_pending(fresh_config, db, None).await
+    deliver_pending(fresh_config, db, None, None).await
 }
 
+/// Runs a Grok, Pi, or Antigravity hook. A hook that names its session reads
+/// only that session and delivers only its notifications, ahead of any
+/// backlog; other sessions wait for the monitor. Without a session the hook
+/// scans and delivers the whole provider.
 pub(crate) async fn run_provider_hook(
-    config_path: &std::path::Path,
+    config_path: &Path,
     provider: NativeProvider,
+    selected: Option<&str>,
 ) -> Result<()> {
     let cache = super::monitor_start::DaemonMonitorCache::default();
     let load_config = || cache.load_config(config_path);
@@ -93,55 +308,55 @@ pub(crate) async fn run_provider_hook(
     if retired > 0 {
         tracing::warn!(retired, "retired unreadable interrupted native deliveries");
     }
-    let scan = scan(provider).await.unwrap_or(NativeScan {
-        streams: vec![],
-        errors: 1,
-    });
-    db.stage_native_notifications_from_config(provider, &scan, &load_config, false, true)?;
-    deliver_pending(&load_config, &db, Some(provider)).await
-}
-
-pub(crate) async fn run_antigravity_hook(
-    config_path: &std::path::Path,
-    conversation_id: Option<&str>,
-) -> Result<()> {
-    let provider = NativeProvider::Antigravity;
-    let cache = super::monitor_start::DaemonMonitorCache::default();
-    let load_config = || cache.load_config(config_path);
-    let config = load_config()?;
-    if !provider.enabled(&config) {
-        return Ok(());
-    }
-    let db = super::open_panel_db(&config)?;
-    let retired = db.recover_interrupted_native_deliveries(Some(provider))?;
-    if retired > 0 {
-        tracing::warn!(retired, "retired unreadable interrupted native deliveries");
-    }
-    let conversation_id = conversation_id.filter(|id| !id.trim().is_empty());
-    let scan = match conversation_id {
-        Some(id) => super::antigravity::scan_one(id).await,
-        None => super::antigravity::scan().await,
+    let selected = selected.map(str::trim).filter(|id| !id.is_empty());
+    let scan = match selected {
+        Some(id) => scan_session(provider, id).await,
+        None => scan(provider).await,
     }
     .unwrap_or(NativeScan {
-        streams: vec![],
         errors: 1,
+        ..NativeScan::default()
     });
     db.stage_native_notifications_from_config(
         provider,
         &scan,
         &load_config,
         false,
-        conversation_id.is_none(),
+        selected.is_none(),
     )?;
-    deliver_pending(&load_config, &db, Some(provider)).await
+    deliver_pending(&load_config, &db, Some(provider), selected).await
+}
+
+/// Reads the session a hook names. Grok and Pi read it again while its
+/// terminal records are still being written, as Antigravity's `scan_one`
+/// does for its own sessions.
+async fn scan_session(provider: NativeProvider, id: &str) -> Result<NativeScan> {
+    if provider == NativeProvider::Antigravity {
+        return super::antigravity::scan_one(id).await;
+    }
+    let mut reads = 0;
+    loop {
+        let session = id.to_owned();
+        let (scan, settled) = agenthub_core::read_tasks::spawn_blocking(move || {
+            native_probe::scan_session(provider, &session)
+        })
+        .await??;
+        reads += 1;
+        if settled || reads >= HOOK_READS {
+            return Ok(scan);
+        }
+        tokio::time::sleep(HOOK_REREAD_DELAY).await;
+    }
 }
 
 async fn deliver_pending(
     load_config: &ConfigLoader<'_>,
     db: &PanelDb,
     provider: Option<NativeProvider>,
+    thread_id: Option<&str>,
 ) -> Result<()> {
-    let (deliveries, retired) = db.pending_native_deliveries_with_retired(100, provider)?;
+    let (deliveries, retired) =
+        db.pending_native_thread_deliveries_with_retired(100, provider, thread_id)?;
     if retired > 0 {
         tracing::warn!(retired, "retired unreadable pending native deliveries");
     }
@@ -253,6 +468,7 @@ mod tests {
         let mut scan = NativeScan {
             streams: vec![stream],
             errors: 0,
+            needs_followup: false,
         };
         assert!(native_event_current(&scan, &delivery).unwrap());
         let mut old_completion = delivery.clone();
@@ -316,13 +532,17 @@ mod tests {
         let saved = path.with_extension("saved");
         std::fs::rename(&path, &saved).unwrap();
         std::fs::create_dir(&path).unwrap();
-        deliver_pending(&|| Ok(config.clone()), &db, None)
+        deliver_pending(&|| Ok(config.clone()), &db, None, None)
             .await
             .unwrap();
         let events = db.list_probe_events(10).unwrap();
         assert_eq!(events[0].payload["bark"]["reason"], "native_source_pending");
         assert_eq!(events[0].payload["bark_status"], "queued");
-        assert!(db.pending_native_deliveries(100, None).unwrap().is_empty());
+        assert!(db
+            .pending_native_deliveries_with_retired(100, None)
+            .unwrap()
+            .0
+            .is_empty());
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&saved, &path).unwrap();
         rusqlite::Connection::open(db.path())
@@ -461,10 +681,16 @@ mod tests {
                 1
             );
             for _ in 0..4 {
-                deliver_pending(&|| Ok(config.clone()), &db, None)
+                deliver_pending(&|| Ok(config.clone()), &db, None, None)
                     .await
                     .unwrap();
-                assert_eq!(db.pending_native_deliveries(100, None).unwrap().len(), 1);
+                assert_eq!(
+                    db.pending_native_deliveries_with_retired(100, None)
+                        .unwrap()
+                        .0
+                        .len(),
+                    1
+                );
                 assert!(db.list_probe_events(10).unwrap().is_empty());
                 assert_eq!(
                     rusqlite::Connection::open(db.path())
@@ -487,10 +713,14 @@ mod tests {
                 writeln!(file,"{}",json!({"type":"system","subtype":"turn_duration","sessionId":"fixture","timestamp":timestamp,"pendingBackgroundAgentCount":1})).unwrap();
                 drop(file);
                 agenthub_core::evict_idle_detail_caches(Duration::ZERO);
-                deliver_pending(&|| Ok(config.clone()), &db, None)
+                deliver_pending(&|| Ok(config.clone()), &db, None, None)
                     .await
                     .unwrap();
-                assert!(db.pending_native_deliveries(100, None).unwrap().is_empty());
+                assert!(db
+                    .pending_native_deliveries_with_retired(100, None)
+                    .unwrap()
+                    .0
+                    .is_empty());
                 assert!(db.list_probe_events(10).unwrap().is_empty());
                 let mut file = fs::OpenOptions::new()
                     .append(true)
@@ -530,17 +760,21 @@ mod tests {
             row["status"] = "idle".into();
             fs::write(&registration, row.to_string()).unwrap();
             agenthub_core::evict_idle_detail_caches(Duration::ZERO);
-            deliver_pending(&|| Ok(config.clone()), &db, None)
+            deliver_pending(&|| Ok(config.clone()), &db, None, None)
                 .await
                 .unwrap();
-            deliver_pending(&|| Ok(config.clone()), &db, None)
+            deliver_pending(&|| Ok(config.clone()), &db, None, None)
                 .await
                 .unwrap();
             assert!(server.request().contains("Fixture ready"));
             let requests: u64 = rusqlite::Connection::open(db.path()).unwrap().query_row("SELECT SUM(attempts) FROM probe_notification_deliveries WHERE event_key LIKE 'native:%'", [], |r| r.get(0)).unwrap();
             assert_eq!(requests, 1);
             assert_eq!(db.list_probe_events(10).unwrap().len(), 1);
-            assert!(db.pending_native_deliveries(100, None).unwrap().is_empty());
+            assert!(db
+                .pending_native_deliveries_with_retired(100, None)
+                .unwrap()
+                .0
+                .is_empty());
             drop(owner);
             fs::remove_dir_all(root).unwrap();
         }
@@ -583,6 +817,7 @@ mod tests {
                 }]
                 .into(),
             }],
+            needs_followup: false,
         };
         assert_eq!(
             db.stage_native_notifications_from_config(
@@ -595,16 +830,26 @@ mod tests {
             .unwrap(),
             1
         );
-        let before =
-            serde_json::to_value(db.pending_native_deliveries(100, None).unwrap()).unwrap();
+        let before = serde_json::to_value(
+            db.pending_native_deliveries_with_retired(100, None)
+                .unwrap()
+                .0,
+        )
+        .unwrap();
         deliver_pending(
             &|| Ok(config.clone()),
             &db,
             Some(NativeProvider::Antigravity),
+            None,
         )
         .await
         .unwrap();
-        let after = serde_json::to_value(db.pending_native_deliveries(100, None).unwrap()).unwrap();
+        let after = serde_json::to_value(
+            db.pending_native_deliveries_with_retired(100, None)
+                .unwrap()
+                .0,
+        )
+        .unwrap();
         assert_eq!(before, after);
         assert!(db.list_probe_events(10).unwrap().is_empty());
         std::fs::remove_dir_all(sandbox_root).unwrap();
@@ -651,6 +896,7 @@ mod tests {
         let scan = NativeScan {
             streams: vec![stream],
             errors: 0,
+            needs_followup: false,
         };
         assert_eq!(
             db.stage_native_notifications_from_config(
@@ -674,7 +920,7 @@ mod tests {
             .unwrap(),
             0
         );
-        deliver_pending(&|| Ok(config.clone()), &db, None)
+        deliver_pending(&|| Ok(config.clone()), &db, None, None)
             .await
             .unwrap();
         let events = db.list_probe_events(10).unwrap();
@@ -692,7 +938,11 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(db.pending_native_deliveries(100, None).unwrap().is_empty());
+        assert!(db
+            .pending_native_deliveries_with_retired(100, None)
+            .unwrap()
+            .0
+            .is_empty());
         let _ = std::fs::remove_dir_all(sandbox_root);
     }
 
@@ -739,13 +989,14 @@ mod tests {
                 &NativeScan {
                     streams: vec![stream.clone()],
                     errors: 0,
+                    needs_followup: false,
                 },
                 &|| Ok(config.clone()),
                 false,
                 true,
             )
             .unwrap();
-            deliver_pending(&|| Ok(config.clone()), &db, None)
+            deliver_pending(&|| Ok(config.clone()), &db, None, None)
                 .await
                 .unwrap();
             let request = server.request();
@@ -772,13 +1023,14 @@ mod tests {
                 &NativeScan {
                     streams: vec![stream.clone()],
                     errors: 0,
+                    needs_followup: false,
                 },
                 &|| Ok(config.clone()),
                 false,
                 true,
             )
             .unwrap();
-            deliver_pending(&|| Ok(config.clone()), &db, None)
+            deliver_pending(&|| Ok(config.clone()), &db, None, None)
                 .await
                 .unwrap();
             assert_eq!(db.list_probe_events(10).unwrap().len(), 1);
@@ -826,13 +1078,14 @@ mod tests {
             &NativeScan {
                 streams: vec![stream.clone()],
                 errors: 0,
+                needs_followup: false,
             },
             &|| Ok(config.clone()),
             false,
             true,
         )
         .unwrap();
-        deliver_pending(&|| Ok(config.clone()), &db, None)
+        deliver_pending(&|| Ok(config.clone()), &db, None, None)
             .await
             .unwrap();
         assert!(server.request().contains("POST"));
@@ -857,13 +1110,14 @@ mod tests {
             &NativeScan {
                 streams: vec![stream],
                 errors: 0,
+                needs_followup: false,
             },
             &|| Ok(config.clone()),
             false,
             true,
         )
         .unwrap();
-        deliver_pending(&|| Ok(config.clone()), &db, None)
+        deliver_pending(&|| Ok(config.clone()), &db, None, None)
             .await
             .unwrap();
         let events = db.list_probe_events(10).unwrap();
@@ -1073,7 +1327,7 @@ mod tests {
         assert_eq!(scan.errors, 0);
         db.stage_native_notifications_from_config(NativeProvider::Claude, &scan, &load, true, true)
             .unwrap();
-        deliver_pending(&load, &db, None).await.unwrap();
+        deliver_pending(&load, &db, None, None).await.unwrap();
         let events = db.list_probe_events(20).unwrap();
         assert!(events.iter().all(|e| e.kind != "authorization"));
         assert!(
@@ -1330,6 +1584,7 @@ mod tests {
         let ag_scan = NativeScan {
             streams: vec![ag_stream],
             errors: 0,
+            needs_followup: false,
         };
 
         // 5. DSH: real v4 session.v4.jsonl + native_probe::scan(Dsh)
@@ -1410,7 +1665,7 @@ mod tests {
                 "provider {} must stage 1 completion notification",
                 provider.as_str()
             );
-            deliver_pending(&|| Ok(config.clone()), &db, None)
+            deliver_pending(&|| Ok(config.clone()), &db, None, None)
                 .await
                 .unwrap();
         }
@@ -1440,5 +1695,335 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(sandbox_root);
+    }
+
+    fn only_grok(config: &mut Config, root: &Path) {
+        config.probe.enabled = true;
+        let n = &mut config.probe.notifications;
+        n.enabled = true;
+        n.notify_grok = true;
+        n.notify_grok_completion = true;
+        n.notify_grokbot = false;
+        n.notify_claude = false;
+        n.notify_antigravity = false;
+        n.notify_dsh = false;
+        n.notify_pi = false;
+        config.security.secret_key = "11".repeat(32);
+        std::fs::create_dir_all(root.join("grok/sessions")).unwrap();
+        std::fs::create_dir_all(config.paths.db_path.parent().unwrap()).unwrap();
+    }
+
+    fn grok_id(n: u64) -> String {
+        format!("00000000-0000-4000-8000-{n:012x}")
+    }
+
+    /// One Grok turn that ended at `timestamp_ms`, with or without the
+    /// update that completes it.
+    fn grok_turn(root: &Path, id: &str, timestamp_ms: i64, completed: bool) {
+        use serde_json::json;
+        let dir = root.join("sessions/workspace").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("summary.json"), json!({"info":{"id":id,"cwd":"/workspace/fixture"},"generated_title":"Fixture","num_messages":2}).to_string()).unwrap();
+        let events = [
+            json!({"type":"turn_started","session_id":id,"session_relationship":"primary","ts":timestamp_ms-500}),
+            json!({"type":"turn_ended","outcome":"completed","ts":timestamp_ms}),
+        ];
+        let mut updates = vec![
+            json!({"timestamp":timestamp_ms-250,"params":{"sessionId":id,"_meta":{"promptId":"fixture-prompt"},"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fixture reply"}}}}),
+        ];
+        if completed {
+            updates.push(json!({"timestamp":timestamp_ms,"params":{"sessionId":id,"update":{"sessionUpdate":"turn_completed","prompt_id":"fixture-prompt","stop_reason":"end_turn"}}}));
+        }
+        let lines = |rows: &[Value]| {
+            rows.iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>()
+        };
+        std::fs::write(dir.join("events.jsonl"), lines(&events)).unwrap();
+        std::fs::write(dir.join("updates.jsonl"), lines(&updates)).unwrap();
+    }
+
+    /// The thread and status of every Grok event a hook or scan queued.
+    fn grok_rows(db: &PanelDb) -> Vec<(String, String)> {
+        rusqlite::Connection::open(db.path())
+            .unwrap()
+            .prepare("SELECT json_extract(event_json,'$.thread_id'),status FROM native_probe_deliveries WHERE provider='grok' AND event_key NOT LIKE 'backlog-%' ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn grok_stream_count(db: &PanelDb) -> i64 {
+        rusqlite::Connection::open(db.path())
+            .unwrap()
+            .query_row(
+                "SELECT stream_count FROM native_probe_providers WHERE provider='grok'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn named_grok_hook_reads_and_delivers_only_its_session_ahead_of_the_backlog() {
+        let (mut config, root) = sandboxed_test_config();
+        only_grok(&mut config, &root);
+        let grok_root = root.join("grok");
+        let _env =
+            crate::api::test_support::AsyncEnvGuard::set_many(&[("GROK_HOME", &grok_root)]).await;
+        let config_path = root.join("config.toml");
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        let db = crate::open_panel_db(&config).unwrap();
+        db.stage_native_notifications_from_config(
+            NativeProvider::Grok,
+            &NativeScan::default(),
+            &|| Ok(config.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+        let now = jiff::Timestamp::now().as_millisecond() + 1000;
+        let (target, other) = (grok_id(10), grok_id(11));
+        grok_turn(&grok_root, &target, now, true);
+        grok_turn(&grok_root, &other, now, true);
+        {
+            let conn = rusqlite::Connection::open(db.path()).unwrap();
+            for i in 0..101 {
+                // Older queued events of other sessions: read, decrypted, or
+                // retired by a delivery that took the oldest rows first.
+                conn.execute("INSERT INTO native_probe_deliveries(event_key,provider,event_json,status,created_at,updated_at) VALUES(?1,'grok','{\"thread_id\":\"backlog\"}','pending',0,0)", [format!("backlog-{i}")]).unwrap();
+            }
+        }
+        run_provider_hook(&config_path, NativeProvider::Grok, Some(&target))
+            .await
+            .unwrap();
+        let rows = grok_rows(&db);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, target);
+        assert_ne!(rows[0].1, "pending");
+        let backlog: i64 = rusqlite::Connection::open(db.path()).unwrap().query_row("SELECT count(*) FROM native_probe_deliveries WHERE event_key LIKE 'backlog-%' AND status='pending'", [], |r| r.get(0)).unwrap();
+        assert_eq!(backlog, 101);
+        // A named session leaves the provider's scan statistics alone.
+        assert_eq!(grok_stream_count(&db), 0);
+
+        // Without a session the hook scans the whole provider.
+        run_provider_hook(&config_path, NativeProvider::Grok, Some(" "))
+            .await
+            .unwrap();
+        let rows = grok_rows(&db);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1].0, other);
+        assert_eq!(grok_stream_count(&db), 2);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn named_grok_hook_reads_again_until_the_turn_is_written() {
+        let (mut config, root) = sandboxed_test_config();
+        only_grok(&mut config, &root);
+        let grok_root = root.join("grok");
+        let _env =
+            crate::api::test_support::AsyncEnvGuard::set_many(&[("GROK_HOME", &grok_root)]).await;
+        let config_path = root.join("config.toml");
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        let db = crate::open_panel_db(&config).unwrap();
+        db.stage_native_notifications_from_config(
+            NativeProvider::Grok,
+            &NativeScan::default(),
+            &|| Ok(config.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+        let now = jiff::Timestamp::now().as_millisecond() + 1000;
+        let id = grok_id(12);
+        // The Stop hook runs before Grok writes the update that ends the turn.
+        grok_turn(&grok_root, &id, now, false);
+        let ((), hook) = tokio::join!(
+            async {
+                tokio::time::sleep(HOOK_REREAD_DELAY + HOOK_REREAD_DELAY / 2).await;
+                grok_turn(&grok_root, &id, now, true);
+            },
+            run_provider_hook(&config_path, NativeProvider::Grok, Some(&id))
+        );
+        hook.unwrap();
+        let rows = grok_rows(&db);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, id);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn tick(config: &Config, db: &PanelDb, schedule: &mut ScanSchedule) {
+        let load = || Ok(config.clone());
+        run_with_fresh_loader(&load, &load, db, schedule)
+            .await
+            .unwrap();
+    }
+
+    fn grok_hook(
+        binary: &Path,
+        config_path: &Path,
+        action: agenthub_core::claude::hooks::ClaudeHooksAction,
+    ) {
+        use agenthub_core::claude::hooks::{manage_provider, ClaudeHooksRequest, HookProvider};
+        manage_provider(
+            HookProvider::Grok,
+            binary,
+            config_path,
+            ClaudeHooksRequest {
+                action,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+    }
+
+    /// Moves the provider's last scan back past the reconciliation interval.
+    fn age(schedule: &mut ScanSchedule) {
+        let last = schedule.scans.get_mut(&NativeProvider::Grok).unwrap();
+        last.at = last.at.checked_sub(Duration::from_secs(3_600)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hooked_provider_is_scanned_only_to_reconcile() {
+        use agenthub_core::claude::hooks::ClaudeHooksAction;
+        let (mut config, root) = sandboxed_test_config();
+        only_grok(&mut config, &root);
+        let grok_root = root.join("grok");
+        let _env =
+            crate::api::test_support::AsyncEnvGuard::set_many(&[("GROK_HOME", &grok_root)]).await;
+        let config_path = root.join("config.toml");
+        let db = crate::open_panel_db(&config).unwrap();
+        grok_hook(
+            &std::env::current_exe().unwrap(),
+            &config_path,
+            ClaudeHooksAction::Install,
+        );
+        let mut schedule = ScanSchedule::new(&config_path);
+        assert!(schedule.hooked(NativeProvider::Grok));
+        db.stage_native_notifications_from_config(
+            NativeProvider::Grok,
+            &NativeScan::default(),
+            &|| Ok(config.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+        let now = jiff::Timestamp::now().as_millisecond() + 1000;
+        let staged = |db: &PanelDb| grok_rows(db).len();
+
+        // The first tick of the process scans.
+        grok_turn(&grok_root, &grok_id(1), now, true);
+        tick(&config, &db, &mut schedule).await;
+        assert_eq!(staged(&db), 1);
+        assert_eq!(grok_stream_count(&db), 1);
+        // Later ticks leave the hooked provider and its statistics alone.
+        grok_turn(&grok_root, &grok_id(2), now, true);
+        tick(&config, &db, &mut schedule).await;
+        assert_eq!(staged(&db), 1);
+        assert_eq!(grok_stream_count(&db), 1);
+
+        // A changed configuration starts over.
+        config.probe.poll_seconds += 1;
+        tick(&config, &db, &mut schedule).await;
+        assert_eq!(staged(&db), 2);
+        assert_eq!(grok_stream_count(&db), 2);
+        grok_turn(&grok_root, &grok_id(3), now, true);
+        tick(&config, &db, &mut schedule).await;
+        assert_eq!(staged(&db), 2);
+
+        // The reconciliation interval passed.
+        age(&mut schedule);
+        tick(&config, &db, &mut schedule).await;
+        assert_eq!(staged(&db), 3);
+
+        // The last scan could not read everything.
+        grok_turn(&grok_root, &grok_id(4), now, true);
+        schedule
+            .scans
+            .get_mut(&NativeProvider::Grok)
+            .unwrap()
+            .errors = true;
+        tick(&config, &db, &mut schedule).await;
+        assert_eq!(staged(&db), 4);
+        assert!(!schedule.scans[&NativeProvider::Grok].errors);
+
+        // The last scan saw a turn end whose records were still being written.
+        grok_turn(&grok_root, &grok_id(5), now, false);
+        age(&mut schedule);
+        tick(&config, &db, &mut schedule).await;
+        assert_eq!(staged(&db), 4);
+        assert!(schedule.scans[&NativeProvider::Grok].needs_followup);
+        grok_turn(&grok_root, &grok_id(5), now, true);
+        tick(&config, &db, &mut schedule).await;
+        assert_eq!(staged(&db), 5);
+        assert!(!schedule.scans[&NativeProvider::Grok].needs_followup);
+        grok_turn(&grok_root, &grok_id(6), now, true);
+        tick(&config, &db, &mut schedule).await;
+        assert_eq!(staged(&db), 5);
+        assert!(schedule.every_tick.is_empty());
+
+        // A reconciliation that finds an event the hook missed scans the
+        // provider on every tick from then on.
+        rusqlite::Connection::open(db.path())
+            .unwrap()
+            .execute("UPDATE native_probe_providers SET activated_ms=1", [])
+            .unwrap();
+        grok_turn(
+            &grok_root,
+            &grok_id(7),
+            now - 1000 - HOOK_MISS_AGE_MS * 2,
+            true,
+        );
+        age(&mut schedule);
+        tick(&config, &db, &mut schedule).await;
+        assert_eq!(staged(&db), 7);
+        assert!(schedule.every_tick.contains(&NativeProvider::Grok));
+        grok_turn(&grok_root, &grok_id(8), now, true);
+        tick(&config, &db, &mut schedule).await;
+        assert_eq!(staged(&db), 8);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_without_an_effective_hook_is_scanned_on_every_tick() {
+        use agenthub_core::claude::hooks::ClaudeHooksAction;
+        let (mut config, root) = sandboxed_test_config();
+        only_grok(&mut config, &root);
+        let grok_root = root.join("grok");
+        let _env =
+            crate::api::test_support::AsyncEnvGuard::set_many(&[("GROK_HOME", &grok_root)]).await;
+        let config_path = root.join("config.toml");
+        let db = crate::open_panel_db(&config).unwrap();
+        let mut schedule = ScanSchedule::new(&config_path);
+        let binary = std::env::current_exe().unwrap();
+        let now = jiff::Timestamp::now().as_millisecond() + 1000;
+        tick(&config, &db, &mut schedule).await;
+        // Not installed, then installed for another instance's configuration.
+        for (n, hook_config) in [(1, None), (2, Some(root.join("other.toml")))] {
+            if let Some(hook_config) = &hook_config {
+                grok_hook(&binary, hook_config, ClaudeHooksAction::Install);
+            }
+            assert!(!schedule.hooked(NativeProvider::Grok));
+            grok_turn(&grok_root, &grok_id(n), now, true);
+            tick(&config, &db, &mut schedule).await;
+            assert_eq!(grok_rows(&db).len(), n as usize);
+        }
+        // Providers without a managed hook are never treated as hooked.
+        for provider in [
+            NativeProvider::GrokBot,
+            NativeProvider::Antigravity,
+            NativeProvider::Dsh,
+        ] {
+            assert!(!schedule.hooked(provider));
+            assert!(schedule.due(provider, false, None, Instant::now(), RECONCILE_FLOOR));
+        }
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

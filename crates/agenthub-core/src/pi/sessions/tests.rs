@@ -1,6 +1,20 @@
 use super::*;
 use crate::pi::activity::{test_processes, OccupancyReason, PiProcess};
 
+/// Occupancy and registration state of every session, by session key.
+fn session_activities(paths: &PiPaths, fresh: bool) -> Result<HashMap<String, SessionActivity>> {
+    Ok(Catalog::read(paths, fresh)?
+        .map(|catalog| {
+            catalog
+                .sessions
+                .into_iter()
+                .map(|session| session.key)
+                .zip(catalog.activities)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 const CWD: &str = "/Users/example/project";
 const PROJECT: &str = "--Users-example-project--";
 /// 2026-01-01T00:00:00Z.

@@ -19,11 +19,15 @@ pub(super) struct Cli {
 pub(super) enum Command {
     #[command(hide = true)]
     ClaudeHook,
+    /// Reads the session from Grok's hook input on stdin.
     #[command(hide = true)]
     GrokHook,
     /// Run by the managed Pi extension after a run settles or a dialog opens.
+    /// Older extensions name no session; the whole provider is scanned then.
     #[command(hide = true)]
-    PiHook,
+    PiHook {
+        session_id: Option<String>,
+    },
     #[command(hide = true)]
     AntigravityHook {
         #[arg(long, hide = true)]

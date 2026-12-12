@@ -110,7 +110,10 @@ async fn run(cli: Cli) -> Result<()> {
     claude_hook::bind_config_path(&config_path);
     if matches!(
         cli.command,
-        Command::ClaudeHook | Command::GrokHook | Command::PiHook | Command::AntigravityHook { .. }
+        Command::ClaudeHook
+            | Command::GrokHook
+            | Command::PiHook { .. }
+            | Command::AntigravityHook { .. }
     ) {
         let is_antigravity_foreground = matches!(
             cli.command,
@@ -142,21 +145,17 @@ async fn run(cli: Cli) -> Result<()> {
                 .await;
             }
             Command::GrokHook => {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(4800),
-                    provider_monitor::run_provider_hook(
-                        &config_path,
-                        agenthub_core::native_probe::NativeProvider::Grok,
-                    ),
-                )
-                .await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(4800), run_grok_hook(&config_path))
+                        .await;
             }
-            Command::PiHook => {
+            Command::PiHook { session_id } => {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(4800),
                     provider_monitor::run_provider_hook(
                         &config_path,
                         agenthub_core::native_probe::NativeProvider::Pi,
+                        session_id.as_deref(),
                     ),
                 )
                 .await;
@@ -192,8 +191,9 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                     let _ = tokio::time::timeout(
                         Duration::from_millis(4800),
-                        provider_monitor::run_antigravity_hook(
+                        provider_monitor::run_provider_hook(
                             &config_path,
+                            agenthub_core::native_probe::NativeProvider::Antigravity,
                             conversation_id.as_deref(),
                         ),
                     )
@@ -203,7 +203,11 @@ async fn run(cli: Cli) -> Result<()> {
                         .await;
                     let _ = tokio::time::timeout(
                         Duration::from_millis(4500),
-                        provider_monitor::run_antigravity_hook(&config_path, cascade_id.as_deref()),
+                        provider_monitor::run_provider_hook(
+                            &config_path,
+                            agenthub_core::native_probe::NativeProvider::Antigravity,
+                            cascade_id.as_deref(),
+                        ),
                     )
                     .await;
                 }
@@ -215,7 +219,7 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::ClaudeHook
         | Command::GrokHook
-        | Command::PiHook
+        | Command::PiHook { .. }
         | Command::AntigravityHook { .. } => unreachable!(),
         Command::InitConfig => {
             Config::write_default(&config_path)?;
@@ -1244,6 +1248,52 @@ fn print_antigravity_stop_allow_once(
     true
 }
 
+/// Most hook input a hook reads from stdin.
+const HOOK_STDIN_LIMIT: u64 = 1024 * 1024;
+/// How long a hook waits for its stdin to close, out of its time budget.
+const HOOK_STDIN_WAIT: Duration = Duration::from_secs(1);
+
+/// The hook's JSON input. A host that keeps stdin open, or sends more than
+/// [`HOOK_STDIN_LIMIT`], leaves the hook without input instead of stalling it.
+async fn read_hook_stdin() -> Option<Value> {
+    if io::stdin().is_terminal() {
+        return None;
+    }
+    let read = tokio::task::spawn_blocking(|| {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .take(HOOK_STDIN_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 <= HOOK_STDIN_LIMIT).then_some(bytes)
+    });
+    let bytes = time::timeout(HOOK_STDIN_WAIT, read).await.ok()?.ok()??;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The session a Grok hook reports: `sessionId` in its input, else
+/// `session_id`, else `GROK_SESSION_ID`. Only a session UUID is used.
+fn grok_hook_session(payload: Option<&Value>, environment: Option<String>) -> Option<String> {
+    let valid = |id: String| uuid::Uuid::parse_str(&id).is_ok().then_some(id);
+    payload
+        .and_then(|payload| read_string_field(payload, &["sessionId"]).and_then(valid))
+        .or_else(|| {
+            payload.and_then(|payload| read_string_field(payload, &["session_id"]).and_then(valid))
+        })
+        .or_else(|| environment.map(|id| id.trim().to_owned()).and_then(valid))
+}
+
+async fn run_grok_hook(config_path: &Path) -> Result<()> {
+    let payload = read_hook_stdin().await;
+    let session = grok_hook_session(payload.as_ref(), env::var("GROK_SESSION_ID").ok());
+    provider_monitor::run_provider_hook(
+        config_path,
+        agenthub_core::native_probe::NativeProvider::Grok,
+        session.as_deref(),
+    )
+    .await
+}
+
 fn spawn_detached_antigravity_hook(config_path: &Path, cascade_id: Option<&str>) -> bool {
     let Ok(exe) = env::current_exe() else {
         return false;
@@ -1291,6 +1341,7 @@ struct ProbeErrorMonitorRunOutcome {
 async fn run_probe_error_monitor_once(
     db: &PanelDb,
     load_config: &(dyn Fn() -> Result<Config> + Sync),
+    native_scans: &mut provider_monitor::ScanSchedule,
 ) -> Result<ProbeErrorMonitorRunOutcome> {
     let _guard = PROBE_ERROR_MONITOR_LOCK.lock().await;
     if let Err(error) = notification_delivery::retry_pending_with_config(db, load_config).await {
@@ -1350,7 +1401,8 @@ async fn run_probe_error_monitor_once(
             safe_probe_monitor_error(&error.to_string())
         );
     }
-    if let Err(error) = provider_monitor::run_with_fresh_loader(&tick_loader, load_config, db).await
+    if let Err(error) =
+        provider_monitor::run_with_fresh_loader(&tick_loader, load_config, db, native_scans).await
     {
         tracing::warn!(
             "native provider notification monitor failed: {}",

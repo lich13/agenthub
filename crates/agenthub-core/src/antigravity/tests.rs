@@ -992,6 +992,7 @@ fn turn_ending_with_planner_response_no_tool_call_emits_completion_and_survives_
             &crate::native_probe::NativeScan {
                 streams: vec![pending_snap],
                 errors: 0,
+                needs_followup: false,
             },
             &|| Ok(probe_cfg.clone()),
             false,
@@ -1048,6 +1049,7 @@ fn turn_ending_with_planner_response_no_tool_call_emits_completion_and_survives_
             &crate::native_probe::NativeScan {
                 streams: vec![released_snap],
                 errors: 0,
+                needs_followup: false,
             },
             &|| Ok(probe_cfg.clone()),
             false,

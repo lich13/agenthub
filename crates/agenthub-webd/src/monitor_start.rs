@@ -3,11 +3,17 @@ use super::*;
 
 pub(super) fn spawn_probe_error_monitor(state: AppState) {
     tokio::spawn(async move {
+        let mut native_scans = provider_monitor::ScanSchedule::new(state.config_path());
         loop {
             let stamp = config_stamp(state.config_path());
             let poll_seconds = match state.refresh_config() {
                 Ok(config) => {
-                    match run_probe_error_monitor_once(&state.db, &|| state.refresh_config()).await
+                    match run_probe_error_monitor_once(
+                        &state.db,
+                        &|| state.refresh_config(),
+                        &mut native_scans,
+                    )
+                    .await
                     {
                         Ok(outcome) if outcome.new_incidents > 0 => tracing::info!(
                             new_incidents = outcome.new_incidents,
@@ -65,6 +71,7 @@ pub(super) async fn run_probe_error_monitor_daemon(config_path: PathBuf) -> Resu
     super::github_ci_monitor::spawn(config_path.clone(), None);
     let mut upgraded_hooks = false;
     let mut cache = DaemonMonitorCache::default();
+    let mut native_scans = provider_monitor::ScanSchedule::new(&config_path);
     loop {
         let stamp = config_stamp(&config_path);
         let poll_seconds = match cache.load_config(&config_path) {
@@ -75,9 +82,12 @@ pub(super) async fn run_probe_error_monitor_daemon(config_path: PathBuf) -> Resu
                 }
                 match cache.panel_db(&config) {
                     Ok(db) => {
-                        if let Err(err) =
-                            run_probe_error_monitor_once(&db, &|| cache.load_config(&config_path))
-                                .await
+                        if let Err(err) = run_probe_error_monitor_once(
+                            &db,
+                            &|| cache.load_config(&config_path),
+                            &mut native_scans,
+                        )
+                        .await
                         {
                             tracing::warn!("Probe error monitor scan failed: {err}");
                         }

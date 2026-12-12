@@ -130,15 +130,54 @@ fn hook_request_user_input_cli_subcommand_is_internal_and_argument_free() {
 
 #[test]
 fn pi_hook_matches_the_command_the_pi_extension_runs() {
-    let cli = Cli::try_parse_from([
+    // The extension names its session; an extension from an older release
+    // runs the bare command and still wakes the provider scan.
+    let base = [
         "agenthub-webd",
         "--config",
         "/Users/example/config.toml",
         agenthub_core::pi::extension::HOOK_COMMAND,
-    ])
-    .unwrap();
-    assert!(matches!(cli.command, Command::PiHook));
+    ];
+    let named = Cli::try_parse_from(base.iter().copied().chain(["fixture-session"])).unwrap();
+    assert!(matches!(
+        named.command,
+        Command::PiHook { session_id: Some(ref id) } if id == "fixture-session"
+    ));
+    let bare = Cli::try_parse_from(base).unwrap();
+    assert!(matches!(bare.command, Command::PiHook { session_id: None }));
     assert!(Cli::try_parse_from(["agenthub-webd", "pi-hook", "--thread-id", "thread-a"]).is_err());
+    assert!(Cli::try_parse_from(["agenthub-webd", "pi-hook", "one", "two"]).is_err());
+}
+
+#[test]
+fn grok_hook_takes_its_session_from_the_hook_input() {
+    assert!(Cli::try_parse_from(["agenthub-webd", "grok-hook"]).is_ok());
+    assert!(Cli::try_parse_from(["agenthub-webd", "grok-hook", "fixture"]).is_err());
+    let id = "00000000-0000-4000-8000-000000000003";
+    let other = "00000000-0000-4000-8000-000000000004";
+    // Grok's own input uses camelCase only.
+    assert_eq!(
+        grok_hook_session(Some(&json!({"sessionId": id})), None).as_deref(),
+        Some(id)
+    );
+    assert_eq!(
+        grok_hook_session(Some(&json!({"session_id": id})), Some(other.into())).as_deref(),
+        Some(id)
+    );
+    assert_eq!(
+        grok_hook_session(Some(&json!({"sessionId": id, "session_id": other})), None).as_deref(),
+        Some(id)
+    );
+    assert_eq!(
+        grok_hook_session(None, Some(format!(" {other} "))).as_deref(),
+        Some(other)
+    );
+    // Anything but a session UUID falls back to scanning every session.
+    assert_eq!(
+        grok_hook_session(Some(&json!({"sessionId": "../escape"})), None),
+        None
+    );
+    assert_eq!(grok_hook_session(None, None), None);
 }
 
 #[test]

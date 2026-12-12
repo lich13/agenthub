@@ -180,9 +180,18 @@ impl Fixture {
                     "probe",
                     "monitor-errors",
                 ])
+                // Every provider root the CLI may read stays inside the fixture.
+                .env("HOME", self.root.join("home"))
                 .env("DSH_HOME", &self.paths.home)
                 .env("CLAUDE_CONFIG_DIR", self.root.join("claude"))
-                .env("GROK_BUILD_HOME", self.root.join("grok"))
+                .env("GROK_HOME", self.root.join("grok"))
+                .env("PI_CODING_AGENT_DIR", self.root.join("pi-agent"))
+                .env(
+                    "PI_CODING_AGENT_SESSION_DIR",
+                    self.root.join("pi-agent/sessions"),
+                )
+                .env("ANTIGRAVITY_HOME", self.root.join("antigravity"))
+                .env("ANTIGRAVITY_CLI_HOME", self.root.join("antigravity-cli"))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -255,7 +264,12 @@ fn built_cli_delivers_four_categories_once_and_preserves_claims_after_restart() 
         .iter()
         .all(|r| r["title"].as_str().unwrap().contains("DSH")));
     drop(bodies);
-    assert!(f.db.pending_native_deliveries(20, None).unwrap().is_empty());
+    assert!(f
+        .db
+        .pending_native_deliveries_with_retired(20, None)
+        .unwrap()
+        .0
+        .is_empty());
     Connection::open(f.db.path()).unwrap().execute(
         "UPDATE native_probe_providers SET scanned_at='fixture-before-restart' WHERE provider='dsh'", [],
     ).unwrap();
