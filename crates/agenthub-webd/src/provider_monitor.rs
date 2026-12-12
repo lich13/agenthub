@@ -38,12 +38,11 @@ const HOOK_REREAD_DELAY: Duration = Duration::from_millis(250);
 /// When the monitor scans each native provider. A provider whose managed hook
 /// is effective (installed for this instance's binary and configuration, and
 /// not disabled; for Pi, also woken by every running `pi` process) is scanned
-/// to reconcile: on the first tick, after the
-/// configuration, database, or data root changed, once the reconciliation
-/// interval has passed, and after a scan with read errors or one that asked
-/// for a follow-up. Every other provider, and one whose hook missed an event,
-/// is scanned on every tick. Kept in memory only: a new monitor process
-/// starts with a complete round.
+/// to reconcile: on the first tick, after the configuration, database, or
+/// data root changed, once the reconciliation interval has passed, and after
+/// a scan with read errors or one that asked for a follow-up. Every other
+/// provider, and one whose hook missed an event, is scanned on every tick.
+/// Kept in memory only: a new monitor process starts with a complete round.
 pub(crate) struct ScanSchedule {
     config_path: PathBuf,
     /// Configuration fingerprint and database the scans below belong to.
