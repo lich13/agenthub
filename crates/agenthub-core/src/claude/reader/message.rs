@@ -431,14 +431,33 @@ impl Parser {
             }
         }
         if name == "ExitPlanMode" {
-            if let Some(plan) = part
+            let plan = part
                 .pointer("/input/plan")
                 .and_then(Value::as_str)
-                .filter(|p| !p.trim().is_empty())
-            {
+                .filter(|p| !p.trim().is_empty());
+            if let Some(plan) = plan {
                 e.kind = "plan".into();
                 e.text = Some(bounded(plan));
                 e.detail = None;
+            }
+            // Until its result arrives the session waits for the user to
+            // approve the plan or keep planning, as for an explicit question;
+            // the body is the plan, as for a Codex plan.
+            if !call.is_empty() {
+                if let (Some(turn), Some(ts)) = (&self.turn, millis(field(record, "timestamp"))) {
+                    let body = plan.map_or("计划已完成，等待确认", str::trim);
+                    self.questions.insert(
+                        call.into(),
+                        crate::native_probe::NativeTurnEvent {
+                            prompt_id: prompt_for_turn(&self.parsed, turn),
+                            position: position as u64 + 1,
+                            turn_id: format!("{turn}:{call}"),
+                            kind: "reply_needed".into(),
+                            body: crate::security::redact_output(&bounded(body)),
+                            timestamp_ms: ts,
+                        },
+                    );
+                }
             }
         }
     }

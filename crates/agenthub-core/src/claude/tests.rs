@@ -566,6 +566,70 @@ fn explicit_question_waits_for_result_and_does_not_infer_questions_from_prose() 
 }
 
 #[test]
+fn plan_waiting_for_approval_needs_a_reply_until_its_result() {
+    let f = Fixture::new();
+    let mut request = f.row("u1", None, "user", json!("Plan the change"));
+    request["promptId"] = json!("prompt");
+    let mut plan = f.row(
+        "plan",
+        Some("u1"),
+        "assistant",
+        json!([{"type":"tool_use","id":"plan-call","name":"ExitPlanMode","input":{"plan":"# Example plan\nDo work\n","planFilePath":"/home/example/.claude/plans/example.md"}}]),
+    );
+    plan["message"]["stop_reason"] = json!("tool_use");
+    f.write(&[request, plan]);
+    let waiting = reader::read(&f.file).unwrap();
+    assert_eq!(waiting.native_events.len(), 1);
+    let event = &waiting.native_events[0];
+    assert_eq!(
+        (
+            event.kind.as_str(),
+            event.turn_id.as_str(),
+            event.body.as_str()
+        ),
+        ("reply_needed", "u1:plan-call", "# Example plan\nDo work")
+    );
+    assert_eq!(event.prompt_id.as_deref(), Some("prompt"));
+    assert!(waiting.has_open_questions);
+    assert!(waiting.turn_open);
+    // A permission notice for the plan claims the transcript's category.
+    let context = notification_context(&f.paths, &f.file).unwrap();
+    assert_eq!(
+        context.pending_question("prompt").map(|q| q.kind.as_str()),
+        Some("reply_needed")
+    );
+
+    f.append(&f.row(
+        "approved",
+        Some("plan"),
+        "user",
+        json!([{"type":"tool_result","tool_use_id":"plan-call","content":"User has approved your plan."}]),
+    ));
+    let approved = reader::read(&f.file).unwrap();
+    assert!(approved.native_events.is_empty());
+    assert!(!approved.has_open_questions);
+
+    // Without plan text the session still waits, with a fixed body.
+    f.write(&[
+        f.row("u1", None, "user", json!("Plan the change")),
+        f.row(
+            "plan",
+            Some("u1"),
+            "assistant",
+            json!([{"type":"tool_use","id":"plan-call","name":"ExitPlanMode","input":{}}]),
+        ),
+    ]);
+    let bare = reader::read(&f.file).unwrap();
+    assert_eq!(
+        bare.native_events
+            .iter()
+            .map(|e| (e.kind.as_str(), e.body.as_str()))
+            .collect::<Vec<_>>(),
+        [("reply_needed", "计划已完成，等待确认")]
+    );
+}
+
+#[test]
 fn unfinished_turn_with_verified_inactive_owner_can_be_managed() {
     let f = Fixture::new();
     f.write(&[f.row("u1", None, "user", json!("Unfinished request"))]);
