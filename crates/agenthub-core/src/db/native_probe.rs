@@ -85,7 +85,7 @@ impl PanelDb {
         provider: NativeProvider,
         scan: &NativeScan,
         load_config: &(dyn Fn() -> Result<Config> + Sync),
-        local_claude_hooks: bool,
+        claude_hooks: bool,
         full_scan: bool,
     ) -> Result<usize> {
         self.stage_native_notifications_with_precheck(
@@ -93,7 +93,7 @@ impl PanelDb {
             scan,
             None,
             load_config,
-            local_claude_hooks,
+            claude_hooks,
             full_scan,
         )
     }
@@ -104,10 +104,10 @@ impl PanelDb {
         scan: &NativeScan,
         preloaded_config: Option<&Config>,
         load_config: &(dyn Fn() -> Result<Config> + Sync),
-        local_claude_hooks: bool,
+        claude_hooks: bool,
         full_scan: bool,
     ) -> Result<usize> {
-        let instance = if local_claude_hooks {
+        let instance = if claude_hooks {
             Some(self.notification_instance_id()?)
         } else {
             None
@@ -508,15 +508,6 @@ impl PanelDb {
         Ok(prior.is_none_or(|(identity, cursor)| {
             identity == stream.identity && event.position > cursor
         }))
-    }
-
-    pub fn pending_native_deliveries(
-        &self,
-        limit: usize,
-        provider: Option<NativeProvider>,
-    ) -> Result<Vec<NativeDelivery>> {
-        self.pending_native_deliveries_with_retired(limit, provider)
-            .map(|(deliveries, _)| deliveries)
     }
 
     pub fn pending_native_deliveries_with_retired(
@@ -1166,7 +1157,10 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(state, (activated, 0));
-            let pending = db.pending_native_deliveries(100, Some(provider)).unwrap();
+            let pending = db
+                .pending_native_deliveries_with_retired(100, Some(provider))
+                .unwrap()
+                .0;
             assert_eq!(pending.len(), 1);
             // The Bark channel uses the same save-time activation, even before its first scan.
             assert!(db
@@ -1204,7 +1198,11 @@ mod tests {
             );
             let disabled = save(false);
             assert!(!provider.enabled(&disabled));
-            assert!(db.pending_native_deliveries(100, None).unwrap().is_empty());
+            assert!(db
+                .pending_native_deliveries_with_retired(100, None)
+                .unwrap()
+                .0
+                .is_empty());
             assert_eq!(
                 db.stage_native_notifications_from_config(
                     provider,
@@ -1303,7 +1301,10 @@ mod tests {
             true,
         )
         .unwrap();
-        let pending = db.pending_native_deliveries(100, None).unwrap();
+        let pending = db
+            .pending_native_deliveries_with_retired(100, None)
+            .unwrap()
+            .0;
         assert!(db
             .skip_unclaimed_native_delivery(&pending[0].event_key)
             .unwrap());
@@ -1366,8 +1367,9 @@ mod tests {
             }
         }
         let pending = db
-            .pending_native_deliveries(1, Some(NativeProvider::Grok))
-            .unwrap();
+            .pending_native_deliveries_with_retired(1, Some(NativeProvider::Grok))
+            .unwrap()
+            .0;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].session_key, "target");
         assert_eq!(pending[0].event.body, "test reply");
@@ -1528,7 +1530,11 @@ mod tests {
             .unwrap(),
             1
         );
-        let delivery = db.pending_native_deliveries(1, None).unwrap().remove(0);
+        let delivery = db
+            .pending_native_deliveries_with_retired(1, None)
+            .unwrap()
+            .0
+            .remove(0);
         let raw: String = db
             .conn
             .lock()
@@ -1640,8 +1646,9 @@ mod tests {
             1
         );
         let delivery = db
-            .pending_native_deliveries(10, None)
+            .pending_native_deliveries_with_retired(10, None)
             .unwrap()
+            .0
             .pop()
             .unwrap();
         assert!(db.claim_native_delivery(&delivery.event_key).unwrap());
@@ -1651,7 +1658,11 @@ mod tests {
         )
         .unwrap();
         assert!(!db.claim_native_delivery(&delivery.event_key).unwrap());
-        assert!(db.pending_native_deliveries(10, None).unwrap().is_empty());
+        assert!(db
+            .pending_native_deliveries_with_retired(10, None)
+            .unwrap()
+            .0
+            .is_empty());
         let conn = db.conn.lock().unwrap();
         assert_eq!(
             conn.query_row("SELECT status FROM native_probe_deliveries", [], |r| r
@@ -1718,8 +1729,9 @@ mod tests {
             1
         );
         assert_eq!(
-            db.pending_native_deliveries(10, Some(NativeProvider::GrokBot))
-                .unwrap()[0]
+            db.pending_native_deliveries_with_retired(10, Some(NativeProvider::GrokBot))
+                .unwrap()
+                .0[0]
                 .event
                 .position,
             6
@@ -1839,8 +1851,9 @@ mod tests {
             1
         );
         let d = db
-            .pending_native_deliveries(100, None)
+            .pending_native_deliveries_with_retired(100, None)
             .unwrap()
+            .0
             .pop()
             .unwrap();
         assert!(db.claim_native_delivery(&d.event_key).unwrap());
@@ -1863,7 +1876,11 @@ mod tests {
             .unwrap(),
             0
         );
-        assert!(db.pending_native_deliveries(100, None).unwrap().is_empty());
+        assert!(db
+            .pending_native_deliveries_with_retired(100, None)
+            .unwrap()
+            .0
+            .is_empty());
         assert_eq!(
             db.stage_native_notifications_from_config(
                 NativeProvider::Grok,
@@ -1876,8 +1893,9 @@ mod tests {
             1
         );
         let other = db
-            .pending_native_deliveries(100, None)
+            .pending_native_deliveries_with_retired(100, None)
             .unwrap()
+            .0
             .pop()
             .unwrap();
         assert_ne!(d.event_key, other.event_key);
@@ -2032,7 +2050,11 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(db.pending_native_deliveries(100, None).unwrap().is_empty());
+        assert!(db
+            .pending_native_deliveries_with_retired(100, None)
+            .unwrap()
+            .0
+            .is_empty());
         assert_eq!(
             db.stage_native_notifications_from_config(
                 NativeProvider::Grok,
@@ -2628,7 +2650,10 @@ mod local_provider_tests {
             1,
             "pre-upgrade CLI session must be skipped while post-upgrade CLI session queues once"
         );
-        let pending = db.pending_native_deliveries(10, Some(provider)).unwrap();
+        let pending = db
+            .pending_native_deliveries_with_retired(10, Some(provider))
+            .unwrap()
+            .0;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].session_key, "new-cli-2");
     }
@@ -2701,7 +2726,9 @@ mod local_provider_tests {
             1,
             1,
         );
-        assert!(db.pending_native_deliveries(100, None).is_err());
+        assert!(db
+            .pending_native_deliveries_with_retired(100, None)
+            .is_err());
         let (st_unchanged, ct_present): (String, bool) = db
             .conn
             .lock()

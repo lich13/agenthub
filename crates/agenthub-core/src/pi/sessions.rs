@@ -1403,29 +1403,6 @@ pub(crate) fn notification_sources(
     Ok((sources, catalog.unreadable))
 }
 
-/// Occupancy and registration state of every session, by session key.
-/// `fresh` observes processes now; otherwise a snapshot up to two seconds
-/// old may be reused.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the Pi notification scanner and probe")
-)]
-pub(crate) fn session_activities(
-    paths: &PiPaths,
-    fresh: bool,
-) -> Result<HashMap<String, SessionActivity>> {
-    Ok(Catalog::read(paths, fresh)?
-        .map(|catalog| {
-            catalog
-                .sessions
-                .into_iter()
-                .map(|session| session.key)
-                .zip(catalog.activities)
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
 /// Pi stores a name as one trimmed line. Other control characters would
 /// garble its session selector.
 fn normalize_title(raw: &str) -> Result<String> {

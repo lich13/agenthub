@@ -322,7 +322,11 @@ mod tests {
         let events = db.list_probe_events(10).unwrap();
         assert_eq!(events[0].payload["bark"]["reason"], "native_source_pending");
         assert_eq!(events[0].payload["bark_status"], "queued");
-        assert!(db.pending_native_deliveries(100, None).unwrap().is_empty());
+        assert!(db
+            .pending_native_deliveries_with_retired(100, None)
+            .unwrap()
+            .0
+            .is_empty());
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&saved, &path).unwrap();
         rusqlite::Connection::open(db.path())
@@ -464,7 +468,13 @@ mod tests {
                 deliver_pending(&|| Ok(config.clone()), &db, None)
                     .await
                     .unwrap();
-                assert_eq!(db.pending_native_deliveries(100, None).unwrap().len(), 1);
+                assert_eq!(
+                    db.pending_native_deliveries_with_retired(100, None)
+                        .unwrap()
+                        .0
+                        .len(),
+                    1
+                );
                 assert!(db.list_probe_events(10).unwrap().is_empty());
                 assert_eq!(
                     rusqlite::Connection::open(db.path())
@@ -490,7 +500,11 @@ mod tests {
                 deliver_pending(&|| Ok(config.clone()), &db, None)
                     .await
                     .unwrap();
-                assert!(db.pending_native_deliveries(100, None).unwrap().is_empty());
+                assert!(db
+                    .pending_native_deliveries_with_retired(100, None)
+                    .unwrap()
+                    .0
+                    .is_empty());
                 assert!(db.list_probe_events(10).unwrap().is_empty());
                 let mut file = fs::OpenOptions::new()
                     .append(true)
@@ -540,7 +554,11 @@ mod tests {
             let requests: u64 = rusqlite::Connection::open(db.path()).unwrap().query_row("SELECT SUM(attempts) FROM probe_notification_deliveries WHERE event_key LIKE 'native:%'", [], |r| r.get(0)).unwrap();
             assert_eq!(requests, 1);
             assert_eq!(db.list_probe_events(10).unwrap().len(), 1);
-            assert!(db.pending_native_deliveries(100, None).unwrap().is_empty());
+            assert!(db
+                .pending_native_deliveries_with_retired(100, None)
+                .unwrap()
+                .0
+                .is_empty());
             drop(owner);
             fs::remove_dir_all(root).unwrap();
         }
@@ -595,8 +613,12 @@ mod tests {
             .unwrap(),
             1
         );
-        let before =
-            serde_json::to_value(db.pending_native_deliveries(100, None).unwrap()).unwrap();
+        let before = serde_json::to_value(
+            db.pending_native_deliveries_with_retired(100, None)
+                .unwrap()
+                .0,
+        )
+        .unwrap();
         deliver_pending(
             &|| Ok(config.clone()),
             &db,
@@ -604,7 +626,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let after = serde_json::to_value(db.pending_native_deliveries(100, None).unwrap()).unwrap();
+        let after = serde_json::to_value(
+            db.pending_native_deliveries_with_retired(100, None)
+                .unwrap()
+                .0,
+        )
+        .unwrap();
         assert_eq!(before, after);
         assert!(db.list_probe_events(10).unwrap().is_empty());
         std::fs::remove_dir_all(sandbox_root).unwrap();
@@ -692,7 +719,11 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(db.pending_native_deliveries(100, None).unwrap().is_empty());
+        assert!(db
+            .pending_native_deliveries_with_retired(100, None)
+            .unwrap()
+            .0
+            .is_empty());
         let _ = std::fs::remove_dir_all(sandbox_root);
     }
 

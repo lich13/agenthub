@@ -1,6 +1,7 @@
-//! Native provider terminal-turn detection. Provider files are only read here;
-//! the hooks and the Pi extension that AgentHub installs merely report state
-//! and wake the monitor, and no provider CLI is started.
+//! Native provider terminal-turn detection. Provider files are only read here
+//! and no provider CLI is started. The Claude hook carries the event itself;
+//! the Grok, Antigravity, and Pi hooks name the session whose files this
+//! module then reads, and the monitor's scans reconcile whatever they missed.
 use crate::{config::Config, security::redact_output};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};

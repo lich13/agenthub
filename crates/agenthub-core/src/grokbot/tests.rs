@@ -144,7 +144,13 @@ fn baseline_and_reloaded_cache_do_not_replay_requests() {
     stage_cfg(&db, &scan(&f.paths).unwrap(), &config);
     f.replica(json!([entry("new", now + 1000)]));
     assert_eq!(stage_cfg(&db, &scan(&f.paths).unwrap(), &config), 0);
-    assert_eq!(db.pending_native_deliveries(100, None).unwrap().len(), 1);
+    assert_eq!(
+        db.pending_native_deliveries_with_retired(100, None)
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -320,7 +326,11 @@ fn reenable_and_restart_do_not_replay_pending_or_evicted_requests() {
     fs::rename(&path, f.root.join("old-fixture")).unwrap();
     f.replica(json!([entry]));
     assert_eq!(stage_cfg(&db, &scan(&f.paths).unwrap(), true), 0);
-    assert!(db.pending_native_deliveries(100, None).unwrap().is_empty());
+    assert!(db
+        .pending_native_deliveries_with_retired(100, None)
+        .unwrap()
+        .0
+        .is_empty());
 }
 
 #[test]

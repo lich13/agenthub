@@ -424,7 +424,11 @@ fn installing_hooks_preserves_an_existing_successful_native_delivery() {
         true,
     )
     .unwrap();
-    let delivery = f.db.pending_native_deliveries(10, None).unwrap().remove(0);
+    let delivery =
+        f.db.pending_native_deliveries_with_retired(10, None)
+            .unwrap()
+            .0
+            .remove(0);
     assert!(f.db.claim_native_delivery(&delivery.event_key).unwrap());
     f.db.finish_native_delivery(
         &delivery,

@@ -531,8 +531,9 @@ fn stage(db: &PanelDb, scan: &NativeScan) -> usize {
 /// Pending deliveries, sorted by turn id.
 fn pending(db: &PanelDb) -> Vec<(String, String)> {
     let mut pending: Vec<_> = db
-        .pending_native_deliveries(100, Some(NativeProvider::Pi))
+        .pending_native_deliveries_with_retired(100, Some(NativeProvider::Pi))
         .unwrap()
+        .0
         .into_iter()
         .map(|delivery| (delivery.event.turn_id, delivery.event.kind))
         .collect();
