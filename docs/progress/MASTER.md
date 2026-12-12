@@ -2,10 +2,11 @@
 
 ## 当前版本
 
-当前源码版本为 **2.1.45**。API 协议 2，数据库 schema 3。修复 Claude Code 计划模式完成计划、等待批准时不推送：等待批准的 `ExitPlanMode` 与 `AskUserQuestion` 一样计为「需回复」，正文为计划内容。
+当前源码版本为 **2.1.46**。API 协议 2，数据库 schema 3。Claude Code、Grok Build、Antigravity 的 Hook 与 Pi 扩展均可对本机或 Linux 服务安装（新增 `claude.hooksStatus`／`claude.hooks` 与能力 `provider_hooks`）；Claude、Grok 受管 Hook 改为单行 shell 命令并自动迁移（修复 Grok Hook 从未生效）；Claude 新增只观察的 `PermissionRequest`；已有效安装 Hook 的平台改为 Hook 即时推送加对账扫描。
 
-v2.1.44 重新原生支持 Pi（pi coding agent 1.9.0）：活动分支阅读、分页、时间线、检索与附件，按进程与受管扩展登记判定占用后才允许的改名（追加原生 `session_info`）、删除与 `pi_empty` 空残余清理，实时态势与完成／失败／需回复／需授权四类通知，以及可在本机与 Linux 服务端安装的受管状态扩展 `agenthub-status.ts`；`cleanup.unifiedDryRun` 新增可选 `scopes`，不带参数时保持 v2.1.43 的六个范围；修补 `serde_json` 安全公告。
+v2.1.45 修复 Claude Code 计划模式完成计划、等待批准时不推送：等待批准的 `ExitPlanMode` 与 `AskUserQuestion` 一样计为「需回复」，正文为计划内容。
 
+- **v2.1.46** 本地实现、Codex 审查修正与完整本地检查已完成；标签发布、Linux 服务部署、Mac App 安装与两台主机 Hook 安装待推进。
 - **v2.1.45** 已发布八项资产。两台 Linux 主机的主服务与账号实例均为 `agenthub-webd 2.1.45`，状态 `active`，健康检查 `ok`。Mac App 已由 2.1.44 更新为 2.1.45 并启动；Claude Code 计划模式等待批准时的 Bark 推送与正文待用户验收。[提交 371dd42](https://github.com/lich13/agenthub/commit/371dd424a5e4402b2cb58fe514759db28373d9ef) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.45) · [Release CI](https://github.com/lich13/agenthub/actions/runs/49001887815)
 - **v2.1.44** 已发布八项资产。两台 Linux 主机的主服务与账号实例均为 `agenthub-webd 2.1.44`，状态 `active`，健康检查 `ok`，单元已带 Pi 的 `sessions`／`extensions` 可写路径。Mac App 已由 2.1.43 更新为 2.1.44 并启动；Pi 页列表与阅读、改名与删除的阻挡原因、「Pi 空残余会话」清理、Pi 扩展安装、四类通知与 Bark 实收待用户验收。[提交 500cbde](https://github.com/lich13/agenthub/commit/500cbde967dab1430a0f8d21d12388f2ab2215d8) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.44) · [Release CI](https://github.com/lich13/agenthub/actions/runs/48967548128)
 - **v2.1.43** 已发布八项资产。两台 Linux 主机的主服务与账号实例均为 `agenthub-webd 2.1.43`，状态 `active`，健康检查 `ok`，服务账号与目录属主保持升级前的普通账号；手工包装脚本与套接字转接已由正式二进制和模板实例取代。Mac App 已由 2.1.42 更新为 2.1.43 并启动；Claude 会话折叠外观与顶部警告、Bark「密钥待保存」与先保存再测试、账号实例的 App 连接及 Bark 设备实收待用户验收。[提交 51d8b5b](https://github.com/lich13/agenthub/commit/51d8b5b02fb752ad6e003c212b89369dcff769fa) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.43) · [Release CI](https://github.com/lich13/agenthub/actions/runs/47602423404)
@@ -29,6 +30,17 @@ v2.1.44 重新原生支持 Pi（pi coding agent 1.9.0）：活动分支阅读、
 
 - **v2.1.31** 已发布八项资产。Linux 服务为 `agenthub-webd 2.1.31`，状态 `active`，健康检查 `ok`。Mac App 已由 2.1.30 原地更新并启动。[提交 a1401a7](https://github.com/lich13/agenthub/commit/a1401a7d29163b8838c23d90e8a398eb25227bd6) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.31) · [Release CI](https://github.com/lich13/agenthub/actions/runs/44788221382)
 - **v2.1.30** 已发布八项资产，具备两种密文格式的读取能力，继续写旧格式。Linux 服务在该版部署后状态为 `active`，健康检查 `ok`。Mac App 已由 2.1.29 原地更新并启动。[提交 3fb2cdf](https://github.com/lich13/agenthub/commit/3fb2cdf361a5f62198bfd168bcd13132c4c57aec) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.30) · [Release CI](https://github.com/lich13/agenthub/actions/runs/44777552143)
+
+## v2.1.46 实现与验证
+
+1. **服务端可安装 Hook（`core/claude/hooks.rs`、`services/probe.rs`、`services/commands.rs`）**：Claude Code、Grok Build、Antigravity 的 Hook 原被限定本机 macOS（执行期判断、远程命令表、契约 `host_only`、App「仅限本机」、systemd 只读 `settings.json` 五层）。新增共享读命令 `claude.hooksStatus`（`{provider}`）与写命令 `claude.hooks`（`{provider, request:{action, confirmed}}`），内外层只收 JSON 对象且拒收未知字段；能力 `provider_hooks`；删除 `hook_status` 读写特例与 FFI 第二参数。安装前核对受管根目录属主与服务有效 UID，先核账号再读内容；保留原文件属主与权限；只读文件系统给出建目录后重启的提示。
+2. **Hook 命令格式与修复**：Grok 的 `RawHandler` 没有 `args`，AgentHub 写入的 Grok Hook 在本机（路径含空格）与 Linux（不带子命令）都从未执行。Claude 与 Grok 条目改为单行 shell 命令 `'<binary>' --config '<config>' <handler>`，完整解析识别；旧 exec 格式在安装与服务启动修复时迁移。启动修复去掉 macOS 限制、纳入 Claude、按实例实际配置路径运行，并在写入所用的同一份快照上复核归属；Antigravity 停用分组保持停用；格式不符或归属无法核实的条目保留并报告冲突。
+3. **Claude `PermissionRequest`（`webd/claude_hook.rs`、`notification_delivery.rs`）**：只观察，不输出决定；`ExitPlanMode`、`AskUserQuestion` 计为「需回复」。权限通知按 Hook 到达时等待中的工具调用关联同一认领，答复后到达也只送一次；转录滞后时沿用既有重试队列，第 3 次仍无法判定才按授权发送。Hook 失效后对账扫描先查 Hook 已送出的 prompt 级认领，不重推。
+4. **Hook 为主、轮询对账（`webd/provider_monitor.rs`）**：内存中的 `ScanSchedule` 对已有效安装 Hook 的 Claude、Grok、Pi 只在首轮、配置／数据库／数据根变化、`max(poll_seconds, 300)` 秒到期、上次读取错误或 `NativeScan.needs_followup` 时扫描；对账补到早于 60 秒的未经 Hook 事件时该平台在本进程内回到每轮扫描。Grok／Pi／Antigravity Hook 合并为一个入口，按会话 ID 定向读取与投递（筛选先于限量与解密，中断投递恢复也只限该会话）；Grok 读 `sessionId`→`session_id`→`GROK_SESSION_ID`，从生成快照的同一份事件判定回合结束，未落盘时有界重读。Pi 跳过扫描前轻量复核进程与登记，存在无法唤醒的运行即每轮扫描；登记的 settle 尚未落盘时继续重读；投递前复核只读目标会话文件。
+5. **部署与移除**：两份 systemd 单元与生成脚本放开 `~/.claude/settings.json`、新增 `~/.gemini/config` 可写（`config.json`、`mcp_config.json` 仍只读）。删除 `PanelDb::pending_native_deliveries`、`pi::sessions::session_activities`、Swift `.remoteReadOnly` 分支与 `isReadHookStatus`；Swift Hook 状态读取加写入版本校验，服务拒绝写入时安装与移除一并停用。
+
+- **自动化验证证据**：README 开发清单全部通过（`cargo fmt`、全工作区测试、`clippy -D warnings`、FFI release 构建、Swift debug／release 构建与渲染测试、wire 契约与 parity、安装脚本与写入路径、版本／工作区／安装安全与签名／隐私脚本测试、`privacy-check --git-objects`、`git diff --check`）与相依稽核。计划与交付前各经 Codex 审查一轮，交付前审查 9 项阻断、6 项重要均对照源码核实成立并修正，修正后未再送审。
+- **未覆盖**：Linux 专属代码首次编译在标签 CI；真实 Grok、Pi、Antigravity Hook 在 Linux 的触发与 Bark 实收待用户验收。Hook 在对账前失效且对账间隔内开启新回合时，旧回合通知可能漏掉；Pi 回复在 Hook 重读约 2 秒后仍未落盘、且下次扫描前出现新提问时仍可能漏报。
 
 ## v2.1.45 实现与验证
 
