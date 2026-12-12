@@ -1340,6 +1340,53 @@ fn hook_session_read_skips_other_sessions_and_waits_for_terminal_records() {
 }
 
 #[test]
+fn hook_session_settles_only_on_the_records_its_snapshot_was_built_from() {
+    let (paths, id, path) = fixture();
+    write_turn(&path, &id, true, true);
+    let events_path = path.join("events.jsonl");
+    let ended = fs::read_to_string(&events_path).unwrap();
+    let (started, ending) = ended.split_at(ended.find('\n').unwrap() + 1);
+    // The running turn, with another record of the ending's size after it.
+    let filler = ending.len() - "{\"type\":\"pad\",\"x\":\"\"}\n".len();
+    let running = format!(
+        "{started}{{\"type\":\"pad\",\"x\":\"{}\"}}\n",
+        "x".repeat(filler)
+    );
+    assert_eq!(running.len(), ended.len());
+    fs::write(&events_path, &running).unwrap();
+    let (scan, settled) = notification_for_session(&paths, &id).unwrap();
+    assert!(!settled);
+    assert!(scan.streams[0].events.is_empty());
+
+    // The ending lands while the snapshot's size and modification time stay
+    // the same, so the snapshot is reused while a fresh read of the events
+    // would see the ending: the flag must describe the snapshot it comes with.
+    let modified = fs::metadata(&events_path).unwrap().modified().unwrap();
+    let touch = |at: std::time::SystemTime| {
+        fs::File::options()
+            .write(true)
+            .open(&events_path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap()
+    };
+    fs::write(&events_path, &ended).unwrap();
+    touch(modified);
+    let (scan, settled) = notification_for_session(&paths, &id).unwrap();
+    assert!(scan.streams[0].events.is_empty());
+    assert!(!settled, "settled on a snapshot without the ended turn");
+
+    // Read afresh, the snapshot carries the ended turn and settles.
+    touch(modified + std::time::Duration::from_secs(1));
+    let (scan, settled) = notification_for_session(&paths, &id).unwrap();
+    assert!(settled);
+    assert_eq!(scan.streams[0].events.len(), 1);
+    assert_eq!(scan.streams[0].events[0].kind, "completion");
+    assert_eq!(scan.streams[0].events[0].position, 2);
+    fs::remove_dir_all(paths.home).unwrap();
+}
+
+#[test]
 fn unsettled_ending_asks_for_a_follow_up_scan_but_a_running_turn_does_not() {
     let (paths, id, path) = fixture();
     write_turn(&path, &id, false, false);
