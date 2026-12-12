@@ -8462,6 +8462,13 @@
           "serde (rename_all = \"camelCase\")"
         ]
       },
+      "NoArgs": {
+        "fields": [],
+        "kind": "struct",
+        "serde": [
+          "serde (deny_unknown_fields)"
+        ]
+      },
       "OptionalWrappedRequest": {
         "fields": [
           {

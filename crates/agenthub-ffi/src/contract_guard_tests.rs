@@ -50,7 +50,7 @@ fn ffi_dispatch_handler_matches_contract_registry() {
         })
         .collect();
 
-    assert_eq!(registered_ffi_paths.len(), 67);
+    assert_eq!(registered_ffi_paths.len(), 69);
     assert_eq!(registered_ffi_paths, expected_ffi_paths);
     assert_eq!(registered_action_ids, expected_action_ids);
 }

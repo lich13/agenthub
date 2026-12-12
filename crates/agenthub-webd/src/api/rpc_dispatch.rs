@@ -64,6 +64,8 @@ remote_handlers! {
     rpc_commands::PI_LIST => providers::handle_pi_list,
     rpc_commands::PI_DETAIL => providers::handle_pi_detail,
     rpc_commands::PI_RENAME => providers::handle_pi_rename,
+    rpc_commands::PI_EXTENSION_STATUS => providers::handle_pi_extension_status,
+    rpc_commands::PI_EXTENSION => providers::handle_pi_extension,
     rpc_commands::PROBE_STATUS => maintenance::handle_probe_status,
     rpc_commands::PROBE_SETTINGS_GET => maintenance::handle_probe_settings_get,
     rpc_commands::PROBE_SETTINGS_SAVE => maintenance::handle_probe_settings_save,
@@ -134,6 +136,73 @@ mod tests {
         assert!(st.db.list_jobs(10).unwrap().is_empty());
         assert!(st.db.due_notification_deliveries(10).unwrap().is_empty());
     }
+    #[tokio::test]
+    async fn pi_extension_status_takes_no_arguments_and_changes_need_confirmation() {
+        let st = state();
+        let agent = std::env::temp_dir().join(format!("agenthub-rpc-pi-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&agent).unwrap();
+        let _env =
+            crate::api::test_support::AsyncEnvGuard::set_many(&[("PI_CODING_AGENT_DIR", &agent)])
+                .await;
+        let path = agent.join("extensions/agenthub-status.ts");
+        for args in [Value::Null, json!({})] {
+            let raw = rpc_dispatch(st.clone(), "pi.extensionStatus".into(), args)
+                .await
+                .unwrap();
+            let status: Value = serde_json::from_str(raw.get()).unwrap();
+            assert_eq!(status["installed"], false);
+            assert_eq!(status["managedCount"], 0);
+            assert_eq!(status["changed"], false);
+            assert_eq!(status["configPath"], path.display().to_string());
+        }
+        assert!(rpc_dispatch(
+            st.clone(),
+            "pi.extensionStatus".into(),
+            json!({"path": "/tmp"})
+        )
+        .await
+        .is_err());
+        for args in [
+            json!({"request": {"action": "install"}}),
+            json!({"request": {"action": "install", "confirmed": false}}),
+            json!({"request": {"action": "status", "confirmed": true}}),
+            json!({"request": {"action": "install", "confirmed": true, "path": "/tmp/x.ts"}}),
+            json!({}),
+        ] {
+            assert!(
+                rpc_dispatch(st.clone(), "pi.extension".into(), args.clone())
+                    .await
+                    .is_err(),
+                "{args}"
+            );
+        }
+        assert!(!path.exists());
+        let raw = rpc_dispatch(
+            st.clone(),
+            "pi.extension".into(),
+            json!({"request": {"action": "install", "confirmed": true}}),
+        )
+        .await
+        .unwrap();
+        let status: Value = serde_json::from_str(raw.get()).unwrap();
+        assert_eq!(status["installed"], true);
+        assert_eq!(status["changed"], true);
+        let rendered = std::fs::read_to_string(&path).unwrap();
+        // The server never wakes a monitor through the extension; it polls.
+        assert!(rendered.contains("const WAKE: string[] | null = null;"));
+        let raw = rpc_dispatch(
+            st.clone(),
+            "pi.extension".into(),
+            json!({"request": {"action": "remove", "confirmed": true}}),
+        )
+        .await
+        .unwrap();
+        let status: Value = serde_json::from_str(raw.get()).unwrap();
+        assert_eq!(status["installed"], false);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
     #[tokio::test]
     async fn job_detail_defaults_to_full_output_and_supports_summary_reads() {
         let state = state();

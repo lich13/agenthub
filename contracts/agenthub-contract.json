@@ -830,6 +830,28 @@
       "responseDto": "ProviderMutationResponse"
     },
     {
+      "id": "pi.extensionStatus",
+      "kind": "rpc",
+      "scope": "shared",
+      "coreUseCase": "pi.extension_status",
+      "linuxRpc": "pi.extensionStatus",
+      "ffiHandler": "dispatch::providers::pi_extension_status",
+      "dtoOwner": "pi",
+      "requestDto": "NoRequest",
+      "responseDto": "ClaudeHooksStatus"
+    },
+    {
+      "id": "pi.extension",
+      "kind": "rpc",
+      "scope": "shared",
+      "coreUseCase": "pi.extension",
+      "linuxRpc": "pi.extension",
+      "ffiHandler": "dispatch::providers::pi_extension",
+      "dtoOwner": "pi",
+      "requestDto": "ClaudeHooksRequest",
+      "responseDto": "ClaudeHooksStatus"
+    },
+    {
       "id": "github.ci.status",
       "kind": "rpc",
       "scope": "shared",

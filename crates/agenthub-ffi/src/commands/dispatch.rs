@@ -47,6 +47,11 @@ struct OptionalWrappedRequest<T> {
     request: Option<T>,
 }
 
+/// Arguments of a command that takes none: `{}`, `null`, or nothing.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArgs {}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ThreadDetailArgs {
@@ -182,6 +187,8 @@ desktop_handlers! {
     ids::PI_LIST => providers::pi_list,
     ids::PI_DETAIL => providers::pi_detail,
     ids::PI_RENAME => providers::pi_rename,
+    ids::PI_EXTENSION_STATUS => providers::pi_extension_status,
+    ids::PI_EXTENSION => providers::pi_extension,
     ids::GROKBOT_LIST => providers::grokbot_list,
     ids::GROKBOT_DETAIL => providers::grokbot_detail,
     ids::SESSIONS_SEARCH => conversations::sessions_search,
