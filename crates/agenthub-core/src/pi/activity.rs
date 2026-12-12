@@ -40,6 +40,9 @@ pub(crate) enum OccupancyReason {
     /// An unregistered process hides its working directory.
     CwdUnreadable,
     ProcessListUnavailable,
+    /// A registration names this file but another session id: the file was
+    /// replaced under a running Pi, so neither side can be trusted.
+    SessionMismatch,
 }
 
 /// One `<status_dir>/<pid>.json` file, schema v1. Unknown fields are ignored.
@@ -102,6 +105,12 @@ pub(crate) struct RegisteredPrompt {
 impl Registration {
     pub(crate) fn is_running(&self) -> bool {
         self.state == "running"
+    }
+
+    /// Which of several processes holding one session speaks for it: a
+    /// waiting dialog first, then a running turn, then the latest report.
+    fn precedence(&self) -> (bool, bool, i64) {
+        (self.prompt.is_some(), self.is_running(), self.updated_at_ms)
     }
 }
 
@@ -294,6 +303,8 @@ fn owned_by_this_account(meta: &fs::Metadata) -> bool {
 pub(crate) struct SessionFacts {
     /// Canonical session file path.
     pub path: PathBuf,
+    /// Session id from the file header.
+    pub session_id: String,
     /// Canonical working directory from the session header.
     pub cwd: Option<PathBuf>,
     pub modified_ms: Option<i64>,
@@ -329,6 +340,9 @@ impl SessionActivity {
             (Occupancy::Unknown, Some(OccupancyReason::CwdUnreadable)) => {
                 format!("存在工作目录不可读的 Pi 进程，无法确认该会话是否已打开，暂不能{action}")
             }
+            (Occupancy::Unknown, Some(OccupancyReason::SessionMismatch)) => {
+                format!("Pi 状态登记与会话文件不一致，无法确认该会话是否已打开，暂不能{action}")
+            }
             (Occupancy::Unknown, _) => format!(
                 "同工作目录存在未登记的 Pi 进程，无法确认该会话是否已打开，请先退出后再{action}"
             ),
@@ -340,11 +354,13 @@ impl SessionActivity {
 /// compared as given, so callers canonicalize them first.
 ///
 /// 1. Open: a valid registration (live pid, matching start time, session file
-///    inside `sessions_root`) names the session; or the session's directory has
-///    exactly one unregistered Pi process and this is the only session written
-///    since that process started.
+///    inside `sessions_root`, same session id) names the session; or the
+///    session's directory has exactly one unregistered Pi process and this is
+///    the only session written since that process started.
 /// 2. Unknown: an unregistered Pi process runs in the session's directory (or
-///    hides its directory) and the session was not found open.
+///    hides its directory) and the session was not found open, since that
+///    process may have resumed it without writing yet; or a registration names
+///    the file under another session id.
 /// 3. Inactive: everything else.
 pub(crate) fn assess_sessions(
     processes: Option<&[PiProcess]>,
@@ -379,7 +395,7 @@ pub(crate) fn assess_sessions(
         let holder = holders
             .entry(registration.session_file.as_path())
             .or_insert(registration);
-        if registration.updated_at_ms > holder.updated_at_ms {
+        if registration.precedence() > holder.precedence() {
             *holder = registration;
         }
     }
@@ -392,6 +408,12 @@ pub(crate) fn assess_sessions(
         .iter()
         .map(|session| {
             if let Some(registration) = holders.get(session.path.as_path()) {
+                if registration.session_id != session.session_id {
+                    return SessionActivity::new(
+                        Occupancy::Unknown,
+                        Some(OccupancyReason::SessionMismatch),
+                    );
+                }
                 return SessionActivity {
                     occupancy: Occupancy::Open,
                     reason: Some(OccupancyReason::Registered),
@@ -414,6 +436,9 @@ pub(crate) fn assess_sessions(
                                 .zip(process.started_ms)
                                 .is_some_and(|(modified, started)| modified >= started)
                     });
+                    // The process may have moved on to another session of
+                    // this directory without writing to it yet, so only the
+                    // sole written session counts as known.
                     match (written.next(), written.next()) {
                         (Some(only), None) if only.path == session.path => {
                             Some(SessionActivity::new(
@@ -421,7 +446,6 @@ pub(crate) fn assess_sessions(
                                 Some(OccupancyReason::SoleWriter),
                             ))
                         }
-                        (Some(_), None) => None,
                         _ => Some(SessionActivity::new(
                             Occupancy::Unknown,
                             Some(OccupancyReason::UnregisteredProcess),
@@ -550,6 +574,7 @@ mod tests {
     fn session(name: &str, cwd: &str, modified_ms: i64) -> SessionFacts {
         SessionFacts {
             path: PathBuf::from(format!("/fixture/sessions/--project--/{name}.jsonl")),
+            session_id: "fixture".into(),
             cwd: Some(PathBuf::from(cwd)),
             modified_ms: Some(modified_ms),
         }
@@ -693,11 +718,13 @@ mod tests {
             session("other-dir", "/Users/example/other", STARTED + 5_000),
         ];
         let processes = [process(40, Some("/Users/example/project"), true)];
+        // The process may have resumed `older` after writing `written`, which
+        // leaves no trace until its next write, so `older` stays unknown.
         assert_eq!(
             assess(Some(&processes), &[], &sessions),
             [
                 (Occupancy::Open, Some(OccupancyReason::SoleWriter)),
-                INACTIVE,
+                UNREGISTERED,
                 INACTIVE
             ]
         );
@@ -789,22 +816,76 @@ mod tests {
     }
 
     #[test]
-    fn latest_registration_wins_when_two_processes_report_one_session() {
+    fn waiting_then_running_then_latest_registration_speaks_for_a_shared_session() {
         let sessions = [session("a", "/Users/example/project", STARTED)];
         let processes = [
             process(90, Some("/Users/example/project"), true),
             process(91, Some("/Users/example/project"), true),
+            process(92, Some("/Users/example/project"), true),
         ];
+        let holder = |registrations: &[Registration]| {
+            assess_sessions(
+                Some(&processes),
+                registrations,
+                Path::new("/fixture/sessions"),
+                &sessions,
+            )[0]
+            .registration
+            .as_ref()
+            .unwrap()
+            .pid
+        };
+        let running = registration(90, &sessions[0]);
         let mut idle = registration(91, &sessions[0]);
         idle.state = "idle".into();
         idle.updated_at_ms = STARTED + 9_000;
+        // A newer idle report does not hide a run still going elsewhere.
+        assert_eq!(holder(&[running.clone(), idle.clone()]), 90);
+        let mut waiting = idle.clone();
+        waiting.pid = 92;
+        waiting.updated_at_ms = STARTED + 1_000;
+        waiting.prompt = Some(RegisteredPrompt {
+            id: "dialog".into(),
+            kind: "confirm".into(),
+            title: None,
+            started_at_ms: STARTED + 1_000,
+            leaf_id: None,
+        });
+        // An open dialog outranks both, whatever its age.
+        assert_eq!(holder(&[running.clone(), idle.clone(), waiting]), 92);
+        let mut newer = idle;
+        newer.updated_at_ms = STARTED + 10_000;
+        let mut older = newer.clone();
+        older.pid = 90;
+        older.updated_at_ms = STARTED + 9_000;
+        assert_eq!(holder(&[older, newer]), 91);
+    }
+
+    #[test]
+    fn registration_for_another_session_id_leaves_the_file_unknown() {
+        let sessions = [session("a", "/Users/example/project", STARTED)];
+        let mut replaced = registration(95, &sessions[0]);
+        replaced.session_id = "another".into();
+        replaced.prompt = Some(RegisteredPrompt {
+            id: "dialog".into(),
+            kind: "input".into(),
+            title: Some("Name?".into()),
+            started_at_ms: STARTED + 1_000,
+            leaf_id: None,
+        });
         let result = assess_sessions(
-            Some(&processes),
-            &[registration(90, &sessions[0]), idle],
+            Some(&[process(95, Some("/Users/example/project"), true)]),
+            &[replaced],
             Path::new("/fixture/sessions"),
             &sessions,
         );
-        assert_eq!(result[0].registration.as_ref().unwrap().pid, 91);
+        assert_eq!(result[0].occupancy, Occupancy::Unknown);
+        assert_eq!(result[0].reason, Some(OccupancyReason::SessionMismatch));
+        assert!(
+            result[0].registration.is_none(),
+            "its dialog is not reported"
+        );
+        assert!(result[0].block_reason("删除").unwrap().contains("不一致"));
     }
 
     #[test]
@@ -957,6 +1038,7 @@ mod tests {
         let root = paths.sessions.canonicalize().unwrap();
         let facts = SessionFacts {
             path: root.join("--project--/a.jsonl"),
+            session_id: "s".into(),
             cwd: Some(PathBuf::from("/Users/example/project")),
             modified_ms: Some(STARTED - 1_000),
         };

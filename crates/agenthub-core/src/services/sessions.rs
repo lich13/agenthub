@@ -504,6 +504,8 @@ impl SessionUseCases {
             Vec::new()
         }
         .into_iter();
+        // Pi judges every item against one catalog renewed each second.
+        let mut pi_batch = crate::pi::sessions::DeleteBatch::new(&self.pi);
         let mut results = Vec::new();
         for item in &request.items {
             let mut result = SessionBatchItemResult {
@@ -535,9 +537,7 @@ impl SessionUseCases {
                             &item.descendants,
                             request.include_descendants,
                         )?,
-                        SessionProvider::Pi => {
-                            crate::pi::sessions::execute_batch_item(&self.pi, &item.session_key)?
-                        }
+                        SessionProvider::Pi => pi_batch.delete(&item.session_key)?,
                         _ => unreachable!(),
                     };
                     result.status = outcome.status;

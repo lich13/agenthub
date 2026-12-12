@@ -851,7 +851,7 @@ fn detail_pages_walk_back_through_the_whole_history() {
     assert_eq!(newest.summary.session_key, key);
     assert!(newest.summary.storage_size.is_some());
     let history = newest.history.as_ref().unwrap();
-    assert_eq!(history.epoch, key);
+    assert!(history.epoch.starts_with(&format!("{key}#")));
 
     let middle = page(newest.before_cursor.clone()).unwrap();
     assert_eq!(middle.events.len(), 10);
@@ -878,6 +878,109 @@ fn detail_pages_walk_back_through_the_whole_history() {
         before: None,
     };
     assert!(session_detail(&fixture.paths, &agent).is_err());
+}
+
+#[test]
+fn a_user_message_holding_only_context_stays_readable_without_a_timeline_mark() {
+    let fixture = Fixture::new();
+    let key = fixture.session(
+        "context",
+        &[
+            header("context"),
+            user(
+                "u1",
+                None,
+                "<system-reminder>\nKeep the example tidy.\n</system-reminder>",
+            ),
+            assistant("a1", Some("u1"), text("noted"), "stop"),
+            user("u2", Some("a1"), "question"),
+        ],
+    );
+    let events = fixture.events(&key);
+    assert_eq!(ids(&events), ["u1", "a1/0", "u2"]);
+    let context = events[0].user_message.as_ref().unwrap();
+    assert!(context.text.trim().is_empty());
+    assert_eq!(context.context_blocks.len(), 1);
+    let detail = session_detail(
+        &fixture.paths,
+        &ProviderDetailRequest {
+            session_key: key,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let marks: Vec<_> = detail
+        .timeline
+        .unwrap()
+        .iter()
+        .map(|entry| entry.id.clone())
+        .collect();
+    assert_eq!(marks, ["u2"]);
+}
+
+#[test]
+fn history_epoch_holds_while_the_branch_grows_and_changes_when_it_forks() {
+    let fixture = Fixture::new();
+    let key = fixture.session(
+        "forked",
+        &[
+            header("forked"),
+            user("u1", None, "first"),
+            assistant("a1", Some("u1"), text("one"), "stop"),
+            user("u2", Some("a1"), "second"),
+            assistant("a2", Some("u2"), text("two"), "stop"),
+        ],
+    );
+    let epoch = || {
+        session_detail(
+            &fixture.paths,
+            &ProviderDetailRequest {
+                session_key: key.clone(),
+                limit: Some(50),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .history
+        .unwrap()
+        .epoch
+    };
+    let straight = epoch();
+    // Growing at the leaf keeps what the reader holds valid.
+    fixture.append(&key, &format!("{}\n", user("u3", Some("a2"), "third")));
+    assert_eq!(epoch(), straight);
+    // Pi continues from `a1`: `u2` and later leave the active branch, with the
+    // same number of events or more, so the reader must start over.
+    fixture.append(
+        &key,
+        &format!(
+            "{}\n{}\n{}\n",
+            user("b2", Some("a1"), "second, again"),
+            assistant("c2", Some("b2"), text("two, again"), "stop"),
+            user("b3", Some("c2"), "third, again"),
+        ),
+    );
+    let forked = epoch();
+    assert_ne!(forked, straight);
+    assert_eq!(
+        ids(&fixture.events(&key)),
+        ["u1", "a1/0", "b2", "c2/0", "b3"],
+        "as many events as before, none of them from the old branch"
+    );
+    fixture.append(
+        &key,
+        &format!("{}\n", assistant("c3", Some("b3"), text("three"), "stop")),
+    );
+    assert_eq!(epoch(), forked, "the new branch grows in place");
+    // Back to the first branch.
+    fixture.append(
+        &key,
+        &format!(
+            "{}\n",
+            assistant("a3", Some("u3"), text("three, first"), "stop")
+        ),
+    );
+    assert_ne!(epoch(), forked);
 }
 
 #[test]
@@ -1380,8 +1483,16 @@ fn occupied_or_unconfirmed_sessions_cannot_be_renamed_or_deleted() {
         fixture.path(&second).exists(),
         "the directory still has a session"
     );
-    assert!(execute_batch_item(&fixture.paths, &first).is_err());
-    execute_batch_item(&fixture.paths, &second).unwrap();
+    // Deleting a file that is already gone completes, as for other providers.
+    let again = execute_batch_item(&fixture.paths, &first).unwrap();
+    assert_eq!(
+        (again.status.as_str(), again.deleted_ids.as_slice()),
+        ("succeeded", [first.clone()].as_slice())
+    );
+    // A batch judges its items against one catalog and still deletes each.
+    let mut batch = DeleteBatch::new(&fixture.paths);
+    assert_eq!(batch.delete(&second).unwrap().status, "succeeded");
+    assert_eq!(batch.delete(&first).unwrap().status, "succeeded");
     assert!(
         !fixture.paths.sessions.join(PROJECT).exists(),
         "empty project directory is removed"
@@ -1390,7 +1501,7 @@ fn occupied_or_unconfirmed_sessions_cannot_be_renamed_or_deleted() {
 }
 
 #[test]
-fn sole_writer_inference_opens_one_session_and_frees_its_neighbours() {
+fn sole_writer_inference_opens_one_session_and_keeps_its_neighbours_unknown() {
     let fixture = Fixture::new();
     let lines = |id: &str| vec![header(id), user("u1", None, "question")];
     let written = fixture.session("written", &lines("written"));
@@ -1410,14 +1521,26 @@ fn sole_writer_inference_opens_one_session_and_frees_its_neighbours() {
         open.status, "running",
         "an unanswered question in an open session"
     );
-    let free = fixture.summary(&older);
-    assert!(free.can_delete && free.can_rename);
-    assert_eq!(free.status, "idle");
+    // The same process could have resumed `older` without writing to it.
+    let neighbour = fixture.summary(&older);
+    assert!(!neighbour.can_delete && !neighbour.can_rename);
+    assert!(neighbour
+        .delete_block_reason
+        .unwrap()
+        .contains("未登记的 Pi 进程"));
+    assert_eq!(neighbour.status, "idle");
     let activities = session_activities(&fixture.paths, true).unwrap();
     assert_eq!(
         activities[&written].reason,
         Some(OccupancyReason::SoleWriter)
     );
+    assert_eq!(
+        activities[&older].reason,
+        Some(OccupancyReason::UnregisteredProcess)
+    );
+    // Once the process exits, both are free again.
+    test_processes(Some(Vec::new()));
+    assert!(fixture.summary(&older).can_delete);
 }
 
 #[test]
@@ -1452,6 +1575,15 @@ fn empty_sessions_are_found_and_cleaned_only_while_unoccupied_and_unchanged() {
             entry("model_change", "m1", None, json!({})),
         ],
     );
+    // A message cut off mid-write, or a line that cannot be parsed, may be
+    // the very content that makes the session worth keeping.
+    let cut = fixture.session("cut", &[header("cut")]);
+    fixture.append(
+        &cut,
+        r#"{"type":"message","id":"u1","parentId":null,"message":{"role":"user""#,
+    );
+    let corrupt = fixture.session("corrupt", &[header("corrupt")]);
+    fixture.append(&corrupt, "{\"type\":\"message\",\"id\":\n");
     let found = || {
         let mut found = find_empty_inactive_sessions(&fixture.paths).unwrap();
         found.sort_by(|a, b| a.0.session_key.cmp(&b.0.session_key));

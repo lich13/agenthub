@@ -304,6 +304,38 @@ fn unregistered_reply_is_final_once_unheld_or_quiet() {
 }
 
 #[test]
+fn unreadable_sources_are_scan_errors_rather_than_vanished_sessions() {
+    let mut f = Fixture::new();
+    let t = now_ms() - 5_000;
+    f.push([
+        user("u1", None, t),
+        assistant("a1", "u1", t + 1, "stop", "text"),
+    ]);
+    // Read only in part, the last reply on record may not be the last one:
+    // no events, and an error keeps the cursor and makes a recheck wait.
+    let file = fs::File::options().write(true).open(f.path()).unwrap();
+    file.set_len(513 * 1024 * 1024).unwrap();
+    let partial = scan(&f.paths).unwrap();
+    assert_eq!((partial.errors, partial.streams.len()), (1, 0));
+    drop(file);
+    fs::remove_file(f.path()).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            let hidden = f.paths.sessions.join("--Users-example-hidden--");
+            fs::create_dir_all(&hidden).unwrap();
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+            let blocked = scan(&f.paths);
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(blocked.unwrap().errors, 1);
+        }
+    }
+}
+
+#[test]
 fn retried_aborted_and_unfinished_replies_are_not_reported() {
     let mut f = Fixture::new();
     let t = now_ms() - 5_000;

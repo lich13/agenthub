@@ -67,8 +67,12 @@ fn scan_matching(
     selected: impl Fn(&NotificationSource) -> bool,
 ) -> Result<NativeScan> {
     let now_ms = jiff::Timestamp::now().as_millisecond();
-    let mut scan = NativeScan::default();
-    for source in sessions::notification_sources(paths, fresh)? {
+    let (sources, unreadable) = sessions::notification_sources(paths, fresh)?;
+    let mut scan = NativeScan {
+        errors: unreadable,
+        ..NativeScan::default()
+    };
+    for source in sources {
         if !selected(&source) {
             continue;
         }
@@ -91,6 +95,16 @@ fn stream(
             .is_some_and(|ms| now_ms.saturating_sub(ms) <= RECENT_MS);
     let (identity, record_count, settled_count, events) = if recent {
         let branch = sessions::branch_state(paths, &source.key)?;
+        // A file replaced since the catalog read it, or one read only in
+        // part, cannot say whether its last reply is still the last one: the
+        // stream counts as an error and its cursor stays where it is.
+        anyhow::ensure!(
+            branch.session_id == source.id,
+            "Pi 会话文件在扫描期间被替换"
+        );
+        if let Some(error) = &branch.read_error {
+            anyhow::bail!("{error}");
+        }
         let (events, settled) = evaluate(&branch, &source.activity, source.modified_ms, now_ms);
         (
             branch.identity.clone(),

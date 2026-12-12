@@ -112,6 +112,33 @@ impl Index {
         (chain, truncated)
     }
 
+    /// A digest of the format version and the branch points `chain` passes,
+    /// as `parent>child` id pairs. It stays the same while the branch grows at
+    /// its leaf and changes once Pi continues from an earlier entry or from
+    /// another branch, which replaces part of what a reader already shows.
+    fn branch_epoch(&self, chain: &[usize]) -> String {
+        let mut children: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for entry in &self.entries {
+            if let Some(parent) = entry.parent.as_deref() {
+                children.entry(parent).or_default().insert(&entry.id);
+            }
+        }
+        let mut marks = format!("v{}", self.header.version);
+        for pair in chain.windows(2) {
+            let (parent, child) = (&self.entries[pair[0]].id, &self.entries[pair[1]].id);
+            if children
+                .get(parent.as_str())
+                .is_some_and(|kids| kids.len() > 1)
+            {
+                marks.push('\n');
+                marks.push_str(parent);
+                marks.push('>');
+                marks.push_str(child);
+            }
+        }
+        crate::sha256_hex(marks)[..16].to_owned()
+    }
+
     fn read_warning(&self, truncated: bool) -> Option<String> {
         let mut notes = Vec::new();
         if truncated {
@@ -476,6 +503,8 @@ struct Fold {
     tail: Tail,
     read_error: Option<String>,
     read_warning: Option<String>,
+    /// See [`Index::branch_epoch`].
+    branch_epoch: String,
 }
 
 #[derive(Default)]
@@ -614,6 +643,7 @@ fn load(path: &Path) -> Result<(Fold, BranchState)> {
     let mut walk = Walk::default();
     let (index, truncated) = walk_branch(path, |seq, id, row| walk.visit(seq, id, row))?;
     let read_warning = index.read_warning(truncated);
+    let branch_epoch = index.branch_epoch(&index.branch().0);
     let fold = Fold {
         id: index.header.id.clone(),
         version: index.header.version,
@@ -629,6 +659,7 @@ fn load(path: &Path) -> Result<(Fold, BranchState)> {
         tail: walk.tail,
         read_error: index.read_error.clone(),
         read_warning,
+        branch_epoch,
     };
     let branch = BranchState {
         identity: crate::native_probe::file_identity(path)?,
@@ -659,6 +690,7 @@ fn cached_fold(path: &Path) -> Result<Arc<Fold>> {
             (std::mem::size_of::<Fold>()
                 + fold.id.capacity()
                 + fold.cwd.capacity()
+                + fold.branch_epoch.capacity()
                 + string_bytes(&[
                     &fold.name,
                     &fold.first_user_text,
@@ -733,7 +765,10 @@ impl Events {
                 "user" => {
                     self.cancel_open_calls();
                     let user = crate::user_message::parse_user_message(id, &message["content"]);
-                    if user.text.trim().is_empty() && user.attachments.is_empty() {
+                    if user.text.trim().is_empty()
+                        && user.attachments.is_empty()
+                        && user.context_blocks.is_empty()
+                    {
                         return;
                     }
                     self.turn = Some(id.to_owned());
@@ -972,14 +1007,18 @@ fn session_root(paths: &PiPaths) -> Result<Option<PathBuf>> {
 
 /// Regular `.jsonl` files directly in the root (a flat custom directory) or
 /// one directory below it (Pi's per-project layout). Links are not followed.
-fn discover(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+/// Also counts the directories and entries that could not be read, which may
+/// hide sessions.
+fn discover(root: &Path) -> Result<(Vec<(String, PathBuf)>, usize)> {
     fn jsonl(entry: &fs::DirEntry) -> Option<String> {
         let name = entry.file_name().into_string().ok()?;
         (entry.file_type().ok()?.is_file() && name.ends_with(".jsonl")).then_some(name)
     }
     let mut found = Vec::new();
+    let mut unreadable = 0;
     for entry in fs::read_dir(root).context("无法读取 Pi 会话目录")? {
         let Ok(entry) = entry else {
+            unreadable += 1;
             continue;
         };
         if let Some(name) = jsonl(&entry) {
@@ -988,7 +1027,18 @@ fn discover(root: &Path) -> Result<Vec<(String, PathBuf)>> {
             let Ok(directory) = entry.file_name().into_string() else {
                 continue;
             };
-            for child in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+            let children = match fs::read_dir(entry.path()) {
+                Ok(children) => children,
+                Err(error) => {
+                    unreadable += usize::from(error.kind() != std::io::ErrorKind::NotFound);
+                    continue;
+                }
+            };
+            for child in children {
+                let Ok(child) = child else {
+                    unreadable += 1;
+                    continue;
+                };
                 if let Some(name) = jsonl(&child) {
                     found.push((format!("{directory}/{name}"), child.path()));
                 }
@@ -996,7 +1046,17 @@ fn discover(root: &Path) -> Result<Vec<(String, PathBuf)>> {
         }
     }
     found.retain(|(key, _)| validate_session_key(key).is_ok());
-    Ok(found)
+    Ok((found, unreadable))
+}
+
+/// Whether reading a session failed for a reason other than the file being
+/// gone or not being a Pi session at all.
+fn unreadable_session(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound)
+    })
 }
 
 fn locate(root: &Path, key: &str) -> Result<PathBuf> {
@@ -1016,6 +1076,8 @@ struct Catalog {
     root: PathBuf,
     sessions: Vec<Session>,
     activities: Vec<SessionActivity>,
+    /// Directories, entries, and session files that could not be read.
+    unreadable: usize,
 }
 
 impl Catalog {
@@ -1025,11 +1087,15 @@ impl Catalog {
         let Some(root) = session_root(paths)? else {
             return Ok(None);
         };
-        let sessions: Vec<Session> = discover(&root)?
+        let (found, mut unreadable) = discover(&root)?;
+        let sessions: Vec<Session> = found
             .into_iter()
-            .filter_map(|(key, path)| {
-                let fold = cached_fold(&path).ok()?;
-                Some(Session { key, path, fold })
+            .filter_map(|(key, path)| match cached_fold(&path) {
+                Ok(fold) => Some(Session { key, path, fold }),
+                Err(error) => {
+                    unreadable += usize::from(unreadable_session(&error));
+                    None
+                }
             })
             .collect();
         let snapshot = if fresh {
@@ -1047,6 +1113,7 @@ impl Catalog {
                 let cwd = session.fold.cwd.as_str();
                 SessionFacts {
                     path: session.path.clone(),
+                    session_id: session.fold.id.clone(),
                     cwd: (attribute && !cwd.is_empty()).then(|| {
                         canonical
                             .entry(cwd)
@@ -1066,6 +1133,7 @@ impl Catalog {
             root,
             sessions,
             activities,
+            unreadable,
         }))
     }
 
@@ -1220,8 +1288,25 @@ pub fn session_detail(
 ) -> Result<ProviderSessionDetail> {
     ensure!(request.agent_id.is_none(), "Pi 没有子智能体详情");
     let (catalog, at) = Catalog::require(paths, false, &request.session_key)?;
-    let snapshot = cached_events(&catalog.sessions[at].path)?;
-    paginate_provider_detail(catalog.summary_with_storage(at), &snapshot, request)
+    let session = &catalog.sessions[at];
+    let snapshot = cached_events(&session.path)?;
+    let mut detail =
+        paginate_provider_detail(catalog.summary_with_storage(at), &snapshot, request)?;
+    if let Some(history) = &mut detail.history {
+        history.epoch = format!("{}#{}", history.epoch, history_epoch(session));
+    }
+    Ok(detail)
+}
+
+/// Changes when a reader has to drop the events it holds instead of merging:
+/// the active branch moved to another fork, the format was upgraded, or a
+/// different file now has the session's name. Appends keep it.
+fn history_epoch(session: &Session) -> String {
+    #[cfg(unix)]
+    let inode = FileStamp::of_nofollow(&session.path).map_or(0, |stamp| stamp.identity.1);
+    #[cfg(not(unix))]
+    let inode = 0;
+    format!("{inode}:{}", session.fold.branch_epoch)
 }
 
 pub fn read_attachment(
@@ -1290,14 +1375,17 @@ pub(crate) struct NotificationSource {
 
 /// Every session with its occupancy. `fresh` observes processes now;
 /// otherwise a snapshot up to two seconds old may be reused.
+/// Every readable session with its occupancy, and how many directories or
+/// session files could not be read: a source missing for that reason is not
+/// proof that it is gone.
 pub(crate) fn notification_sources(
     paths: &PiPaths,
     fresh: bool,
-) -> Result<Vec<NotificationSource>> {
+) -> Result<(Vec<NotificationSource>, usize)> {
     let Some(catalog) = Catalog::read(paths, fresh)? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     };
-    Ok(catalog
+    let sources = catalog
         .sessions
         .into_iter()
         .zip(catalog.activities)
@@ -1311,7 +1399,8 @@ pub(crate) fn notification_sources(
             path: session.path,
             activity,
         })
-        .collect())
+        .collect();
+    Ok((sources, catalog.unreadable))
 }
 
 /// Occupancy and registration state of every session, by session key.
@@ -1486,32 +1575,106 @@ fn remove_session(root: &Path, path: &Path) -> Outcome {
     outcome
 }
 
-/// Deletes one session. Occupancy is judged again here, whatever the preview
-/// said: Pi would recreate a deleted file it still holds as a headerless stub.
-pub fn execute_batch_item(paths: &PiPaths, key: &str) -> Result<SessionBatchItemResult> {
-    let (catalog, at) = Catalog::require(paths, true, key)?;
-    if let Some(reason) = catalog.activities[at].block_reason("删除") {
-        bail!(reason);
-    }
-    let path = locate(&catalog.root, key)?;
-    let outcome = remove_session(&catalog.root, &path);
-    let deleted = outcome.residuals.is_empty();
-    Ok(SessionBatchItemResult {
-        session_key: key.to_owned(),
-        status: if deleted { "succeeded" } else { "failed" }.into(),
-        message: (!deleted).then(|| "Pi 会话文件未能删除".into()),
-        deleted_ids: if deleted {
-            vec![key.to_owned()]
-        } else {
-            Vec::new()
-        },
-        residuals: outcome.residuals,
-    })
+/// How long one catalog serves the items of a batch before sessions and
+/// processes are observed again.
+const BATCH_CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// One catalog shared by the items of a delete or cleanup batch. Each item is
+/// still judged against a process observation at most a second old, without
+/// rescanning every session and the process table for every item.
+pub struct DeleteBatch<'a> {
+    paths: &'a PiPaths,
+    catalog: Option<(Option<Catalog>, std::time::Instant)>,
 }
 
+impl<'a> DeleteBatch<'a> {
+    pub fn new(paths: &'a PiPaths) -> Self {
+        Self {
+            paths,
+            catalog: None,
+        }
+    }
+
+    fn require(&mut self, key: &str) -> Result<(&Catalog, usize)> {
+        validate_session_key(key)?;
+        let stale = |catalog: &Option<(Option<Catalog>, std::time::Instant)>| {
+            catalog.as_ref().is_none_or(|(read, at)| {
+                at.elapsed() >= BATCH_CATALOG_TTL
+                    || read
+                        .as_ref()
+                        .is_none_or(|read| !read.sessions.iter().any(|s| s.key == key))
+            })
+        };
+        // A session the shared catalog does not know yet gets one fresh look.
+        if stale(&self.catalog) {
+            self.catalog = Some((Catalog::read(self.paths, true)?, std::time::Instant::now()));
+        }
+        let catalog = self
+            .catalog
+            .as_ref()
+            .and_then(|(catalog, _)| catalog.as_ref())
+            .with_context(|| format!("未找到 Pi 会话：{key}"))?;
+        let at = catalog
+            .sessions
+            .iter()
+            .position(|session| session.key == key)
+            .with_context(|| format!("未找到 Pi 会话：{key}"))?;
+        Ok((catalog, at))
+    }
+
+    /// Whether the session file is certainly gone.
+    fn gone(&self, key: &str) -> Result<bool> {
+        validate_session_key(key)?;
+        Ok(match session_root(self.paths)? {
+            None => true,
+            Some(root) => fs::symlink_metadata(root.join(key))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        })
+    }
+
+    /// Deletes one session. Occupancy is judged again here, whatever the
+    /// preview said: Pi would recreate a deleted file it still holds as a
+    /// headerless stub. A file that is already gone counts as deleted.
+    pub fn delete(&mut self, key: &str) -> Result<SessionBatchItemResult> {
+        let deleted = |residuals: Vec<String>| {
+            let deleted = residuals.is_empty();
+            SessionBatchItemResult {
+                session_key: key.to_owned(),
+                status: if deleted { "succeeded" } else { "failed" }.into(),
+                message: (!deleted).then(|| "Pi 会话文件未能删除".into()),
+                deleted_ids: if deleted {
+                    vec![key.to_owned()]
+                } else {
+                    Vec::new()
+                },
+                residuals,
+            }
+        };
+        if self.gone(key)? {
+            return Ok(deleted(Vec::new()));
+        }
+        let (catalog, at) = self.require(key)?;
+        if let Some(reason) = catalog.activities[at].block_reason("删除") {
+            bail!(reason);
+        }
+        let path = locate(&catalog.root, key)?;
+        Ok(deleted(remove_session(&catalog.root, &path).residuals))
+    }
+}
+
+/// Deletes one session; see [`DeleteBatch::delete`].
+pub fn execute_batch_item(paths: &PiPaths, key: &str) -> Result<SessionBatchItemResult> {
+    DeleteBatch::new(paths).delete(key)
+}
+
+/// Empty means every line was read: a corrupt line or an unfinished last
+/// line may be the very message that makes the session worth keeping.
 fn is_empty_residue(session: &Session, activity: &SessionActivity) -> bool {
-    !session.fold.has_conversation
-        && session.fold.read_error.is_none()
+    let fold = &session.fold;
+    !fold.has_conversation
+        && fold.read_error.is_none()
+        && fold.read_warning.is_none()
+        && fold.ends_with_newline
         && activity.occupancy == Occupancy::Inactive
 }
 
@@ -1557,13 +1720,15 @@ pub(crate) fn execute_empty_cleanup_batch(
     paths: &PiPaths,
     requests: Vec<EmptyCleanupRequest>,
 ) -> Vec<Result<EmptyCleanupResult>> {
+    let mut batch = DeleteBatch::new(paths);
     requests
         .into_iter()
         .map(|request| {
             ensure!(request.confirmed, "Pi 清理需要明确确认");
             let expected = request.fingerprint.trim();
             ensure!(!expected.is_empty(), "Pi 清理缺少预览指纹，请重新预览");
-            let (catalog, at) = Catalog::require(paths, true, &request.key)
+            let (catalog, at) = batch
+                .require(&request.key)
                 .context("Pi 会话文件已不存在，请重新预览")?;
             if let Some(reason) = catalog.activities[at].block_reason("清理") {
                 bail!(reason);
