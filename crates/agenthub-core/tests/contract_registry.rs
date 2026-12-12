@@ -14,6 +14,7 @@ const CONTRACT_DTO_OWNER_NAMES: &[&str] = &[
     "claude",
     "antigravity",
     "dsh",
+    "pi",
     "plans",
     "probe",
     "sessions",

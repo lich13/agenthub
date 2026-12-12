@@ -347,6 +347,45 @@ pub(super) async fn dsh_restore(
     .await
 }
 
+pub(super) async fn pi_list(ctx: DispatchContext<'_>, args_json: &str) -> Result<String, String> {
+    run_blocking(
+        ctx,
+        args_json,
+        |state, args: OptionalWrappedRequest<ProviderListRequest>| {
+            AgentHubUseCases::new(state.platform())
+                .pi()?
+                .list(args.request.unwrap_or_default())
+        },
+    )
+    .await
+}
+
+pub(super) async fn pi_detail(ctx: DispatchContext<'_>, args_json: &str) -> Result<String, String> {
+    run_blocking(
+        ctx,
+        args_json,
+        |state, args: WrappedRequest<ProviderDetailRequest>| {
+            AgentHubUseCases::new(state.platform())
+                .pi()?
+                .detail(args.request)
+        },
+    )
+    .await
+}
+
+pub(super) async fn pi_rename(ctx: DispatchContext<'_>, args_json: &str) -> Result<String, String> {
+    run_blocking(
+        ctx,
+        args_json,
+        |state, args: WrappedRequest<ProviderRenameRequest>| {
+            AgentHubUseCases::new(state.platform())
+                .pi()?
+                .rename(&args.request.session_key, &args.request.title)
+        },
+    )
+    .await
+}
+
 pub(super) async fn grokbot_list(
     ctx: DispatchContext<'_>,
     args_json: &str,

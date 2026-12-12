@@ -410,6 +410,7 @@ fn grok_delete_preview_allows_unowned_running_activity_and_preserves_native_file
         dsh: crate::dsh::DshPaths {
             home: paths.home.join("unused-dsh"),
         },
+        pi: crate::pi::PiPaths::at(paths.home.join("unused-pi")),
         platform: crate::platform::PlatformPaths::macos("/fixture/home"),
     };
     let batch = sessions

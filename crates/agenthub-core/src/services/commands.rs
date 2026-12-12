@@ -40,6 +40,9 @@ remote_commands! {
     DSH_RENAME = "dsh.rename", Write;
     DSH_ARCHIVE = "dsh.archive", Write;
     DSH_RESTORE = "dsh.restore", Write;
+    PI_LIST = "pi.list", Read;
+    PI_DETAIL = "pi.detail", Read;
+    PI_RENAME = "pi.rename", Write;
     SYSTEM_CAPABILITIES = "system.capabilities", Read;
     THREADS_LIST = "threads.list", Read;
     THREADS_SUBAGENT_DETAIL = "threads.subagentDetail", Read;

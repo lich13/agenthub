@@ -60,6 +60,7 @@ pub struct SearchUseCases {
     claude: claude::ClaudePaths,
     antigravity: crate::antigravity::sessions::AntigravityPaths,
     dsh: crate::dsh::DshPaths,
+    pi: crate::pi::PiPaths,
     grokbot: Option<crate::grokbot::GrokBotPaths>,
 }
 
@@ -71,6 +72,7 @@ impl SearchUseCases {
             claude: claude::ClaudePaths::default_for_user()?,
             antigravity: crate::antigravity::sessions::AntigravityPaths::default_for_user()?,
             dsh: crate::dsh::DshPaths::default_for_user()?,
+            pi: crate::pi::PiPaths::default_for_user()?,
             grokbot: (platform.kind == crate::platform::PlatformKind::Macos)
                 .then(crate::grokbot::GrokBotPaths::default_for_user)
                 .transpose()?,
@@ -95,6 +97,7 @@ impl SearchUseCases {
             dsh: crate::dsh::DshPaths {
                 home: root.join("dsh"),
             },
+            pi: crate::pi::PiPaths::at(root.join("pi")),
             grokbot: Some(grokbot),
         }
     }
@@ -122,6 +125,9 @@ impl SearchUseCases {
             }
             SessionProvider::Dsh => {
                 self.search_dsh(&request, &needle, &mut matches, &mut warnings)?
+            }
+            SessionProvider::Pi => {
+                self.search_pi(&request, &needle, &mut matches, &mut warnings)?
             }
         }
         let offset = request
@@ -378,6 +384,38 @@ impl SearchUseCases {
             needle,
             summaries,
             |key| crate::dsh::sessions::load_all_events(&self.dsh, key),
+            false,
+            output,
+            warnings,
+        )
+    }
+
+    fn search_pi(
+        &self,
+        request: &SessionSearchRequest,
+        needle: &str,
+        output: &mut Vec<SessionSearchResult>,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        let summaries = if request.scope == SearchScope::Thread {
+            vec![crate::pi::sessions::session_summary_without_storage(
+                &self.pi,
+                request.session_key.as_deref().unwrap(),
+            )?]
+        } else {
+            crate::pi::sessions::list_sessions_without_storage(
+                &self.pi,
+                &crate::provider_sessions::ProviderListRequest {
+                    limit: Some(MAX_SESSIONS),
+                    ..Default::default()
+                },
+            )?
+        };
+        self.search_provider_events(
+            request,
+            needle,
+            summaries,
+            |key| crate::pi::sessions::load_all_events(&self.pi, key),
             false,
             output,
             warnings,
@@ -1170,6 +1208,7 @@ mod tests {
             dsh: crate::dsh::DshPaths {
                 home: root.join("dsh"),
             },
+            pi: crate::pi::PiPaths::at(root.join("pi")),
             grokbot: Some(crate::grokbot::GrokBotPaths {
                 persistence: root.join("grokbot"),
             }),
@@ -1405,6 +1444,7 @@ mod tests {
             dsh: crate::dsh::DshPaths {
                 home: root.join("dsh"),
             },
+            pi: crate::pi::PiPaths::at(root.join("pi")),
         };
         let results = service
             .search(SessionSearchRequest {
