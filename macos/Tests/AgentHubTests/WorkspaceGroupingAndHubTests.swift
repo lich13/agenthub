@@ -111,9 +111,11 @@ final class WorkspaceGroupingAndHubTests: XCTestCase {
         XCTAssertTrue(conn.capabilities.antigravityNotifications)
         XCTAssertTrue(conn.capabilities.dshSessions)
         XCTAssertFalse(conn.capabilities.dshNotifications)
+        XCTAssertTrue(conn.capabilities.piSessions)
+        XCTAssertTrue(conn.capabilities.piNotifications)
         XCTAssertTrue(conn.capabilities.visibleWorkspaces.first == .workspaces)
 
-        // Legacy remote server omitting `dsh_sessions` decodes `dshSessions == false` cleanly
+        // Legacy remote server omitting `dsh_sessions` / `pi_sessions` decodes them as false cleanly
         let legacyTransport = MockRuntimeTransport { cmd, _ in
             if cmd == "system.capabilities" {
                 return Data(#"{"api_version":2,"host_surface":"linux_server_api","capabilities":{"threads":true,"dsh_sessions":false}}"#.utf8)
@@ -123,6 +125,8 @@ final class WorkspaceGroupingAndHubTests: XCTestCase {
         let legacyConn = RuntimeConnectionStore(transport: legacyTransport, defaults: defaults)
         await legacyConn.bootstrap()
         XCTAssertFalse(legacyConn.capabilities.dshSessions)
+        XCTAssertFalse(legacyConn.capabilities.piSessions)
+        XCTAssertFalse(legacyConn.capabilities.piNotifications)
 
         let mapped = ProviderWorkspaceStore.mapCodexSummaryStatic(
             replyThread,
@@ -256,6 +260,10 @@ final class WorkspaceGroupingAndHubTests: XCTestCase {
                 return Data("""
                 [{"id":"dsh-hub-1","sessionKey":"dsh-hub-1","title":"临时命令行草稿验证","cwd":"","path":"/workspace/.dsh/sessions/dsh-hub-1/session.v4.jsonl.zstd","archived":false,"updatedAt":"2026-11-24T10:00:00Z","messageCount":2,"status":"idle","formatVersion":"dsh-v4","canRename":true,"canArchive":true,"canDelete":true}]
                 """.utf8)
+            case "pi.list":
+                return Data("""
+                [{"id":"pi-hub-1","sessionKey":"pi-hub-1","title":"Pi 网关接口联调","cwd":"/workspace/services/gateway-api","path":"/workspace/.pi/agent/sessions/pi-hub-1.jsonl","archived":false,"updatedAt":"2026-11-24T09:00:00Z","messageCount":3,"status":"idle","formatVersion":"pi-v3","canRename":true,"canArchive":false,"canDelete":true}]
+                """.utf8)
             case "sessions.bulkPreview":
                 if args.contains("\"codex\"") {
                     return Data(#"{"provider":"codex","operation":"delete","items":[{"sessionKey":"th-hub-1","id":"th-hub-1","title":"Codex 主仓库架构清理","paths":["/workspace/.codex/sessions/r1.jsonl"],"fileCount":1,"bytes":1024,"allowed":true}]}"#.utf8)
@@ -279,7 +287,9 @@ final class WorkspaceGroupingAndHubTests: XCTestCase {
 
         let hub = UnifiedWorkspaceHubStore(store: store)
         await hub.fetchAllSessions()
-        XCTAssertEqual(hub.activeItems.count, 5)
+        XCTAssertEqual(hub.activeItems.count, 6)
+        XCTAssertTrue(hub.activeItems.contains { $0.compositeKey == "pi::pi-hub-1" })
+        XCTAssertFalse(transport.recordedCalls.contains { $0.command == "pi.list" && $0.args.contains("archived") })
         XCTAssertEqual(hub.activeWorkspaceGroups.map(\.key), [
             .directory("/workspace/repos/AgentHub"),
             .directory("/workspace/services/gateway-api"),
@@ -572,7 +582,7 @@ final class WorkspaceGroupingAndHubTests: XCTestCase {
                 return Data(#"[{"id":"dsh-1","sessionKey":"dsh-1","title":"DSH 锁定会话","cwd":"/workspace/repo","path":"/workspace/.dsh/sessions/dsh-1","archived":false,"updatedAt":"2026-11-24T11:50:00Z","messageCount":2,"status":"running","formatVersion":"dsh-v4","canRename":false,"canArchive":false,"canDelete":false}]"#.utf8)
             case "claude.list":
                 return Data(#"[{"id":"cl-1","sessionKey":"claude:cl-1","title":"Claude 待删会话","cwd":"/workspace/repo","path":"/workspace/.claude/cl-1.jsonl","status":"recent","formatVersion":"2.1.284","updatedAt":"2026-11-24T11:40:00Z","messageCount":2,"canRename":true,"canDelete":true}]"#.utf8)
-            case "grok.list", "antigravity.list":
+            case "grok.list", "antigravity.list", "pi.list":
                 return Data("[]".utf8)
             case "sessions.bulkPreview":
                 if args.contains("\"codex\"") {

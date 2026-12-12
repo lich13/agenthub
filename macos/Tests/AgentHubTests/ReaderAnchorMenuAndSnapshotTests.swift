@@ -4,9 +4,9 @@ import SwiftUI
 import XCTest
 
 final class ReaderAnchorMenuAndSnapshotTests: XCTestCase {
-    // MARK: - 1. Six-Provider Menu Matrix, Multi-Select Context Menu & Keyboard Guard (§2.3)
+    // MARK: - 1. Seven-Provider Menu Matrix, Multi-Select Context Menu & Keyboard Guard (§2.3)
 
-    func testSixProviderMenuMatricesAndBatchKeyboardRules() {
+    func testSevenProviderMenuMatricesAndBatchKeyboardRules() {
         let noop: () -> Void = {}
         let copyNoop: (String, String) -> Void = { _, _ in }
         let revealNoop: (String) -> Void = { _ in }
@@ -78,6 +78,16 @@ final class ReaderAnchorMenuAndSnapshotTests: XCTestCase {
         XCTAssertEqual(gbRow.map(\.label), ["复制 ID", "复制路径", "在 Finder 中显示"])
         XCTAssertTrue(gbRow[1].disabled)
         XCTAssertTrue(gbRow[2].disabled)
+
+        // Pi: rename, resume command and 永久删除; never an archive entry, even if a toggle callback is passed
+        let piRow = ProviderMenuMatrixBuilder.buildActions(
+            provider: .pi, isHeaderMenu: false, isLocalMachine: true,
+            id: "pi-1", path: "/Users/example/.pi/agent/sessions/pi-1.jsonl", cwd: "/Users/example/repo",
+            archived: false, canRename: true, canArchive: false, canDelete: true, busy: false,
+            latestReplyText: nil, onRename: noop, onToggleArchive: noop,
+            onCopy: copyNoop, onRevealInFinder: revealNoop, onDelete: noop
+        )
+        XCTAssertEqual(piRow.map(\.label), ["改名", "复制 ID", "复制路径", "复制恢复命令", "在 Finder 中显示", "永久删除"])
 
         // Batch context menu only when selected >= 2
         XCTAssertTrue(ProviderMenuMatrixBuilder.buildBatchContextMenuActions(
@@ -395,13 +405,13 @@ final class ReaderAnchorMenuAndSnapshotTests: XCTestCase {
             }
         }
 
-        // 2) Verify all 5 Provider themes render their exact distinct CSS accent bars & selected nav pill in Light & Dark!
+        // 2) Verify all 6 Provider themes render their exact distinct CSS accent bars & selected nav pill in Light & Dark!
         for (schemeKey, scheme, appearance) in [("light", ThemeMode.light, NSAppearance.Name.aqua), ("dark", ThemeMode.dark, .darkAqua)] {
             store.setTheme(scheme)
             let expectedMap = try XCTUnwrap(baseline.providerExpectedSelectedNavColors[schemeKey])
             var previousAccentSample: [UInt8]? = nil
 
-            for ws in [WorkspaceId.codex, .claude, .grok, .antigravity, .dsh] {
+            for ws in [WorkspaceId.codex, .claude, .grok, .antigravity, .dsh, .pi] {
                 store.activeWorkspace = ws
                 let expected = try XCTUnwrap(expectedMap[ws.rawValue])
                 let pixels = try renderOffscreenSnapshot(

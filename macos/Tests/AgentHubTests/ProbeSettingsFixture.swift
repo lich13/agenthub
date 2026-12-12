@@ -59,7 +59,12 @@ enum ProbeSettingsFixture {
             "notify_dsh_completion": false,
             "notify_dsh_failure": false,
             "notify_dsh_reply_needed": false,
-            "notify_dsh_authorization": false
+            "notify_dsh_authorization": false,
+            "notify_pi": false,
+            "notify_pi_completion": false,
+            "notify_pi_failure": false,
+            "notify_pi_reply_needed": false,
+            "notify_pi_authorization": false
           }
         }
         """.utf8)

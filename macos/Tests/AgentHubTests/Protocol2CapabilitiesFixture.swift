@@ -26,6 +26,8 @@ func protocol2CapabilitiesFixture(remote: Bool, pruneBackups: Bool? = nil) -> Da
         "dsh_notifications": !remote,
         "grokbot_sessions": !remote,
         "grokbot_notifications": !remote,
+        "pi_sessions": true,
+        "pi_notifications": true,
     ]
     let payload: [String: Any] = [
         "ok": true,

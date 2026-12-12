@@ -524,6 +524,16 @@ final class VisualSceneCaptureTests: XCTestCase {
                 {"summary":{"id":"dsh-cjk-1","sessionKey":"dsh-cjk-1","title":"增量迁移 SQLite 归档索引与只读锁探测","cwd":"/Users/example/Documents/程序开发/AgentHub","workspaceRoot":"/Users/example/Documents/程序开发/AgentHub","path":"/Users/example/.dsh/sessions/dsh-cjk-1.jsonl","status":"running","updatedAt":"2026-11-28T06:00:00Z","canRename":true,"canArchive":true,"canDelete":false},"events":[{"id":"d-u1","kind":"user_message","text":"检查 crates/agenthub-core/src/dsh/sessions.rs 在归档会话重打开时的离线摘要缓存刷新逻辑，确认不会跳过未提交的 WAL 页。"},{"id":"d-a1","kind":"assistant_message","text":"已定位到 `read_workspace_v2` 的读取入口：主库与 `-wal` 配对指纹会在写入后随纳米级 `mtime` 与文件长度更新失效，无需在只读路径执行检查点。"}],"totalEvents":2,"hasMore":false}
                 """#.utf8)
             }
+            if cmd == "pi.list" {
+                return Data(#"""
+                [{"id":"pi-cjk-1","sessionKey":"pi-cjk-1","title":"核对扩展状态登记与会话占用判定","cwd":"/Users/example/Documents/程序开发/AgentHub","workspaceRoot":"/Users/example/Documents/程序开发/AgentHub","path":"/Users/example/.pi/agent/sessions/pi-cjk-1.jsonl","status":"idle","updatedAt":"2026-11-28T06:10:00Z","messageCount":2,"canRename":true,"canArchive":false,"canDelete":true}]
+                """#.utf8)
+            }
+            if cmd == "pi.detail" {
+                return Data(#"""
+                {"summary":{"id":"pi-cjk-1","sessionKey":"pi-cjk-1","title":"核对扩展状态登记与会话占用判定","cwd":"/Users/example/Documents/程序开发/AgentHub","workspaceRoot":"/Users/example/Documents/程序开发/AgentHub","path":"/Users/example/.pi/agent/sessions/pi-cjk-1.jsonl","status":"idle","updatedAt":"2026-11-28T06:10:00Z","messageCount":2,"canRename":true,"canArchive":false,"canDelete":true},"events":[{"id":"p-u1","kind":"user_message","text":"确认会话空闲后才允许改名与删除，占用不明时保持禁用。"},{"id":"p-a1","kind":"assistant_message","text":"状态登记按进程写入，读取时以连接 `revision` 隔离旧响应；未能确认归属的会话一律视为占用不明。"}],"totalEvents":2,"hasMore":false}
+                """#.utf8)
+            }
             if cmd == "claude.list" {
                 return Data(#"""
                 [{"id":"cl-cjk-1","sessionKey":"claude:cl-cjk-1","title":"梳理 SSH 远端通道断线重连与修订号校验","cwd":"/Users/example/Documents/程序开发/AgentHub","workspaceRoot":"/Users/example/Documents/程序开发/AgentHub","path":"/Users/example/.claude/projects/cl-cjk-1.jsonl","status":"waiting","formatVersion":"2.1.284","updatedAt":"2026-11-28T06:05:00Z","messageCount":4,"canRename":false,"renameBlockReason":"会话存在未决交互，暂不可改名","canDelete":true}]
@@ -575,7 +585,7 @@ final class VisualSceneCaptureTests: XCTestCase {
         }
         narrowWin.orderOut(nil)
 
-        // B. 296pt DeepSeek Harness & Claude Code Sidebar Headers + Chinese cwd Path (Light & Dark)
+        // B. 296pt DeepSeek Harness, Claude Code & Pi Sidebar Headers + Chinese cwd Path (Light & Dark)
         let wsSize = NSSize(width: 1280, height: 820)
         let wsWin = NSWindow(contentRect: NSRect(origin: .zero, size: wsSize), styleMask: [.borderless], backing: .buffered, defer: false)
         let shellHost = NSHostingView(rootView: AppShellView(store: store).frame(width: wsSize.width, height: wsSize.height))
@@ -586,6 +596,7 @@ final class VisualSceneCaptureTests: XCTestCase {
         for (ws, expectedTitle, prefix) in [
             (WorkspaceId.dsh, "DeepSeek Harness", "swift-13-dsh-296header-cjk"),
             (WorkspaceId.claude, "Claude Code", "swift-13-claude-296header-cjk"),
+            (WorkspaceId.pi, "Pi", "swift-13-pi-296header-cjk"),
         ] {
             store.activeWorkspace = ws
             for (scheme, appName, suffix) in [
@@ -992,6 +1003,8 @@ final class VisualSceneCaptureTests: XCTestCase {
             return Data(#"{"account":{"id":1,"login":"octocat"},"enabled":true,"refreshing":false,"error":null,"last_scan_ms":1732017600000,"monitored_repositories":["octocat/AgentHub"],"repositories":[{"id":1,"full_name":"octocat/AgentHub","archived":false},{"id":2,"full_name":"octocat/swift-kit","archived":false}],"runs":[{"id":101,"run_attempt":1,"name":"Build and validate macOS Swift 6 native bundle","head_branch":"feat/macos-swift-native","head_sha":"c008e00a","status":"completed","conclusion":"success","html_url":"https://example.invalid/runs/101","created_at":"2026-11-19T11:50:00Z","updated_at":"2026-11-19T11:58:00Z","repository_id":1,"repository_name":"octocat/AgentHub","is_bot":false}]}"#.utf8)
         case "claude.hooks":
             return Data(#"{"installed":true,"managedCount":2,"changed":false,"configPath":"~/.claude/settings.json"}"#.utf8)
+        case "pi.extensionStatus":
+            return Data(#"{"installed":true,"managedCount":1,"changed":false,"configPath":"~/.pi/agent/extensions/agenthub-status.ts"}"#.utf8)
         case "updates.status":
             return Data(#"{"current_version":"2.1.27","latest_version":"v2.1.28","update_available":true,"channel":"stable","method":"macos_tauri_updater","state":"idle","failure_category":null,"recommended_action":null}"#.utf8)
         case "cleanup.unifiedDryRun":
