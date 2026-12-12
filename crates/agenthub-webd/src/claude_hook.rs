@@ -418,4 +418,141 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(sandbox_root);
     }
+
+    #[tokio::test]
+    async fn polling_after_the_hook_is_removed_joins_its_claims_and_keeps_turn_keys_otherwise() {
+        use agenthub_core::native_probe::{NativeProvider, NativeScan};
+        let server = crate::tests::TestHttpServer::start_n(
+            2,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"code\":200}",
+        );
+        let (mut config, sandbox_root) = crate::api::test_support::sandboxed_test_config();
+        config.probe.enabled = true;
+        config.probe.notifications.enabled = true;
+        config.probe.notifications.server_url = server.url();
+        config.probe.notifications.notify_claude = true;
+        config.probe.notifications.notify_claude_completion = true;
+        let db = agenthub_core::db::PanelDb::open_with_secret_box(
+            ":memory:",
+            agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        db.set_secret_setting_bytes("probe_bark_device_key", b"fixture-device")
+            .unwrap();
+        let claude_config_dir = sandbox_root.join("claude");
+        let _env_guard = crate::api::test_support::AsyncEnvGuard::set_many(&[(
+            "CLAUDE_CONFIG_DIR",
+            &claude_config_dir,
+        )])
+        .await;
+        let load = || Ok(config.clone());
+        db.sync_notification_channels_from_config(&load).unwrap();
+        db.stage_native_notifications_from_config(
+            NativeProvider::Claude,
+            &NativeScan::default(),
+            &load,
+            false,
+            true,
+        )
+        .unwrap();
+
+        let projects = ClaudePaths::default_for_user().unwrap().projects;
+        std::fs::create_dir_all(projects.join("fixture")).unwrap();
+        let at = |offset: i64| {
+            jiff::Timestamp::from_millisecond(
+                jiff::Timestamp::now().as_millisecond() + 1_000 + offset,
+            )
+            .unwrap()
+            .to_string()
+        };
+        let finished = |name: &str, session: &str, prompt: &str, answer: &str| {
+            let path = projects.join(format!("fixture/{name}.jsonl"));
+            let request = serde_json::json!({"type":"user","uuid":"request","parentUuid":null,"promptId":prompt,"sessionId":session,"version":"2.1.322","cwd":"/fixture/project","timestamp":at(0),"message":{"role":"user","content":"Fixture request"}});
+            let reply = serde_json::json!({"type":"assistant","uuid":"reply","parentUuid":"request","sessionId":session,"version":"2.1.322","cwd":"/fixture/project","timestamp":at(1),"message":{"role":"assistant","content":answer,"stop_reason":"end_turn"}});
+            std::fs::write(&path, format!("{request}\n{reply}\n")).unwrap();
+            path
+        };
+        let hooked_session = "00000000-0000-4000-8000-000000000031";
+        let hooked = finished(
+            "hooked",
+            hooked_session,
+            "prompt-hooked",
+            "Hooked fixture answer",
+        );
+        let stop = parse(&serde_json::json!({"hook_event_name":"Stop", "session_id":hooked_session, "prompt_id":"prompt-hooked", "transcript_path":hooked, "last_assistant_message":"Hooked fixture answer", "background_tasks":[]}))
+            .unwrap()
+            .unwrap();
+        crate::notification_delivery::claude_hook(&load, &db, stop, Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        // The hook is removed before the reconciliation scan, which stages
+        // without hook keys. A session no hook reported keeps its turn key.
+        finished(
+            "unhooked",
+            "00000000-0000-4000-8000-000000000032",
+            "prompt-unhooked",
+            "Polled fixture answer",
+        );
+        let scan = agenthub_core::native_probe::scan(NativeProvider::Claude).unwrap();
+        assert_eq!(scan.errors, 0);
+        db.stage_native_notifications_from_config(
+            NativeProvider::Claude,
+            &scan,
+            &load,
+            false,
+            true,
+        )
+        .unwrap();
+        let (deliveries, _) = db
+            .pending_native_deliveries_with_retired(100, Some(NativeProvider::Claude))
+            .unwrap();
+        assert_eq!(deliveries.len(), 2);
+        for delivery in deliveries {
+            assert!(db.claim_native_delivery(&delivery.event_key).unwrap());
+            let outcome =
+                crate::notification_delivery::native(&load, &db, &delivery, Duration::from_secs(3))
+                    .await
+                    .unwrap();
+            db.finish_native_delivery(&delivery, serde_json::to_value(outcome).unwrap())
+                .unwrap();
+        }
+
+        let instance = db.notification_instance_id().unwrap();
+        let expected: std::collections::BTreeSet<_> = scan
+            .streams
+            .iter()
+            .map(|stream| {
+                assert_eq!(stream.events.len(), 1);
+                if stream.id == hooked_session {
+                    format!(
+                        "native:{}",
+                        stream.prompt_event_key("prompt-hooked", "completion", &instance)
+                    )
+                } else {
+                    format!("native:{}", stream.event_key(&stream.events[0]))
+                }
+            })
+            .collect();
+        let events = db.list_probe_events(20).unwrap();
+        // The hook and polling each record the hooked prompt; polling alone
+        // records the other session.
+        assert_eq!(events.len(), 3);
+        let keys: std::collections::BTreeSet<_> = events
+            .iter()
+            .map(|event| {
+                assert_eq!(
+                    event.payload["bark_status"], "sent",
+                    "a third request would reach the closed Bark fixture and fail"
+                );
+                event.payload["notification_event_key"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(keys, expected);
+        assert!(server.request().contains("Hooked fixture answer"));
+        let _ = std::fs::remove_dir_all(sandbox_root);
+    }
 }
