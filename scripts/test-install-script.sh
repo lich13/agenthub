@@ -66,8 +66,18 @@ if provider_paths.custom_session_roots({"CLAUDE_CONFIG_DIR": "/srv/example-claud
     raise SystemExit("custom Claude data-root whitelist missing")
 if provider_paths.render({"CLAUDE_CONFIG_DIR": "/root/.claude"}):
     raise SystemExit("default Claude root must use optional unit entry")
-if ".pi" in unit or provider_paths.custom_session_roots({"PI_CODING_AGENT_DIR": "/srv/fixture-pi", "PI_CODING_AGENT_SESSION_DIR": "/srv/fixture-pi-sessions"}):
-    raise SystemExit("retired provider must not gain writable session paths")
+# Pi keeps credentials beside its sessions: only the two managed directories are writable.
+for directory in ("sessions", "extensions"):
+    if f"-/root/.pi/agent/{directory} " not in write_paths:
+        raise SystemExit("Pi session and extension directories must be writable")
+if any(entry in ("-/root/.pi", "-/root/.pi/agent") for entry in write_paths.split("=", 1)[1].split()) or ".pi" in read_paths:
+    raise SystemExit("Pi agent directory must stay read-only outside its sessions and extensions")
+if provider_paths.custom_session_roots({"PI_CODING_AGENT_DIR": "/srv/fixture-pi"}) != [Path("/srv/fixture-pi/extensions"), Path("/srv/fixture-pi/sessions")]:
+    raise SystemExit("custom Pi agent directory whitelist missing")
+if provider_paths.custom_session_roots({"PI_CODING_AGENT_SESSION_DIR": "/srv/fixture-pi-sessions"}) != [Path("/srv/fixture-pi-sessions")]:
+    raise SystemExit("custom Pi session directory whitelist missing")
+if provider_paths.render({"PI_CODING_AGENT_DIR": "/root/.pi/agent", "PI_CODING_AGENT_SESSION_DIR": "/root/.pi/agent/sessions"}):
+    raise SystemExit("default Pi directories must use optional unit entries")
 
 # One instance per account: the template mirrors the main unit inside that account only.
 template = (root / "deploy/agenthub-webd/systemd@.service").read_text(encoding="utf-8").splitlines()

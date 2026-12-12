@@ -40,6 +40,44 @@ class ProviderWritePathsTests(unittest.TestCase):
             if "/.dsh/" in str(path):
                 self.assertIn("-" + str(path), unit)
 
+    def test_pi_only_grants_sessions_and_extensions_including_missing_directories(self):
+        self.assertEqual(provider_paths.render({"PI_CODING_AGENT_DIR": "/root/.pi/agent"}), "")
+        self.assertEqual(provider_paths.render({"PI_CODING_AGENT_SESSION_DIR": "/root/.pi/agent/sessions"}), "")
+        output = provider_paths.render({"PI_CODING_AGENT_DIR": "/srv/missing-fixture-pi"})
+        self.assertEqual(output, '[Service]\nReadWritePaths="-/srv/missing-fixture-pi/extensions"\nReadWritePaths="-/srv/missing-fixture-pi/sessions"\n')
+        output = provider_paths.render({"PI_CODING_AGENT_SESSION_DIR": "/srv/missing-fixture-pi-sessions"})
+        self.assertEqual(output, '[Service]\nReadWritePaths="-/srv/missing-fixture-pi-sessions"\n')
+        # A relocated session directory keeps the default extension directory of the base unit.
+        output = provider_paths.render({"PI_CODING_AGENT_DIR": "/root/.pi/agent", "PI_CODING_AGENT_SESSION_DIR": "/srv/missing-fixture-pi-sessions"})
+        self.assertEqual(output, '[Service]\nReadWritePaths="-/srv/missing-fixture-pi-sessions"\n')
+        unit = (args.module.parent / "systemd.service").read_text()
+        self.assertIn("-/root/.pi/agent/sessions -/root/.pi/agent/extensions", unit)
+        self.assertNotIn("-/root/.pi ", unit)
+        self.assertNotIn("-/root/.pi/agent ", unit)
+        for path in provider_paths.DEFAULT_ROOTS:
+            if "/.pi/" in str(path):
+                self.assertIn("-" + str(path), unit)
+
+    def test_pi_rejects_broad_and_symlinked_directories(self):
+        for key in ("PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"):
+            for root in ["/", "/root", "/home", "/srv/../etc", "relative", "", "/srv/fixture\npi"]:
+                with self.assertRaises(ValueError):
+                    provider_paths.render({key: root})
+        with tempfile.TemporaryDirectory() as temporary:
+            # Resolved first so only the links created below can fail the check.
+            root = Path(temporary).resolve()
+            agent = root / "agent"
+            agent.mkdir()
+            self.assertIn(f'ReadWritePaths="-{agent}/sessions"\n', provider_paths.render({"PI_CODING_AGENT_DIR": str(agent)}))
+            link = root / "link"
+            link.symlink_to(agent)
+            for key in ("PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"):
+                with self.assertRaises(ValueError):
+                    provider_paths.render({key: str(link)})
+            (agent / "extensions").symlink_to(root / "elsewhere")
+            with self.assertRaises(ValueError):
+                provider_paths.render({"PI_CODING_AGENT_DIR": str(agent)})
+
     def test_custom_roots_cover_indexes_and_protect_settings(self):
         values = {
             "GROK_HOME": "/srv/fixture-grok",

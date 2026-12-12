@@ -22,7 +22,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
 ProtectHome=read-only
-ReadWritePaths=-/home/%i/.dsh/sessions -/home/%i/.dsh/storages -/home/%i/.gemini/antigravity -/home/%i/.gemini/antigravity-cli -/home/%i/.codex -/home/%i/.grok -/home/%i/.claude /etc/agenthub-webd-%i /var/lib/agenthub-webd-%i /var/log/agenthub-webd-%i
+ReadWritePaths=-/home/%i/.pi/agent/sessions -/home/%i/.pi/agent/extensions -/home/%i/.dsh/sessions -/home/%i/.dsh/storages -/home/%i/.gemini/antigravity -/home/%i/.gemini/antigravity-cli -/home/%i/.codex -/home/%i/.grok -/home/%i/.claude /etc/agenthub-webd-%i /var/lib/agenthub-webd-%i /var/log/agenthub-webd-%i
 ReadOnlyPaths=-/home/%i/.gemini/antigravity-cli/settings.json -/home/%i/.grok/auth.json -/home/%i/.grok/config.toml -/home/%i/.grok/endpoint.env -/home/%i/.grok/sandbox.toml -/home/%i/.grok/trusted_folders.toml -/home/%i/.claude/.credentials.json -/home/%i/.claude/.claude.json -/home/%i/.claude/settings.json -/home/%i/.claude/settings.local.json
 
 [Install]
