@@ -189,18 +189,10 @@ public final class RuntimeConnectionStore: ObservableObject {
             else { return false }
             return true
         }()
-        let isReadHookStatus: Bool = {
-            guard command == "claude.hooks",
-                  case let .object(req)? = argsObject["request"],
-                  req["action"] == .string("status")
-            else { return false }
-            return true
-        }()
         return try await executeRPC(
             command,
             args: argsObject,
             isCancelHiddenScan: isCancelHiddenScan,
-            isReadHookStatus: isReadHookStatus,
             localOnly: localOnly,
             at: expectedRevision
         )
@@ -236,13 +228,10 @@ public final class RuntimeConnectionStore: ObservableObject {
         let isCancelHiddenScan = changing
             && command == "cleanup.hiddenDryRun"
             && Self.inspectRequestStringField(args, field: "mode") == "cancel"
-        let isReadHookStatus = command == "claude.hooks"
-            && Self.inspectRequestStringField(args, field: "action") == "status"
         let data = try await executeRPC(
             command,
             args: args,
             isCancelHiddenScan: isCancelHiddenScan,
-            isReadHookStatus: isReadHookStatus,
             localOnly: localOnly,
             at: expectedRevision
         )
@@ -253,7 +242,6 @@ public final class RuntimeConnectionStore: ObservableObject {
         _ command: String,
         args: Args,
         isCancelHiddenScan: Bool,
-        isReadHookStatus: Bool,
         localOnly: Bool,
         at expectedRevision: UInt64?
     ) async throws -> Data {
@@ -266,7 +254,7 @@ public final class RuntimeConnectionStore: ObservableObject {
         try Task.checkCancellation()
         let capturedRevision = revision
         let capturedTarget = target
-        let access = command.withCString { agenthub_ffi_command_access($0, isReadHookStatus) }
+        let access = command.withCString { agenthub_ffi_command_access($0) }
         if capturedTarget == .remote && !localOnly && !access.remote {
             throw AgentHubFFIError("不支持的远程操作")
         }

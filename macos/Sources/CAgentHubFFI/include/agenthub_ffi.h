@@ -14,8 +14,8 @@ typedef struct AgentHubCommandAccess {
     bool read_only;
 } AgentHubCommandAccess;
 
-// Returns the registered access for this command. hook_status selects the read-only hooks query.
-AgentHubCommandAccess agenthub_ffi_command_access(const char *command_utf8, bool hook_status);
+// Returns the registered access for this command.
+AgentHubCommandAccess agenthub_ffi_command_access(const char *command_utf8);
 
 // Callback buffer (utf8_ptr, len) is valid only for the duration of the callback frame;
 // never dereference utf8_ptr when len == 0.
