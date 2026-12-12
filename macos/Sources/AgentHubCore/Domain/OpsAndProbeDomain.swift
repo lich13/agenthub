@@ -19,6 +19,7 @@ public struct RuntimeCapabilityMatrix: Equatable, Sendable {
     var grokbotNotifications: Bool
     var piSessions: Bool
     var piNotifications: Bool
+    var providerHooks: Bool
     var updatePrune: Bool
     var updateServiceLabels: Bool
 
@@ -39,6 +40,7 @@ public struct RuntimeCapabilityMatrix: Equatable, Sendable {
         grokbotNotifications: false,
         piSessions: true,
         piNotifications: false,
+        providerHooks: true,
         updatePrune: false,
         updateServiceLabels: false
     )
@@ -64,6 +66,7 @@ public struct RuntimeCapabilityMatrix: Equatable, Sendable {
             grokbotNotifications: !remote && c.grokbotNotifications,
             piSessions: c.piSessions,
             piNotifications: c.piNotifications,
+            providerHooks: c.providerHooks,
             updatePrune: remote && c.pruneBackups,
             updateServiceLabels: remote && c.linuxUpdateJob
         )
@@ -94,6 +97,85 @@ public struct RuntimeCapabilityMatrix: Equatable, Sendable {
     /// The managed Pi extension is readable and writable on the local host and on remotes that report Pi support.
     func piExtensionAvailable(target: MachineTarget) -> Bool {
         piSessions && (target == .local || isReady)
+    }
+
+    /// Claude Code, Grok Build and Antigravity Hooks are managed on the local host and on remotes that report support.
+    func providerHooksAvailable(target: MachineTarget) -> Bool {
+        providerHooks && (target == .local || isReady)
+    }
+
+    /// A remote service from before remote Hook management: the Probe panel asks for an upgrade and sends no Hook command.
+    func providerHooksNeedUpgrade(target: MachineTarget) -> Bool {
+        target == .remote && isReady && !providerHooks
+    }
+}
+
+// MARK: - Provider Hooks RPC
+
+/// Claude Code, Grok Build and Antigravity Hooks, read and written on the selected machine.
+enum ProviderHooksClient {
+    struct Provider: Equatable {
+        let id: String
+        let brand: AgentBrandId
+        let name: String
+    }
+
+    static let claude = Provider(id: "claude", brand: .claude, name: "Claude Code")
+    static let grok = Provider(id: "grok", brand: .grok, name: "Grok Build")
+    static let antigravity = Provider(id: "antigravity", brand: .antigravity, name: "Antigravity")
+    static let all = [claude, grok, antigravity]
+
+    /// Hook rows the Probe panel lists; Antigravity only where the host reports its notifications.
+    static func visibleProviders(_ capabilities: RuntimeCapabilityMatrix) -> [Provider] {
+        capabilities.antigravityNotifications ? all : [claude, grok]
+    }
+
+    @MainActor
+    static func status(provider: String, store: RuntimeConnectionStore, at revision: UInt64) async throws -> ClaudeHooksStatus {
+        try await store.rpc("claude.hooksStatus", args: ["provider": .string(provider)], at: revision)
+    }
+
+    /// Installs or removes the managed Hooks after the user confirmed.
+    @MainActor
+    static func apply(
+        provider: String,
+        action: String,
+        store: RuntimeConnectionStore,
+        at revision: UInt64
+    ) async throws -> ClaudeHooksStatus {
+        try await store.rpc(
+            "claude.hooks",
+            args: [
+                "provider": .string(provider),
+                "request": .object(["action": .string(action), "confirmed": .bool(true)]),
+            ],
+            at: revision
+        )
+    }
+}
+
+extension ClaudeHooksStatus {
+    /// The service refuses to write Hooks here, so the install button stays disabled.
+    var installBlocked: Bool {
+        blockedReason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    /// Status chip that replaces 已安装/未安装: a refused write outranks Hooks switched off by Claude Code.
+    var attentionLabel: String? {
+        if installBlocked { return "无法写入" }
+        return disabled ? "已停用" : nil
+    }
+
+    /// Reasons the row shows under its status: a refused write first, then Hooks switched off by Claude Code.
+    var attentionNotes: [String] {
+        var notes: [String] = []
+        if installBlocked, let reason = blockedReason?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            notes.append(reason)
+        }
+        if disabled {
+            notes.append("已被 disableAllHooks 停用，Hook 不会触发")
+        }
+        return notes
     }
 }
 

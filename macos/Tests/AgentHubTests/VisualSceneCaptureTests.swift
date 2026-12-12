@@ -1023,7 +1023,7 @@ final class VisualSceneCaptureTests: XCTestCase {
             return Data(#"{"limit":10,"events":[]}"#.utf8)
         case "github.ci.status":
             return Data(#"{"account":{"id":1,"login":"octocat"},"enabled":true,"refreshing":false,"error":null,"last_scan_ms":1732017600000,"monitored_repositories":["octocat/AgentHub"],"repositories":[{"id":1,"full_name":"octocat/AgentHub","archived":false},{"id":2,"full_name":"octocat/swift-kit","archived":false}],"runs":[{"id":101,"run_attempt":1,"name":"Build and validate macOS Swift 6 native bundle","head_branch":"feat/macos-swift-native","head_sha":"c008e00a","status":"completed","conclusion":"success","html_url":"https://example.invalid/runs/101","created_at":"2026-11-19T11:50:00Z","updated_at":"2026-11-19T11:58:00Z","repository_id":1,"repository_name":"octocat/AgentHub","is_bot":false}]}"#.utf8)
-        case "claude.hooks":
+        case "claude.hooksStatus":
             return Data(#"{"installed":true,"managedCount":2,"changed":false,"configPath":"~/.claude/settings.json"}"#.utf8)
         case "pi.extensionStatus":
             return Data(#"{"installed":true,"managedCount":1,"changed":false,"configPath":"~/.pi/agent/extensions/agenthub-status.ts"}"#.utf8)

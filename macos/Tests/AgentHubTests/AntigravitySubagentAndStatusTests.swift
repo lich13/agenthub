@@ -249,7 +249,7 @@ final class AntigravitySubagentAndStatusTests: XCTestCase {
                 return Data(#"{"limit":10,"events":[]}"#.utf8)
             case "github.ci.status":
                 return Data(#"{"enabled":false,"refreshing":false,"monitored_repositories":[],"repositories":[],"runs":[]}"#.utf8)
-            case "claude.hooks":
+            case "claude.hooksStatus":
                 return Data(#"{"installed":false,"managedCount":0}"#.utf8)
             default:
                 return Data("{}".utf8)

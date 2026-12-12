@@ -407,7 +407,7 @@ final class PiProviderWorkspaceTests: XCTestCase {
         XCTAssertEqual(refreshed, draft)
     }
 
-    // MARK: - 5. The managed extension has its own read and write commands, separate from claude.hooks
+    // MARK: - 5. The managed extension has its own read and write commands, separate from the provider Hooks
 
     @MainActor
     func testPiExtensionStatusAndInstallCommandsAndArguments() async throws {
@@ -458,6 +458,6 @@ final class PiProviderWorkspaceTests: XCTestCase {
         XCTAssertEqual(removeRequest["action"] as? String, "remove")
         XCTAssertEqual(removeRequest["confirmed"] as? Bool, true)
 
-        XCTAssertFalse(transport.recordedCalls.contains { $0.command == "claude.hooks" })
+        XCTAssertFalse(transport.recordedCalls.contains { $0.command.hasPrefix("claude.hooks") })
     }
 }

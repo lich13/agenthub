@@ -67,6 +67,7 @@ public struct SystemCapabilitiesCore: Codable, Equatable, Sendable {
     public var grokbotNotifications = false
     public var piSessions = false
     public var piNotifications = false
+    public var providerHooks = false
 
     enum CodingKeys: String, CodingKey {
         case threadSubagents = "thread_subagents"
@@ -86,6 +87,7 @@ public struct SystemCapabilitiesCore: Codable, Equatable, Sendable {
         case grokbotNotifications = "grokbot_notifications"
         case piSessions = "pi_sessions"
         case piNotifications = "pi_notifications"
+        case providerHooks = "provider_hooks"
     }
 
     public init() {}
@@ -109,6 +111,7 @@ public struct SystemCapabilitiesCore: Codable, Equatable, Sendable {
         grokbotNotifications = try c.decodeIfPresent(Bool.self, forKey: .grokbotNotifications) ?? false
         piSessions = try c.decodeIfPresent(Bool.self, forKey: .piSessions) ?? false
         piNotifications = try c.decodeIfPresent(Bool.self, forKey: .piNotifications) ?? false
+        providerHooks = try c.decodeIfPresent(Bool.self, forKey: .providerHooks) ?? false
     }
 }
 
