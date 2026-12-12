@@ -97,6 +97,7 @@ impl<'a> AgentHubUseCases<'a> {
     pub fn pi(self) -> Result<PiUseCases> {
         Ok(PiUseCases {
             paths: crate::pi::PiPaths::default_for_user()?,
+            wake: crate::pi::extension::Wake::for_platform(self.platform),
         })
     }
 
@@ -496,6 +497,7 @@ impl DshUseCases {
 
 pub struct PiUseCases {
     paths: crate::pi::PiPaths,
+    wake: Option<crate::pi::extension::Wake>,
 }
 
 impl PiUseCases {
@@ -517,6 +519,19 @@ impl PiUseCases {
         title: &str,
     ) -> Result<crate::provider_sessions::ProviderSessionSummary> {
         crate::pi::sessions::rename_session(&self.paths, key, title)
+    }
+    pub fn extension_status(&self) -> Result<crate::claude::hooks::ClaudeHooksStatus> {
+        crate::pi::extension::status(&self.paths, self.wake.as_ref())
+    }
+    pub fn extension(
+        &self,
+        request: crate::claude::hooks::ClaudeHooksRequest,
+    ) -> Result<crate::claude::hooks::ClaudeHooksStatus> {
+        crate::pi::extension::manage(&self.paths, self.wake.as_ref(), request)
+    }
+    /// Upgrades an unedited managed extension; see [`crate::pi::extension::repair`].
+    pub fn repair_extension(&self) -> Result<bool> {
+        crate::pi::extension::repair(&self.paths, self.wake.as_ref())
     }
 }
 

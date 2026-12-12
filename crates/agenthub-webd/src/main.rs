@@ -109,7 +109,7 @@ async fn run(cli: Cli) -> Result<()> {
     };
     if matches!(
         cli.command,
-        Command::ClaudeHook | Command::GrokHook | Command::AntigravityHook { .. }
+        Command::ClaudeHook | Command::GrokHook | Command::PiHook | Command::AntigravityHook { .. }
     ) {
         let is_antigravity_foreground = matches!(
             cli.command,
@@ -146,6 +146,16 @@ async fn run(cli: Cli) -> Result<()> {
                     provider_monitor::run_provider_hook(
                         &config_path,
                         agenthub_core::native_probe::NativeProvider::Grok,
+                    ),
+                )
+                .await;
+            }
+            Command::PiHook => {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(4800),
+                    provider_monitor::run_provider_hook(
+                        &config_path,
+                        agenthub_core::native_probe::NativeProvider::Pi,
                     ),
                 )
                 .await;
@@ -202,7 +212,10 @@ async fn run(cli: Cli) -> Result<()> {
         std::process::exit(0);
     }
     match cli.command {
-        Command::ClaudeHook | Command::GrokHook | Command::AntigravityHook { .. } => unreachable!(),
+        Command::ClaudeHook
+        | Command::GrokHook
+        | Command::PiHook
+        | Command::AntigravityHook { .. } => unreachable!(),
         Command::InitConfig => {
             Config::write_default(&config_path)?;
             println!("wrote {}", config_path.display());
@@ -900,6 +913,21 @@ fn ensure_probe_hook(
 }
 
 fn refresh_managed_provider_hooks(_config: &Config) -> Result<()> {
+    // Each host renders the Pi extension for itself: the desktop wakes its
+    // local monitor, the Linux service polls. Edited copies stay untouched.
+    #[cfg(not(test))]
+    {
+        let pi = PlatformPaths::current().and_then(|platform| {
+            agenthub_core::services::use_cases::AgentHubUseCases::new(&platform)
+                .pi()?
+                .repair_extension()
+        });
+        match pi {
+            Ok(true) => tracing::info!("updated the managed Pi extension"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "could not check the managed Pi extension"),
+        }
+    }
     #[cfg(all(target_os = "macos", not(test)))]
     {
         let platform = PlatformPaths::current()?;

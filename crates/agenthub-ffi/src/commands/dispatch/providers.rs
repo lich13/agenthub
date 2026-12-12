@@ -386,6 +386,34 @@ pub(super) async fn pi_rename(ctx: DispatchContext<'_>, args_json: &str) -> Resu
     .await
 }
 
+pub(super) async fn pi_extension_status(
+    ctx: DispatchContext<'_>,
+    args_json: &str,
+) -> Result<String, String> {
+    run_blocking(ctx, args_json, |state, _: Option<NoArgs>| {
+        AgentHubUseCases::new(state.platform())
+            .pi()?
+            .extension_status()
+    })
+    .await
+}
+
+pub(super) async fn pi_extension(
+    ctx: DispatchContext<'_>,
+    args_json: &str,
+) -> Result<String, String> {
+    run_blocking(
+        ctx,
+        args_json,
+        |state, args: WrappedRequest<ClaudeHooksRequest>| {
+            AgentHubUseCases::new(state.platform())
+                .pi()?
+                .extension(args.request)
+        },
+    )
+    .await
+}
+
 pub(super) async fn grokbot_list(
     ctx: DispatchContext<'_>,
     args_json: &str,

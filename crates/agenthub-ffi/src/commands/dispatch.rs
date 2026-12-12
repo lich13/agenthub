@@ -47,6 +47,11 @@ struct OptionalWrappedRequest<T> {
     request: Option<T>,
 }
 
+/// Arguments of a command that takes none: `{}`, `null`, or nothing.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArgs {}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ThreadDetailArgs {
@@ -182,6 +187,8 @@ desktop_handlers! {
     ids::PI_LIST => providers::pi_list,
     ids::PI_DETAIL => providers::pi_detail,
     ids::PI_RENAME => providers::pi_rename,
+    ids::PI_EXTENSION_STATUS => providers::pi_extension_status,
+    ids::PI_EXTENSION => providers::pi_extension,
     ids::GROKBOT_LIST => providers::grokbot_list,
     ids::GROKBOT_DETAIL => providers::grokbot_detail,
     ids::SESSIONS_SEARCH => conversations::sessions_search,
@@ -198,4 +205,31 @@ desktop_handlers! {
     ids::REMOTE_REMOVE => connections::remote_remove,
     ids::REMOTE_SELECT => connections::remote_select,
     ids::REMOTE_INVOKE => connections::remote_invoke,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_extension_arguments_parse_strictly() {
+        for empty in ["", "  ", "{}", "null"] {
+            assert!(parse_args::<Option<NoArgs>>(empty).is_ok(), "{empty:?}");
+        }
+        assert!(parse_args::<Option<NoArgs>>(r#"{"path":"/tmp"}"#).is_err());
+        // A missing confirmation parses as unconfirmed, which the use case refuses.
+        let request: WrappedRequest<ClaudeHooksRequest> =
+            parse_args(r#"{"request":{"action":"install"}}"#).unwrap();
+        assert!(!request.request.confirmed);
+        for invalid in [
+            "{}",
+            r#"{"request":{"action":"install","confirmed":true,"path":"/tmp/x.ts"}}"#,
+            r#"{"request":{"action":"upgrade","confirmed":true}}"#,
+        ] {
+            assert!(
+                parse_args::<WrappedRequest<ClaudeHooksRequest>>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 }

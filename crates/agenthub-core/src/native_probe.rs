@@ -1,4 +1,6 @@
-//! Read-only native provider terminal-turn detection. No CLI, hooks or extensions are started.
+//! Native provider terminal-turn detection. Provider files are only read here;
+//! the hooks and the Pi extension that AgentHub installs merely report state
+//! and wake the monitor, and no provider CLI is started.
 use crate::{config::Config, security::redact_output};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,7 @@ pub enum NativeProvider {
     Claude,
     Antigravity,
     Dsh,
+    Pi,
 }
 impl NativeProvider {
     pub fn as_str(self) -> &'static str {
@@ -39,13 +42,17 @@ impl NativeProvider {
             Self::Claude => "claude_code",
             Self::Antigravity => "antigravity",
             Self::Dsh => "dsh",
+            Self::Pi => "pi",
         }
     }
     pub fn local_only(self) -> bool {
         matches!(self, Self::Dsh | Self::GrokBot)
     }
     pub(crate) fn tracks_settled_claims(self) -> bool {
-        matches!(self, Self::Antigravity | Self::Dsh | Self::GrokBot)
+        matches!(
+            self,
+            Self::Antigravity | Self::Dsh | Self::GrokBot | Self::Pi
+        )
     }
     pub fn enabled(self, config: &Config) -> bool {
         config.probe.enabled
@@ -56,6 +63,7 @@ impl NativeProvider {
                 Self::Claude => config.probe.notifications.notify_claude,
                 Self::Antigravity => config.probe.notifications.notify_antigravity,
                 Self::Dsh => config.probe.notifications.notify_dsh,
+                Self::Pi => config.probe.notifications.notify_pi,
             }
     }
     pub fn event_enabled(self, config: &Config, kind: &str) -> bool {
@@ -87,6 +95,10 @@ impl NativeProvider {
             (Self::Dsh, "failure") => config.probe.notifications.notify_dsh_failure,
             (Self::Dsh, "reply_needed") => config.probe.notifications.notify_dsh_reply_needed,
             (Self::Dsh, "authorization") => config.probe.notifications.notify_dsh_authorization,
+            (Self::Pi, "completion") => config.probe.notifications.notify_pi_completion,
+            (Self::Pi, "failure") => config.probe.notifications.notify_pi_failure,
+            (Self::Pi, "reply_needed") => config.probe.notifications.notify_pi_reply_needed,
+            (Self::Pi, "authorization") => config.probe.notifications.notify_pi_authorization,
             _ => false,
         }
     }
@@ -201,6 +213,10 @@ pub fn scan_event(
             &crate::grokbot::GrokBotPaths::default_for_user()?,
             Some(id),
         ),
+        NativeProvider::Pi => crate::pi::notifications::scan_selected(
+            &crate::pi::PiPaths::default_for_user()?,
+            Some(id),
+        ),
         NativeProvider::Claude | NativeProvider::Antigravity => {
             anyhow::bail!("native event scan is not supported for {provider:?}")
         }
@@ -220,6 +236,9 @@ pub fn scan(provider: NativeProvider) -> Result<NativeScan> {
         }
         NativeProvider::Dsh => {
             crate::dsh::notifications::scan(&crate::dsh::DshPaths::default_for_user()?)
+        }
+        NativeProvider::Pi => {
+            crate::pi::notifications::scan(&crate::pi::PiPaths::default_for_user()?)
         }
         NativeProvider::Antigravity => {
             anyhow::bail!("Antigravity requires the local native transport")

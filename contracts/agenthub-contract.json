@@ -7,6 +7,7 @@
   "capabilities": [
     "antigravity_notifications",
     "dsh_notifications",
+    "pi_notifications",
     "grokbot_sessions",
     "grokbot_notifications",
     "systemd",
@@ -16,6 +17,7 @@
   "capabilitiesByHostSurface": {
     "linux_server_api": [
       "antigravity_notifications",
+      "pi_notifications",
       "systemd",
       "linux_update_job",
       "prune_backups"
@@ -23,6 +25,7 @@
     "desktop_embedded_tauri": [
       "antigravity_notifications",
       "dsh_notifications",
+      "pi_notifications",
       "grokbot_sessions",
       "grokbot_notifications"
     ]
@@ -825,6 +828,28 @@
       "dtoOwner": "pi",
       "requestDto": "ProviderRenameRequest",
       "responseDto": "ProviderMutationResponse"
+    },
+    {
+      "id": "pi.extensionStatus",
+      "kind": "rpc",
+      "scope": "shared",
+      "coreUseCase": "pi.extension_status",
+      "linuxRpc": "pi.extensionStatus",
+      "ffiHandler": "dispatch::providers::pi_extension_status",
+      "dtoOwner": "pi",
+      "requestDto": "NoRequest",
+      "responseDto": "ClaudeHooksStatus"
+    },
+    {
+      "id": "pi.extension",
+      "kind": "rpc",
+      "scope": "shared",
+      "coreUseCase": "pi.extension",
+      "linuxRpc": "pi.extension",
+      "ffiHandler": "dispatch::providers::pi_extension",
+      "dtoOwner": "pi",
+      "requestDto": "ClaudeHooksRequest",
+      "responseDto": "ClaudeHooksStatus"
     },
     {
       "id": "github.ci.status",

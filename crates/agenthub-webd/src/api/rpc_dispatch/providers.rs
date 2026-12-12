@@ -1,6 +1,6 @@
 use super::*;
 use agenthub_core::{
-    claude::{ClaudeDeleteRequest, ClaudeDetailRequest},
+    claude::{hooks::ClaudeHooksRequest, ClaudeDeleteRequest, ClaudeDetailRequest},
     grok::GrokDeleteRequest,
     native_probe::NativeProvider,
     platform::PlatformPaths,
@@ -271,6 +271,21 @@ pub(super) async fn handle_pi_rename(state: AppState, args: Value) -> ApiRespons
         AgentHubUseCases::new(p)
             .pi()?
             .rename(&request.session_key, &request.title)
+    })
+    .await
+}
+
+pub(super) async fn handle_pi_extension_status(state: AppState, args: Value) -> ApiResponse {
+    if !(args.is_null() || args.as_object().is_some_and(|m| m.is_empty())) {
+        return Err(api_error("pi.extensionStatus 不接受参数"));
+    }
+    run_blocking_provider(state, |p| AgentHubUseCases::new(p).pi()?.extension_status()).await
+}
+
+pub(super) async fn handle_pi_extension(state: AppState, args: Value) -> ApiResponse {
+    let request: ClaudeHooksRequest = rpc_wrapped_payload(&args, &["request"])?;
+    run_blocking_provider(state, move |p| {
+        AgentHubUseCases::new(p).pi()?.extension(request)
     })
     .await
 }

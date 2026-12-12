@@ -43,6 +43,8 @@ remote_commands! {
     PI_LIST = "pi.list", Read;
     PI_DETAIL = "pi.detail", Read;
     PI_RENAME = "pi.rename", Write;
+    PI_EXTENSION_STATUS = "pi.extensionStatus", Read;
+    PI_EXTENSION = "pi.extension", Write;
     SYSTEM_CAPABILITIES = "system.capabilities", Read;
     THREADS_LIST = "threads.list", Read;
     THREADS_SUBAGENT_DETAIL = "threads.subagentDetail", Read;

@@ -21,6 +21,9 @@ pub(super) enum Command {
     ClaudeHook,
     #[command(hide = true)]
     GrokHook,
+    /// Run by the managed Pi extension after a run settles or a dialog opens.
+    #[command(hide = true)]
+    PiHook,
     #[command(hide = true)]
     AntigravityHook {
         #[arg(long, hide = true)]

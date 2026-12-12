@@ -47,6 +47,7 @@ pub(crate) async fn run_with_fresh_loader(
         NativeProvider::Claude,
         NativeProvider::Antigravity,
         NativeProvider::Dsh,
+        NativeProvider::Pi,
     ] {
         if provider.local_only() && !cfg!(target_os = "macos") {
             continue;
@@ -1083,7 +1084,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_five_platforms_produce_probe_events_through_hook_or_poll_pipeline() {
+    async fn all_six_platforms_produce_probe_events_through_hook_or_poll_pipeline() {
         let server = crate::tests::TestHttpServer::start_n(
             5,
             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"code\":200}",
@@ -1102,6 +1103,8 @@ mod tests {
         n.notify_antigravity_completion = true;
         n.notify_dsh = true;
         n.notify_dsh_completion = true;
+        n.notify_pi = true;
+        n.notify_pi_completion = true;
 
         let db = PanelDb::open_with_secret_box(
             ":memory:",
@@ -1169,14 +1172,18 @@ mod tests {
                 .unwrap();
         assert!(codex_outcome.recorded);
 
-        // 2-5. Claude Code, Grok, Antigravity, and DSH via their real parsers and hook inputs
+        // 2-6. Claude Code, Grok, Antigravity, DSH, and Pi via their real parsers and hook inputs
         let claude_config_dir = sandbox_root.join("claude");
         let grok_home_dir = sandbox_root.join("grok");
         let dsh_home_dir = sandbox_root.join("dsh");
+        let pi_agent_dir = sandbox_root.join("pi-agent");
+        let pi_sessions_dir = pi_agent_dir.join("sessions");
         let _env_guard = crate::api::test_support::AsyncEnvGuard::set_many(&[
             ("CLAUDE_CONFIG_DIR", &claude_config_dir),
             ("GROK_HOME", &grok_home_dir),
             ("DSH_HOME", &dsh_home_dir),
+            ("PI_CODING_AGENT_DIR", &pi_agent_dir),
+            ("PI_CODING_AGENT_SESSION_DIR", &pi_sessions_dir),
         ])
         .await;
 
@@ -1349,10 +1356,44 @@ mod tests {
         assert_eq!(dsh_scan.streams.len(), 1);
         assert_eq!(dsh_scan.streams[0].events.len(), 1);
 
+        // 6. Pi: real session JSONL + native_probe::scan(Pi). Without a status
+        // registration the reply is final once the file has been quiet.
+        let pi_id = "00000000-0000-4000-8000-000000000006";
+        let pi_session = pi_sessions_dir
+            .join("--Users-example-project--")
+            .join(format!("2026-01-01T00-00-00-000Z_{pi_id}.jsonl"));
+        std::fs::create_dir_all(pi_session.parent().unwrap()).unwrap();
+        let pi_lines = [
+            serde_json::json!({"type":"session","version":3,"id":pi_id,"timestamp":start_rfc3339,"cwd":"/Users/example/project"}),
+            serde_json::json!({"type":"message","id":"pi-user-1","parentId":null,"timestamp":start_rfc3339,
+                "message":{"role":"user","content":[{"type":"text","text":"Pi self-test prompt"}],"timestamp":start_ms}}),
+            serde_json::json!({"type":"message","id":"pi-assistant-1","parentId":"pi-user-1","timestamp":now_rfc3339,
+                "message":{"role":"assistant","content":[{"type":"text","text":"Pi self-test completed."}],"stopReason":"stop","timestamp":now_ms}}),
+        ];
+        std::fs::write(
+            &pi_session,
+            pi_lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&pi_session)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let pi_scan = agenthub_core::native_probe::scan(NativeProvider::Pi).unwrap();
+        assert_eq!(pi_scan.errors, 0);
+        assert_eq!(pi_scan.streams.len(), 1);
+        assert_eq!(pi_scan.streams[0].events.len(), 1);
+
         let native_scans = vec![
             (NativeProvider::Grok, grok_scan),
             (NativeProvider::Antigravity, ag_scan),
             (NativeProvider::Dsh, dsh_scan),
+            (NativeProvider::Pi, pi_scan),
         ];
 
         for (provider, scan) in native_scans {
@@ -1375,7 +1416,7 @@ mod tests {
         }
 
         let events = db.list_probe_events(20).unwrap();
-        assert_eq!(events.len(), 5, "all 5 platforms must record a probe_event");
+        assert_eq!(events.len(), 6, "all 6 platforms must record a probe_event");
         assert!(
             events
                 .iter()
@@ -1390,7 +1431,7 @@ mod tests {
             }),
             "Claude hook must enqueue, deliver, and record a sent claude_hook probe_event"
         );
-        for expected_provider in ["claude_code", "grok", "antigravity", "dsh"] {
+        for expected_provider in ["claude_code", "grok", "antigravity", "dsh", "pi"] {
             assert!(
                 events
                     .iter()
