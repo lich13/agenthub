@@ -46,13 +46,16 @@ pub(super) async fn handle_probe_remove_hooks(state: AppState, _args: Value) -> 
     start_probe_action(state, probe_service::ProbeAction::RemoveHooks).await
 }
 
-pub(super) async fn handle_cleanup_unified_dry_run(state: AppState, _args: Value) -> ApiResponse {
+pub(super) async fn handle_cleanup_unified_dry_run(state: AppState, args: Value) -> ApiResponse {
+    // Apps before v2.1.44 send no request and get the scopes they list.
+    let request: agenthub_core::services::cleanup::UnifiedCleanupDryRunRequest =
+        rpc_nested_payload_or_empty(&args, "request")?;
     let paths = state.unified_cleanup_paths()?;
     let platform = state.platform().clone();
     ok(agenthub_core::read_tasks::spawn_blocking(move || {
         agenthub_core::services::use_cases::AgentHubUseCases::new(&platform)
             .cleanup()
-            .unified_dry_run(&paths)
+            .unified_dry_run(&paths, &request)
     })
     .await
     .map_err(anyhow::Error::from)??)

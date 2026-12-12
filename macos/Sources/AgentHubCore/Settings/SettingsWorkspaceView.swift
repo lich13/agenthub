@@ -753,7 +753,13 @@ struct UnifiedThreadCleanupSection: View {
             let task = Task { @MainActor in
                 var unified: UnifiedCleanupPlan?
                 do {
-                    unified = try await store.rpc("cleanup.unifiedDryRun", at: revision)
+                    unified = try await store.rpc(
+                        "cleanup.unifiedDryRun",
+                        args: RPCRequestEnvelope(
+                            request: UnifiedCleanupDryRunRequest(scopes: Self.scopesMeta.map(\.scope))
+                        ),
+                        at: revision
+                    )
                 } catch {
                     if store.revision == revision, !Task.isCancelled { errorMessage = error.localizedDescription }
                 }

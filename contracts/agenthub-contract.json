@@ -353,7 +353,7 @@
       "linuxRpc": "cleanup.unifiedDryRun",
       "ffiHandler": "dispatch::maintenance::cleanup_unified_dry_run",
       "dtoOwner": "cleanup",
-      "requestDto": "NoRequest",
+      "requestDto": "UnifiedCleanupDryRunRequest",
       "responseDto": "UnifiedCleanupPlan"
     },
     {
@@ -1097,6 +1097,9 @@
     },
     "UnifiedCleanupPlan": {
       "core": "UnifiedCleanupPlan"
+    },
+    "UnifiedCleanupDryRunRequest": {
+      "core": "UnifiedCleanupDryRunRequest"
     },
     "UnifiedCleanupExecuteRequest": {
       "core": "UnifiedCleanupExecuteRequest"

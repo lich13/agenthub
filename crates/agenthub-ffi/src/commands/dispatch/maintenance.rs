@@ -172,8 +172,12 @@ pub(super) async fn updates_install(
 
 pub(super) async fn cleanup_unified_dry_run(
     ctx: DispatchContext<'_>,
-    _args_json: &str,
+    args_json: &str,
 ) -> Result<String, String> {
+    let args: OptionalWrappedRequest<
+        agenthub_core::services::cleanup::UnifiedCleanupDryRunRequest,
+    > = parse_args(args_json)?;
+    let request = args.request.unwrap_or_default();
     let state = ctx.state.clone();
     encode(
         agenthub_core::read_tasks::spawn_blocking(move || {
@@ -183,7 +187,7 @@ pub(super) async fn cleanup_unified_dry_run(
             .map_err(|error| error.to_string())?;
             AgentHubUseCases::new(state.platform())
                 .cleanup()
-                .unified_dry_run(&paths)
+                .unified_dry_run(&paths, &request)
                 .map_err(|e| e.to_string())
         })
         .await

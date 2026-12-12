@@ -189,10 +189,35 @@ async fn unified_cleanup_preview_accepts_no_arguments_and_legacy_empty_request()
     let without_args = request_rpc_json(state.clone(), "cleanup.unifiedDryRun", "{}").await;
     let legacy =
         request_rpc_json(state.clone(), "cleanup.unifiedDryRun", r#"{"request":{}}"#).await;
-    let omitted = request_rpc_json(state, "cleanup.unifiedDryRun", "null").await;
+    let omitted = request_rpc_json(state.clone(), "cleanup.unifiedDryRun", "null").await;
     assert_eq!(without_args, legacy);
     assert_eq!(without_args, omitted);
-    assert_eq!(without_args["scopes"].as_array().unwrap().len(), 7);
+    // Apps before v2.1.44 send nothing and must not get a scope they cannot
+    // show: they select every deletable scope of the preview.
+    let scopes = |plan: &serde_json::Value| {
+        plan["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|scope| scope["scope"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(scopes(&without_args).len(), 6);
+    assert!(!scopes(&without_args).contains(&"pi_empty".to_owned()));
+    let named = request_rpc_json(
+        state.clone(),
+        "cleanup.unifiedDryRun",
+        r#"{"request":{"scopes":["codex_archived","codex_hidden","antigravity_archived","dsh_archived","claude_empty","grok_empty","pi_empty"]}}"#,
+    )
+    .await;
+    assert_eq!(scopes(&named).len(), 7);
+    assert!(request_rpc_status(
+        state,
+        "cleanup.unifiedDryRun",
+        r#"{"request":{"scopes":["example_scope"]}}"#,
+    )
+    .await
+    .is_err());
 }
 
 #[tokio::test]

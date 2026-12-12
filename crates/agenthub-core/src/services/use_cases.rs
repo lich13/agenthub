@@ -332,8 +332,9 @@ impl CleanupUseCases {
     pub fn unified_dry_run(
         self,
         paths: &cleanup::UnifiedCleanupPaths,
+        request: &cleanup::UnifiedCleanupDryRunRequest,
     ) -> Result<cleanup::UnifiedCleanupPlan> {
-        cleanup::dry_run_unified_with_capability(paths)
+        cleanup::dry_run_unified_with_capability(paths, request)
     }
 
     pub fn unified_execute_with_deleted_streams(

@@ -336,6 +336,13 @@ public struct UnifiedCleanupTargetSelection: Codable, Equatable, Sendable {
     public let fingerprint: String?
 }
 
+/// Names every scope the App shows. A service previews only the scopes older
+/// Apps list unless asked, because those Apps select every deletable scope
+/// they get back; services before v2.1.44 ignore the request.
+public struct UnifiedCleanupDryRunRequest: Codable, Equatable, Sendable {
+    public let scopes: [String]?
+}
+
 public struct UnifiedCleanupExecuteRequest: Codable, Equatable, Sendable {
     public let confirmed: Bool
     public let scopes: [String]

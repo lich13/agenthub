@@ -348,6 +348,10 @@
       "rust": "crates/agenthub-core/src/services/cleanup.rs#UnifiedCleanupCandidate",
       "swift": "macos/Sources/AgentHubCore/Models/SystemAndOpsModels.swift#UnifiedCleanupCandidate"
     },
+    "UnifiedCleanupDryRunRequest": {
+      "rust": "crates/agenthub-core/src/services/cleanup.rs#UnifiedCleanupDryRunRequest",
+      "swift": "macos/Sources/AgentHubCore/Models/SystemAndOpsModels.swift#UnifiedCleanupDryRunRequest"
+    },
     "UnifiedCleanupExecuteRequest": {
       "rust": "crates/agenthub-core/src/services/cleanup.rs#UnifiedCleanupExecuteRequest",
       "swift": "macos/Sources/AgentHubCore/Models/SystemAndOpsModels.swift#UnifiedCleanupExecuteRequest"
@@ -5666,6 +5670,21 @@
           "serde (rename_all = \"camelCase\")"
         ]
       },
+      "UnifiedCleanupDryRunRequest": {
+        "fields": [
+          {
+            "name": "scopes",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "Option < Vec < String > >"
+          }
+        ],
+        "kind": "struct",
+        "serde": [
+          "serde (rename_all = \"camelCase\" , deny_unknown_fields)"
+        ]
+      },
       "UnifiedCleanupExecuteRequest": {
         "fields": [
           {
@@ -9091,6 +9110,7 @@
         "SystemCapabilitiesCore": "structSystemCapabilitiesCore:Codable,Equatable,Sendable{publicvarthreadSubagents=falsepublicvarclaudeSubagents=falsepublicvarantigravitySubagents=falsepublicvarhiddenCleanupScan=falsepublicvarcodexAccountScope=falsepublicvargithubCi=falsepublicvarantigravitySessions=falsepublicvardshSessions=falsepublicvarsystemd=falsepublicvarlinuxUpdateJob=falsepublicvarpruneBackups=falsepublicvarantigravityNotifications=falsepublicvardshNotifications=falsepublicvargrokbotSessions=falsepublicvargrokbotNotifications=falsepublicvarpiSessions=falsepublicvarpiNotifications=falseenumCodingKeys:String,CodingKey{casethreadSubagents=\"thread_subagents\"caseclaudeSubagents=\"claude_subagents\"caseantigravitySubagents=\"antigravity_subagents\"casehiddenCleanupScan=\"hidden_cleanup_scan\"casecodexAccountScope=\"codex_account_scope\"casegithubCi=\"github_ci\"caseantigravitySessions=\"antigravity_sessions\"casedshSessions=\"dsh_sessions\"casesystemdcaselinuxUpdateJob=\"linux_update_job\"casepruneBackups=\"prune_backups\"caseantigravityNotifications=\"antigravity_notifications\"casedshNotifications=\"dsh_notifications\"casegrokbotSessions=\"grokbot_sessions\"casegrokbotNotifications=\"grokbot_notifications\"casepiSessions=\"pi_sessions\"casepiNotifications=\"pi_notifications\"}publicinit(){}publicinit(fromdecoder:Decoder)throws{letc=trydecoder.container(keyedBy:CodingKeys.self)threadSubagents=tryc.decodeIfPresent(Bool.self,forKey:.threadSubagents)??falseclaudeSubagents=tryc.decodeIfPresent(Bool.self,forKey:.claudeSubagents)??falseantigravitySubagents=tryc.decodeIfPresent(Bool.self,forKey:.antigravitySubagents)??falsehiddenCleanupScan=tryc.decodeIfPresent(Bool.self,forKey:.hiddenCleanupScan)??falsecodexAccountScope=tryc.decodeIfPresent(Bool.self,forKey:.codexAccountScope)??falsegithubCi=tryc.decodeIfPresent(Bool.self,forKey:.githubCi)??falseantigravitySessions=tryc.decodeIfPresent(Bool.self,forKey:.antigravitySessions)??falsedshSessions=tryc.decodeIfPresent(Bool.self,forKey:.dshSessions)??falsesystemd=tryc.decodeIfPresent(Bool.self,forKey:.systemd)??falselinuxUpdateJob=tryc.decodeIfPresent(Bool.self,forKey:.linuxUpdateJob)??falsepruneBackups=tryc.decodeIfPresent(Bool.self,forKey:.pruneBackups)??falseantigravityNotifications=tryc.decodeIfPresent(Bool.self,forKey:.antigravityNotifications)??falsedshNotifications=tryc.decodeIfPresent(Bool.self,forKey:.dshNotifications)??falsegrokbotSessions=tryc.decodeIfPresent(Bool.self,forKey:.grokbotSessions)??falsegrokbotNotifications=tryc.decodeIfPresent(Bool.self,forKey:.grokbotNotifications)??falsepiSessions=tryc.decodeIfPresent(Bool.self,forKey:.piSessions)??falsepiNotifications=tryc.decodeIfPresent(Bool.self,forKey:.piNotifications)??false}}",
         "SystemCapabilitiesResponse": "structSystemCapabilitiesResponse:Codable,Equatable,Sendable{publicvarapiVersion:IntpublicvarhostSurface:Stringpublicvarcapabilities:SystemCapabilitiesCoreenumCodingKeys:String,CodingKey{caseapiVersion=\"api_version\"casehostSurface=\"host_surface\"casecapabilities}publicstaticletdesktopSurface=\"desktop_embedded_tauri\"publicinit(apiVersion:Int=2,hostSurface:String=SystemCapabilitiesResponse.desktopSurface,capabilities:SystemCapabilitiesCore=SystemCapabilitiesCore()){self.apiVersion=apiVersionself.hostSurface=hostSurfaceself.capabilities=capabilities}}",
         "UnifiedCleanupCandidate": "structUnifiedCleanupCandidate:Codable,Equatable,Identifiable,Sendable{publicvarid:Stringpublicvartitle:StringpublicvarestimatedBytes:Int64publicvarblockedReason:String?publicvarfingerprint:String?}",
+        "UnifiedCleanupDryRunRequest": "structUnifiedCleanupDryRunRequest:Codable,Equatable,Sendable{publicletscopes:[String]?}",
         "UnifiedCleanupExecuteRequest": "structUnifiedCleanupExecuteRequest:Codable,Equatable,Sendable{publicletconfirmed:Boolpublicletscopes:[String]publiclettargets:[UnifiedCleanupTargetSelection]}",
         "UnifiedCleanupPlan": "structUnifiedCleanupPlan:Codable,Equatable,Sendable{publicvartotalCandidates:IntpublicvartotalDeletable:IntpublicvartotalEstimatedBytes:Int64publicvarscopes:[UnifiedCleanupScopePlan]}",
         "UnifiedCleanupResult": "structUnifiedCleanupResult:Codable,Equatable,Sendable{publicvardeletedCount:IntpublicvarfailedCount:IntpublicvarskippedCount:IntpublicvardeletedBytes:Int64publicvarscopes:[UnifiedCleanupScopeResult]varunsuccessfulDetails:[String]{scopes.flatMap{scopein(scope.issues+scope.residuals).map{\"\\(scope.label) · \\($0)\"}}}}",

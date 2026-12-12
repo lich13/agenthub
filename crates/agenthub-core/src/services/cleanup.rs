@@ -33,6 +33,17 @@ const ALL_UNIFIED_SCOPES: &[CleanupScope] = &[
     CleanupScope::GrokEmpty,
     CleanupScope::PiEmpty,
 ];
+/// The scopes an App before v2.1.44 lists. Such an App selects every
+/// deletable scope a preview returns, so a scope it cannot show would be
+/// deleted without the user seeing it.
+const LEGACY_UNIFIED_SCOPES: &[CleanupScope] = &[
+    CleanupScope::CodexArchived,
+    CleanupScope::CodexHidden,
+    CleanupScope::AntigravityArchived,
+    CleanupScope::DshArchived,
+    CleanupScope::ClaudeEmpty,
+    CleanupScope::GrokEmpty,
+];
 impl CleanupScope {
     fn meta(self) -> (&'static str, &'static str, &'static str) {
         match self {
@@ -117,6 +128,16 @@ pub struct UnifiedCleanupPlan {
     pub total_deletable: usize,
     pub total_estimated_bytes: u64,
     pub scopes: Vec<UnifiedCleanupScopePlan>,
+}
+
+/// Optional filter of `cleanup.unifiedDryRun`. Without `scopes` the preview
+/// keeps to the scopes Apps before v2.1.44 list; newer Apps name every scope
+/// they show. Services before v2.1.44 ignore the request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnifiedCleanupDryRunRequest {
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,10 +327,34 @@ fn dry_run_single_scope(
     out
 }
 
-pub fn dry_run_unified_with_capability(paths: &UnifiedCleanupPaths) -> Result<UnifiedCleanupPlan> {
+/// The scopes a preview covers, in their usual order: the named ones, or
+/// without names the scopes every App lists.
+fn requested_scopes(request: &UnifiedCleanupDryRunRequest) -> Result<Vec<CleanupScope>> {
+    let Some(names) = &request.scopes else {
+        return Ok(LEGACY_UNIFIED_SCOPES.to_vec());
+    };
+    for name in names {
+        anyhow::ensure!(
+            ALL_UNIFIED_SCOPES
+                .iter()
+                .any(|scope| scope.meta().0 == name),
+            "未知的清理范围：{name}"
+        );
+    }
+    Ok(ALL_UNIFIED_SCOPES
+        .iter()
+        .copied()
+        .filter(|scope| names.iter().any(|name| name == scope.meta().0))
+        .collect())
+}
+
+pub fn dry_run_unified_with_capability(
+    paths: &UnifiedCleanupPaths,
+    request: &UnifiedCleanupDryRunRequest,
+) -> Result<UnifiedCleanupPlan> {
     let mut plan = UnifiedCleanupPlan::default();
-    for scope in ALL_UNIFIED_SCOPES {
-        let item = dry_run_single_scope(paths, *scope);
+    for scope in requested_scopes(request)? {
+        let item = dry_run_single_scope(paths, scope);
         plan.total_candidates += item.candidate_count;
         plan.total_deletable += item.deletable_count;
         plan.total_estimated_bytes = plan
@@ -978,7 +1023,8 @@ mod tests {
             pi,
         };
         // Both Linux (`agy` CLI) and macOS support Antigravity archived cleanup.
-        let linux_plan = super::dry_run_unified_with_capability(&paths).unwrap();
+        let linux_plan =
+            super::dry_run_unified_with_capability(&paths, &Default::default()).unwrap();
         let ag_linux = linux_plan
             .scopes
             .iter()
@@ -987,7 +1033,7 @@ mod tests {
         assert!(ag_linux.supported);
         assert!(ag_linux.scanned);
 
-        let mac_plan = super::dry_run_unified_with_capability(&paths).unwrap();
+        let mac_plan = super::dry_run_unified_with_capability(&paths, &Default::default()).unwrap();
         assert_eq!(mac_plan.total_deletable, 2);
         let preview_targets: Vec<super::UnifiedCleanupTargetSelection> = mac_plan
             .scopes
@@ -1371,7 +1417,7 @@ fn linux_unified_cleanup_supports_archived_antigravity_cli_sessions() {
             home: tmp.join("grok"),
         },
     };
-    let plan = dry_run_unified_with_capability(&paths).unwrap();
+    let plan = dry_run_unified_with_capability(&paths, &Default::default()).unwrap();
     let ag_scope = plan
         .scopes
         .iter()
@@ -1508,7 +1554,7 @@ fn antigravity_unified_cleanup_includes_verified_orphan_subagents_and_skips_lock
             home: tmp.join("grok"),
         },
     };
-    let plan = dry_run_unified_with_capability(&paths).unwrap();
+    let plan = dry_run_unified_with_capability(&paths, &Default::default()).unwrap();
     let ag_scope = plan
         .scopes
         .iter()
@@ -1611,7 +1657,42 @@ fn pi_empty_cleanup_deletes_only_previewed_unoccupied_empty_sessions() {
         .unwrap()
         .len();
 
-    let plan = dry_run_unified_with_capability(&paths).unwrap();
+    // An App before v2.1.44 sends no request: it never sees `pi_empty`, so
+    // it cannot select and delete a scope it does not show.
+    let legacy = dry_run_unified_with_capability(&paths, &Default::default()).unwrap();
+    assert_eq!(
+        legacy
+            .scopes
+            .iter()
+            .map(|s| s.scope.as_str())
+            .collect::<Vec<_>>(),
+        [
+            SCOPE_CODEX_ARCHIVED,
+            SCOPE_CODEX_HIDDEN,
+            SCOPE_ANTIGRAVITY_ARCHIVED,
+            SCOPE_DSH_ARCHIVED,
+            SCOPE_CLAUDE_EMPTY,
+            SCOPE_GROK_EMPTY,
+        ]
+    );
+    let unknown = UnifiedCleanupDryRunRequest {
+        scopes: Some(vec![SCOPE_PI_EMPTY.into(), "example_scope".into()]),
+    };
+    assert!(dry_run_unified_with_capability(&paths, &unknown).is_err());
+    // Named scopes come back in their usual order.
+    let named = UnifiedCleanupDryRunRequest {
+        scopes: Some(vec![SCOPE_PI_EMPTY.into(), SCOPE_GROK_EMPTY.into()]),
+    };
+    assert_eq!(
+        dry_run_unified_with_capability(&paths, &named)
+            .unwrap()
+            .scopes
+            .iter()
+            .map(|s| s.scope.as_str())
+            .collect::<Vec<_>>(),
+        [SCOPE_GROK_EMPTY, SCOPE_PI_EMPTY]
+    );
+    let plan = dry_run_unified_with_capability(&paths, &named).unwrap();
     let scope = plan
         .scopes
         .iter()
