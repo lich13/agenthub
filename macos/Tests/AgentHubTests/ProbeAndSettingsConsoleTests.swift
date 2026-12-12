@@ -237,12 +237,10 @@ final class ProbeAndSettingsConsoleTests: XCTestCase {
             let busyNow = await MainActor.run { rec.store?.isBusyForSwitch ?? false }
             if command == "claude.ownershipDiagnostics" {
                 rec.ownershipBusy = busyNow
+            } else if command == "claude.hooksStatus" {
+                rec.hooksStatusBusy = busyNow
             } else if command == "claude.hooks" {
-                if argsJSON.contains("\"status\"") {
-                    rec.hooksStatusBusy = busyNow
-                } else {
-                    rec.hooksInstallBusy = busyNow
-                }
+                rec.hooksInstallBusy = busyNow
             }
             return Data("{}".utf8)
         }
@@ -251,13 +249,13 @@ final class ProbeAndSettingsConsoleTests: XCTestCase {
 
         struct EmptyResp: Decodable {}
         struct HookInner: Encodable { let action: String; let confirmed: Bool }
-        struct HookReq: Encodable { let request: HookInner }
+        struct HookReq: Encodable { let provider: String; let request: HookInner }
         let _: EmptyResp = try await store.rpc("claude.ownershipDiagnostics")
-        let _: EmptyResp = try await store.rpc("claude.hooks", args: HookReq(request: .init(action: "status", confirmed: false)))
-        let _: EmptyResp = try await store.rpc("claude.hooks", args: HookReq(request: .init(action: "install", confirmed: true)))
+        let _: EmptyResp = try await store.rpc("claude.hooksStatus", args: ["provider": .string("claude")])
+        let _: EmptyResp = try await store.rpc("claude.hooks", args: HookReq(provider: "claude", request: .init(action: "install", confirmed: true)))
 
         XCTAssertFalse(rec.ownershipBusy, "claude.ownershipDiagnostics is a read command and must not increment writes")
-        XCTAssertFalse(rec.hooksStatusBusy, "claude.hooks(action: status) is a read check and must not increment writes")
+        XCTAssertFalse(rec.hooksStatusBusy, "claude.hooksStatus is a read command and must not increment writes")
         XCTAssertTrue(rec.hooksInstallBusy, "claude.hooks(action: install) is a mutating write and must increment writes")
     }
 
@@ -659,7 +657,7 @@ final class ProbeAndSettingsConsoleTests: XCTestCase {
                 return Data(#"{"limit":10,"events":[]}"#.utf8)
             case "github.ci.status":
                 return Data(#"{"enabled":true,"refreshing":false,"monitored_repositories":["octocat/AgentHub"],"repositories":[],"runs":[]}"#.utf8)
-            case "claude.hooks", "grok.hooks", "antigravity.hooks", "pi.extensionStatus":
+            case "claude.hooksStatus", "pi.extensionStatus":
                 return Data(#"{"installed":true,"managedCount":1,"changed":false,"configPath":"~/.config/settings.json"}"#.utf8)
             case "jobs.list":
                 return Data("[]".utf8)
