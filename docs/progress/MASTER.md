@@ -4,7 +4,7 @@
 
 当前源码版本为 **2.1.44**。API 协议 2，数据库 schema 3。重新原生支持 Pi（pi coding agent 1.9.0）：活动分支阅读、分页、时间线、检索与附件，按进程与受管扩展登记判定占用后才允许的改名（追加原生 `session_info`）、删除与 `pi_empty` 空残余清理，实时态势与完成／失败／需回复／需授权四类通知，以及可在本机与 Linux 服务端安装的受管状态扩展 `agenthub-status.ts`；`cleanup.unifiedDryRun` 新增可选 `scopes`，不带参数时保持 v2.1.43 的六个范围；修补 `serde_json` 安全公告。
 
-- **v2.1.44** 本地实现、Rust／Swift 完整检查、契约与安装器测试及真实 Pi 会话只读烟测已完成；标签发布、Linux 服务部署与 Mac App 安装待推进。
+- **v2.1.44** 已发布八项资产。两台 Linux 主机的主服务与账号实例均为 `agenthub-webd 2.1.44`，状态 `active`，健康检查 `ok`，单元已带 Pi 的 `sessions`／`extensions` 可写路径。Mac App 已由 2.1.43 更新为 2.1.44 并启动；Pi 页列表与阅读、改名与删除的阻挡原因、「Pi 空残余会话」清理、Pi 扩展安装、四类通知与 Bark 实收待用户验收。[提交 500cbde](https://github.com/lich13/agenthub/commit/500cbde967dab1430a0f8d21d12388f2ab2215d8) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.44) · [Release CI](https://github.com/lich13/agenthub/actions/runs/48967548128)
 - **v2.1.43** 已发布八项资产。两台 Linux 主机的主服务与账号实例均为 `agenthub-webd 2.1.43`，状态 `active`，健康检查 `ok`，服务账号与目录属主保持升级前的普通账号；手工包装脚本与套接字转接已由正式二进制和模板实例取代。Mac App 已由 2.1.42 更新为 2.1.43 并启动；Claude 会话折叠外观与顶部警告、Bark「密钥待保存」与先保存再测试、账号实例的 App 连接及 Bark 设备实收待用户验收。[提交 51d8b5b](https://github.com/lich13/agenthub/commit/51d8b5b02fb752ad6e003c212b89369dcff769fa) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.43) · [Release CI](https://github.com/lich13/agenthub/actions/runs/47602423404)
 - **v2.1.42** 已发布八项资产。Linux 服务为 `agenthub-webd 2.1.42`，状态 `active`，健康检查 `ok`。Mac App 已由 2.1.41 更新为 2.1.42 并启动；跨平台中文路径真实会话状态、Claude `--resume` 与待处理／空闲切换、多实例 Antigravity、本机 Grok Bot 与 DSH 实时态势、`296pt` 列表顶栏、多行问答与 `1000×680` 窄窗 Probe 及长会话阅读手感待用户验收。[提交 8b35ae0](https://github.com/lich13/agenthub/commit/8b35ae03446871bbc78830a47b0cc7ac745c442c) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.42) · [Release CI](https://github.com/lich13/agenthub/actions/runs/46114161519)
 - **v2.1.41** 已发布八项资产。Linux 服务为 `agenthub-webd 2.1.41`，状态 `active`，健康检查 `ok`。Mac App 已由 2.1.40 更新为 2.1.41 并启动；Probe 文案与能力胶囊、子智能体摘要与「复制答复」提示、附件缩略图失败状态与滚回重试、工作区总览反馈列颜色、设置页分页条及长列表滚动手感待用户验收。[提交 de0ee8c](https://github.com/lich13/agenthub/commit/de0ee8c67fe1860907c73e02a551736882643e9d) · [CI 优化提交 fb9a66a](https://github.com/lich13/agenthub/commit/fb9a66ac0fb7176d632fdefd1983deab8542625f) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.41) · [Release CI](https://github.com/lich13/agenthub/actions/runs/45950183365)
@@ -37,7 +37,17 @@
 
 - **自动化验证证据**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、FFI release 构建、`swift build`（debug 与 release）、`AGENTHUB_RENDER_TESTS=1 swift test --package-path macos`（145 项）、契约与 wire 检查、`bash scripts/test-install-script.sh`、写入白名单与安装器脚本测试、`node --test scripts/test-security-audit.mjs`、`python3 scripts/privacy-check.py --git-objects` 与 `git diff --check` 通过；相依稽核按 CI 参数通过。nexus 上以本次构建只读读取 9 个真实 Pi 会话：无读取错误，列表冷读 184ms、热读 0ms，分页、时间线与检索可用。渲染后的扩展在临时 `--agent-dir` 中以 `pi --mode rpc --offline` 加载，登记文件以 0600／0700 出现并在退出时删除。
 - **审查**：`codex-ask review --base origin/main` 提出 9 项阻断与 7 项重要意见，采纳 12 项代码修正（旧 App 清理范围、同目录会话占用、会话 ID 核对、登记优先级、半行与未解析行的空会话判定、仅上下文的用户消息、分支 epoch、扫描错误计数、批量删除与缺失文件、写入白名单路径），其余 4 项经核对后按现行设计更新文档（v1／v2 只禁止改名、回复后的压缩仍视为落定、首条消息前的对话框不通知、`length` 视为失败）。
-- **未覆盖**：真实模型回合下的 `agent_start`／`agent_settled`／对话框事件与 `pi-hook` 唤醒、Bark 实收只有单元测试覆盖；Linux 专属代码由标签 CI 首次编译，两台 Linux 主机未安装 pi，服务端路径无真机端到端验证；会话首条消息之前出现的对话框不通知；未安装扩展时同目录的未确认会话不能改名、删除或清理。
+- **部署后核对**：标签 CI 完成 Linux 构建（Pi 的 Linux 专属代码首次编译）与全部门禁。两台主机的主服务与 `tan` 账号实例重启后健康检查 `ok`，生成的单元含 `-/home/<账号>/.pi/agent/sessions` 与 `extensions`，重启后无警告日志；两台主机均未安装 pi，可选路径不存在不影响启动。
+
+下表比较 v2.1.43 与 v2.1.44 对应标签 CI 生成并正式发布的同类资产：
+
+| 发布资产 | v2.1.43 字节（`51d8b5b`） | v2.1.44 字节（`500cbde`） | 变化 |
+| --- | ---: | ---: | ---: |
+| macOS ARM64 DMG（Release CI） | 16,718,761 | 17,025,657 | +306,896（+1.836%） |
+| macOS updater（Release CI） | 15,610,157 | 15,876,380 | +266,223（+1.705%） |
+| Linux x86_64 webd（Release CI） | 7,482,967 | 7,607,681 | +124,714（+1.667%） |
+
+- **未覆盖**：真实模型回合下的 `agent_start`／`agent_settled`／对话框事件与 `pi-hook` 唤醒、Bark 实收只有单元测试覆盖；两台 Linux 主机未安装 pi，服务端 Pi 路径无真机端到端验证；会话首条消息之前出现的对话框不通知；未安装扩展时同目录的未确认会话不能改名、删除或清理。
 
 ## v2.1.43 实现与验证
 
