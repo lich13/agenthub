@@ -8,6 +8,23 @@ import sys
 
 
 VERSION_NOTES: dict[str, dict[str, list[str]]] = {
+    "2.1.44": {
+        "summary": [
+            "重新原生支持 Pi：会话浏览、检索、改名、删除与空会话清理、实时态势、四类通知，以及可在本机和 Linux 服务端安装的受管状态扩展；并修补 serde_json 安全公告"
+        ],
+        "features": [
+            "新增 Pi 平台（pi coding agent 1.9.0）：读取 `~/.pi/agent/sessions`（支持 `PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR`）下的 JSONL 会话树并呈现活动分支，支持上滚分页、时间线、`⌘F` 检索、图片附件、跨平台「工作区」分组、复制恢复命令（`pi --session`）与在 Finder 中显示。改名以追加原生 `session_info` 完成，与 `pi -r` 选择器一致；改名、删除与「Pi 空残余会话」清理只在确认会话未被 pi 进程打开时可用，否则显示阻挡原因。",
+            "Pi 实时态势与通知：Probe 的「Hooks 与宿主接入」可在本机和 Linux 服务端安装受管扩展 `agenthub-status.ts`，pi 进程据此登记所开会话、运行状态与等待中的对话框；新增 Pi 通知总开关与完成、失败、需回复、需授权四类（默认关闭）。本机扩展在回合结束与对话框出现时立即唤醒推送，服务端按 Probe 轮询间隔发现；未安装扩展时仍按会话文件推断完成与失败通知。",
+        ],
+        "fixes": [
+            "升级 `serde_json` 至 1.0.157、`pin-project-lite` 至 0.2.19，修补 RUSTSEC-2026-0649、RUSTSEC-2026-0650、RUSTSEC-2026-0659 并替换已撤回版本，同时并入 Dependabot 兼容升级。",
+        ],
+        "migration": [
+            "API 协议 2、数据库 schema 3，无数据迁移。沿用已有配置、凭据、通知游标与会话数据，先升级 Linux 服务再升级 Mac App；连接未升级的服务时 Pi 页显示升级提示，旧版 App 连接新服务时统一清理预览不含 Pi 范围。",
+            "Linux 服务单元新增 `~/.pi/agent/sessions` 与 `~/.pi/agent/extensions` 可写路径；目录在服务启动时不存在的话，由服务账号建立后重启服务才能改名、删除、清理或安装扩展。",
+            "早于 schema 3 的数据库先经过 v2.0.10。",
+        ],
+    },
     "2.1.43": {
         "summary": [
             "修复 Linux 上 Claude Code 会话登记核验误报与新记录类型造成的未识别活动和折叠断裂，Bark 测试推送改为先保存再测试，并原生支持普通账号运行服务与同机多账号实例"

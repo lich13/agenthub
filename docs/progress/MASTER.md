@@ -2,8 +2,9 @@
 
 ## 当前版本
 
-当前源码版本为 **2.1.43**。API 协议 2，数据库 schema 3。修复 Linux 上 Claude Code 会话登记核验误报（`registry_unverified`／`same_cwd_unregistered`：Linux 登记的 `procStart` 是 `/proc/<pid>/stat` 启动 tick，改按平台原生形式核验），把 Claude Code 2.1.337 新增的 `session-owner`、`api-request-route`、`data-flow-records`、`derived-from` 记录归入非对话内容，其余未识别记录留在关闭的「系统活动」组内、不再切断工具分组；Bark「测试推送」先保存未保存的修改再测试，未保存的密钥显示「密钥待保存」；原生支持普通账号运行服务与同机多账号实例（安装器保留服务账号、`agenthub-webd@<账号>` 模板实例、按调用账号解析实例套接字，每个服务只读取本账号的会话）。
+当前源码版本为 **2.1.44**。API 协议 2，数据库 schema 3。重新原生支持 Pi（pi coding agent 1.9.0）：活动分支阅读、分页、时间线、检索与附件，按进程与受管扩展登记判定占用后才允许的改名（追加原生 `session_info`）、删除与 `pi_empty` 空残余清理，实时态势与完成／失败／需回复／需授权四类通知，以及可在本机与 Linux 服务端安装的受管状态扩展 `agenthub-status.ts`；`cleanup.unifiedDryRun` 新增可选 `scopes`，不带参数时保持 v2.1.43 的六个范围；修补 `serde_json` 安全公告。
 
+- **v2.1.44** 本地实现、Rust／Swift 完整检查、契约与安装器测试及真实 Pi 会话只读烟测已完成；标签发布、Linux 服务部署与 Mac App 安装待推进。
 - **v2.1.43** 已发布八项资产。两台 Linux 主机的主服务与账号实例均为 `agenthub-webd 2.1.43`，状态 `active`，健康检查 `ok`，服务账号与目录属主保持升级前的普通账号；手工包装脚本与套接字转接已由正式二进制和模板实例取代。Mac App 已由 2.1.42 更新为 2.1.43 并启动；Claude 会话折叠外观与顶部警告、Bark「密钥待保存」与先保存再测试、账号实例的 App 连接及 Bark 设备实收待用户验收。[提交 51d8b5b](https://github.com/lich13/agenthub/commit/51d8b5b02fb752ad6e003c212b89369dcff769fa) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.43) · [Release CI](https://github.com/lich13/agenthub/actions/runs/47602423404)
 - **v2.1.42** 已发布八项资产。Linux 服务为 `agenthub-webd 2.1.42`，状态 `active`，健康检查 `ok`。Mac App 已由 2.1.41 更新为 2.1.42 并启动；跨平台中文路径真实会话状态、Claude `--resume` 与待处理／空闲切换、多实例 Antigravity、本机 Grok Bot 与 DSH 实时态势、`296pt` 列表顶栏、多行问答与 `1000×680` 窄窗 Probe 及长会话阅读手感待用户验收。[提交 8b35ae0](https://github.com/lich13/agenthub/commit/8b35ae03446871bbc78830a47b0cc7ac745c442c) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.42) · [Release CI](https://github.com/lich13/agenthub/actions/runs/46114161519)
 - **v2.1.41** 已发布八项资产。Linux 服务为 `agenthub-webd 2.1.41`，状态 `active`，健康检查 `ok`。Mac App 已由 2.1.40 更新为 2.1.41 并启动；Probe 文案与能力胶囊、子智能体摘要与「复制答复」提示、附件缩略图失败状态与滚回重试、工作区总览反馈列颜色、设置页分页条及长列表滚动手感待用户验收。[提交 de0ee8c](https://github.com/lich13/agenthub/commit/de0ee8c67fe1860907c73e02a551736882643e9d) · [CI 优化提交 fb9a66a](https://github.com/lich13/agenthub/commit/fb9a66ac0fb7176d632fdefd1983deab8542625f) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.41) · [Release CI](https://github.com/lich13/agenthub/actions/runs/45950183365)
@@ -25,6 +26,18 @@
 
 - **v2.1.31** 已发布八项资产。Linux 服务为 `agenthub-webd 2.1.31`，状态 `active`，健康检查 `ok`。Mac App 已由 2.1.30 原地更新并启动。[提交 a1401a7](https://github.com/lich13/agenthub/commit/a1401a7d29163b8838c23d90e8a398eb25227bd6) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.31) · [Release CI](https://github.com/lich13/agenthub/actions/runs/44788221382)
 - **v2.1.30** 已发布八项资产，具备两种密文格式的读取能力，继续写旧格式。Linux 服务在该版部署后状态为 `active`，健康检查 `ok`。Mac App 已由 2.1.29 原地更新并启动。[提交 3fb2cdf](https://github.com/lich13/agenthub/commit/3fb2cdf361a5f62198bfd168bcd13132c4c57aec) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.30) · [Release CI](https://github.com/lich13/agenthub/actions/runs/44777552143)
+
+## v2.1.44 实现与验证
+
+1. **Pi 读取与呈现（`pi/sessions.rs`）**：重新原生支持 pi coding agent 1.9.0。按 `PI_CODING_AGENT_SESSION_DIR` → `PI_CODING_AGENT_DIR/sessions` → `~/.pi/agent/sessions` 发现 JSONL 会话树，叶取最后一条记录沿 `parentId` 回溯，只呈现活动分支；v1／v2 在内存中升级，事件 ID 以原生记录 ID（v1 用行号）为底保持稳定。摘要与活动分支按文件身份缓存并纳入空闲淘汰，详情沿用共享分页、时间线与 revision，`history.epoch` 含 inode 与活动路径的分叉点，换分支或文件被替换时 App 整批重载。检索、附件、工作区分组与存储大小与其他 Provider 一致；阅读不套用 `context_edit`。
+2. **占用判定与管理（`pi/activity.rs`）**：抽出 Claude 的原生进程采集为共用函数（Claude 行为不变），Pi 按 `pi`／`pi-rpc` 进程、受管扩展的状态登记与会话写入时间判定「已打开／不明／未打开」：登记的会话 ID 须与文件头一致，同目录唯一未登记进程只认领它启动后唯一写过的会话，其余同目录会话为不明。改名（追加原生 `session_info`，与 `pi -r` 一致，仅 v3）、删除与 `pi_empty` 空残余清理只在「未打开」时执行，执行前重新判定；批量删除共用 1 秒内的目录快照，已不存在的文件视为完成。
+3. **实时态势、通知与受管扩展（`pi/notifications.rs`、`pi/extension.rs`、`pi/agenthub-status.ts`）**：扩展登记 pi 进程所开会话、运行状态、`agent_settled` 时的叶与等待中的对话框，本机在回合落定与对话框出现时以 `agenthub-webd pi-hook` 唤醒推送；Linux 服务按 Probe 轮询发现。完成／失败绑定落定时的叶，无登记时按静止时间（`stop` 15 秒，`length`／`error` 75 秒）或进程已退出推断；需回复／需授权来自登记的对话框（`confirm` 为授权）。读取失败、部分读取或扫描中被替换的会话计为扫描错误，保留游标并让复核等待。`pi.extension` 可在本机与 Linux 服务端安装／移除，内容与路径固定、需确认，拒绝符号链接与非受管同名文件；服务启动时自动升级未被改过的旧版扩展。
+4. **macOS App**：新增 Pi 工作区、品牌色与 π 图标，收敛按 Provider 分派的 RPC 前缀与归档能力判断；会话菜单提供改名、复制 ID／路径／恢复命令（`pi --session`）、在 Finder 中显示与永久删除，阻挡时显示服务端原因；Probe 新增 Pi 通知总开关与四类开关（可缺省解码，连接旧服务不失败）及 Pi 扩展接入行；设置页统一清理新增「Pi 空残余会话」。
+5. **部署与兼容**：两个 systemd 单元只开放 `~/.pi/agent/sessions` 与 `~/.pi/agent/extensions`，写入白名单脚本支持 `PI_CODING_AGENT_DIR`／`PI_CODING_AGENT_SESSION_DIR`。`cleanup.unifiedDryRun` 接受可选 `scopes`：不带参数时只回传 v2.1.43 的六个范围，避免先升级服务时旧 App 自动提交看不到的 `pi_empty`；新 App 明确请求七个范围。并入 Dependabot 兼容升级，`serde_json` 升至 1.0.157、`pin-project-lite` 升至 0.2.19，修补 RUSTSEC-2026-0649／0650／0659。
+
+- **自动化验证证据**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、FFI release 构建、`swift build`（debug 与 release）、`AGENTHUB_RENDER_TESTS=1 swift test --package-path macos`（145 项）、契约与 wire 检查、`bash scripts/test-install-script.sh`、写入白名单与安装器脚本测试、`node --test scripts/test-security-audit.mjs`、`python3 scripts/privacy-check.py --git-objects` 与 `git diff --check` 通过；相依稽核按 CI 参数通过。nexus 上以本次构建只读读取 9 个真实 Pi 会话：无读取错误，列表冷读 184ms、热读 0ms，分页、时间线与检索可用。渲染后的扩展在临时 `--agent-dir` 中以 `pi --mode rpc --offline` 加载，登记文件以 0600／0700 出现并在退出时删除。
+- **审查**：`codex-ask review --base origin/main` 提出 9 项阻断与 7 项重要意见，采纳 12 项代码修正（旧 App 清理范围、同目录会话占用、会话 ID 核对、登记优先级、半行与未解析行的空会话判定、仅上下文的用户消息、分支 epoch、扫描错误计数、批量删除与缺失文件、写入白名单路径），其余 4 项经核对后按现行设计更新文档（v1／v2 只禁止改名、回复后的压缩仍视为落定、首条消息前的对话框不通知、`length` 视为失败）。
+- **未覆盖**：真实模型回合下的 `agent_start`／`agent_settled`／对话框事件与 `pi-hook` 唤醒、Bark 实收只有单元测试覆盖；Linux 专属代码由标签 CI 首次编译，两台 Linux 主机未安装 pi，服务端路径无真机端到端验证；会话首条消息之前出现的对话框不通知；未安装扩展时同目录的未确认会话不能改名、删除或清理。
 
 ## v2.1.43 实现与验证
 
