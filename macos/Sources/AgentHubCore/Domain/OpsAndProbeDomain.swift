@@ -160,6 +160,11 @@ extension ClaudeHooksStatus {
         blockedReason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
+    /// The service refuses removal under the same `blockedReason` as install; disableAllHooks alone still allows it.
+    var canRemove: Bool {
+        !installBlocked && (installed || managedCount > 0)
+    }
+
     /// Status chip that replaces 已安装/未安装: a refused write outranks Hooks switched off by Claude Code.
     var attentionLabel: String? {
         if installBlocked { return "无法写入" }

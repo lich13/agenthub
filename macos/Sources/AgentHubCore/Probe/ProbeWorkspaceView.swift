@@ -919,7 +919,7 @@ struct ProbeWorkspaceView: View {
                 stateChip: providerHookStateChip(st),
                 countChip: "\(count) 条托管",
                 canInstall: st?.installBlocked != true,
-                canRemove: installed || count > 0,
+                canRemove: st?.canRemove ?? false,
                 path: path,
                 hookErr: hookErr,
                 notes: st?.attentionNotes ?? [],

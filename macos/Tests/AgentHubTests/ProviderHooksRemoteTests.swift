@@ -132,6 +132,36 @@ final class ProviderHooksRemoteTests: XCTestCase {
         XCTAssertTrue(blank.attentionNotes.isEmpty)
     }
 
+    func testBlockedReasonDisablesRemoveWhileDisableAllHooksStillAllowsIt() throws {
+        let decoder = JSONDecoder()
+        func decode(_ raw: String) throws -> ClaudeHooksStatus {
+            try decoder.decode(ClaudeHooksStatus.self, from: Data(raw.utf8))
+        }
+        let path = "/home/example/.claude/settings.json"
+        let reason = "/home/example/.claude/settings.json 不属于服务账号，未作修改"
+
+        // The service bails on install and remove alike while blockedReason is set, managed entries or not
+        let blockedInstalled = try decode(HooksFixture.status(installed: true, path: path, extra: #","blockedReason":"\#(reason)""#))
+        XCTAssertTrue(blockedInstalled.installBlocked)
+        XCTAssertFalse(blockedInstalled.canRemove, "a refused write disables 移除 Hook too")
+        let blockedStale = try decode(#"{"installed":false,"managedCount":2,"changed":false,"configPath":"\#(path)","blockedReason":"\#(reason)"}"#)
+        XCTAssertFalse(blockedStale.canRemove, "leftover managed entries cannot be removed while the write is refused")
+        let blockedAndDisabled = try decode(HooksFixture.status(installed: false, path: path, extra: #","disabled":true,"blockedReason":"\#(reason)""#))
+        XCTAssertFalse(blockedAndDisabled.canRemove)
+
+        // disableAllHooks alone keeps both writes allowed, so its managed entries can still be removed
+        let disabled = try decode(#"{"installed":false,"managedCount":4,"changed":false,"configPath":"\#(path)","disabled":true}"#)
+        XCTAssertFalse(disabled.installBlocked)
+        XCTAssertTrue(disabled.canRemove)
+
+        let installed = try decode(HooksFixture.status(installed: true, path: path))
+        XCTAssertTrue(installed.canRemove)
+        let blank = try decode(HooksFixture.status(installed: true, path: path, extra: #","blockedReason":"  ""#))
+        XCTAssertTrue(blank.canRemove, "a blank reason blocks nothing")
+        let absent = try decode(HooksFixture.status(installed: false, path: path))
+        XCTAssertFalse(absent.canRemove, "nothing managed, nothing to remove")
+    }
+
     // MARK: - 3. A current remote reads and writes Hooks on the remote through claude.hooksStatus / claude.hooks
 
     @MainActor
