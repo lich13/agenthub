@@ -10,7 +10,7 @@
 //! Dialogs come only from registrations: Pi writes nothing to the session
 //! file while an extension waits for the user.
 use super::{
-    activity::{Occupancy, RegisteredPrompt, Registration, SessionActivity},
+    activity::{self, Occupancy, RegisteredPrompt, Registration, SessionActivity},
     sessions::{self, BranchEntry, BranchState, NotificationSource, Role, StopReason},
     PiPaths,
 };
@@ -53,6 +53,15 @@ pub fn scan_selected(paths: &PiPaths, selected: Option<&str>) -> Result<NativeSc
     scan_matching(paths, true, |source| {
         selected.is_none_or(|id| id == source.id)
     })
+}
+
+/// Whether a Pi run could end, or a dialog open, without waking the monitor:
+/// a `pi` process runs without a live registration, a live registration comes
+/// from an extension that does not wake it, or the process list is
+/// unavailable. Reads only the process table and the registration files, no
+/// session, so the monitor asks before every reconciliation scan it skips.
+pub fn wake_gaps(paths: &PiPaths) -> bool {
+    activity::Snapshot::capture(paths).wake_gaps()
 }
 
 /// The session the extension's wake-up names. A live registration locates

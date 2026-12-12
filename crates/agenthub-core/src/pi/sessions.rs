@@ -1395,7 +1395,13 @@ pub(crate) fn notification_sources(
     fresh: bool,
 ) -> Result<(Vec<NotificationSource>, usize, bool)> {
     let Some(catalog) = Catalog::read(paths, fresh)? else {
-        return Ok((Vec::new(), 0, false));
+        // A running `pi` process creates the root with its first session.
+        let snapshot = if fresh {
+            activity::Snapshot::capture(paths)
+        } else {
+            activity::Snapshot::capture_readonly(paths)
+        };
+        return Ok((Vec::new(), 0, snapshot.wake_gaps()));
     };
     let sources = catalog
         .sessions

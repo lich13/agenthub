@@ -804,3 +804,40 @@ fn pi_runs_that_cannot_wake_the_monitor_ask_for_follow_up_scans() {
     test_processes(None);
     assert!(f.scan().needs_followup, "the process list is unavailable");
 }
+
+#[test]
+fn monitor_checks_wake_gaps_without_reading_any_session() {
+    let mut f = Fixture::new();
+    f.push([user("u1", None, now_ms() - 5_000)]);
+    crate::pi::sessions::LOADED.with(|loaded| loaded.borrow_mut().clear());
+    assert!(!wake_gaps(&f.paths), "no Pi process runs");
+    // A pi process started after the last scan, without the extension.
+    f.unregistered_process();
+    assert!(wake_gaps(&f.paths));
+    // A registration written by an extension without a wake-up command.
+    f.register(json!({}));
+    assert!(wake_gaps(&f.paths));
+    f.register(json!({"wake": true}));
+    assert!(!wake_gaps(&f.paths));
+    test_processes(None);
+    assert!(wake_gaps(&f.paths), "the process list is unavailable");
+    assert!(crate::pi::sessions::LOADED
+        .with(|loaded| loaded.take())
+        .is_empty());
+}
+
+#[test]
+fn missing_session_root_still_reports_pi_runs_that_cannot_wake_the_monitor() {
+    let f = Fixture::new();
+    fs::remove_dir_all(&f.paths.sessions).unwrap();
+    assert!(!f.scan().needs_followup, "no Pi process runs");
+    // The process creates the root with its first session.
+    f.unregistered_process();
+    let scan = f.scan();
+    assert!(scan.streams.is_empty());
+    assert!(scan.needs_followup);
+    f.register(json!({}));
+    assert!(f.scan().needs_followup);
+    f.register(json!({"wake": true}));
+    assert!(!f.scan().needs_followup);
+}
