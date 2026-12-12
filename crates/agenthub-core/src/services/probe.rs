@@ -211,6 +211,8 @@ struct LiveProviderSessionsCacheKey {
     ag_cli_home: Option<std::path::PathBuf>,
     dsh_home: Option<std::path::PathBuf>,
     grokbot_persistence: Option<std::path::PathBuf>,
+    pi_sessions: Option<std::path::PathBuf>,
+    pi_status: Option<std::path::PathBuf>,
     per_bucket_limit: usize,
 }
 
@@ -220,6 +222,7 @@ struct ResolvedLiveProviderPaths {
     ag: Option<crate::antigravity::sessions::AntigravityPaths>,
     dsh: Option<crate::dsh::DshPaths>,
     grokbot: Option<crate::grokbot::GrokBotPaths>,
+    pi: Option<crate::pi::PiPaths>,
 }
 
 impl ResolvedLiveProviderPaths {
@@ -233,6 +236,7 @@ impl ResolvedLiveProviderPaths {
                 == crate::platform::PlatformKind::Macos)
                 .then(|| crate::grokbot::GrokBotPaths::default_for_user().ok())
                 .flatten(),
+            pi: crate::pi::PiPaths::default_for_user().ok(),
         }
     }
 
@@ -256,6 +260,7 @@ impl ResolvedLiveProviderPaths {
                     persistence: root
                         .join("Library/Application Support/Grok Bot/sand-client-persistence"),
                 }),
+            pi: Some(crate::pi::PiPaths::at(root.join(".pi/agent"))),
         }
     }
 
@@ -272,6 +277,8 @@ impl ResolvedLiveProviderPaths {
             ag_cli_home: self.ag.as_ref().and_then(|p| p.cli_home.clone()),
             dsh_home: self.dsh.as_ref().map(|p| p.home.clone()),
             grokbot_persistence: self.grokbot.as_ref().map(|p| p.persistence.clone()),
+            pi_sessions: self.pi.as_ref().map(|p| p.sessions.clone()),
+            pi_status: self.pi.as_ref().map(|p| p.status_dir.clone()),
             per_bucket_limit,
         }
     }
@@ -550,6 +557,60 @@ fn aggregate_active_sessions_with_paths(
                     if let Some(bucket) = bucket {
                         sessions.push(live_session(
                             "dsh",
+                            item.id,
+                            item.session_key,
+                            item.title,
+                            bucket,
+                            item.updated_at,
+                            Some(item.cwd),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(pi_paths) = &resolved.pi {
+        if pi_paths.sessions.is_dir() {
+            if let Ok(items) =
+                crate::pi::sessions::list_sessions_without_storage(pi_paths, &list_req)
+            {
+                // Only idle sessions need their tail read; the list already
+                // reports runs, open dialogs, and failed tails.
+                let candidates: std::collections::HashSet<&str> = items
+                    .iter()
+                    .filter(|item| {
+                        !matches!(item.status.as_str(), "running" | "waiting" | "failed")
+                            && item.read_error.is_none()
+                            && is_updated_within_fresh_window(&item.updated_at, now_ms)
+                    })
+                    .map(|item| item.session_key.as_str())
+                    .collect();
+                let stream_buckets = if candidates.is_empty() {
+                    std::collections::HashMap::new()
+                } else {
+                    crate::pi::notifications::scan_keys(pi_paths, &candidates)
+                        .map(|scan| stream_live_buckets(&scan.streams, now_ms))
+                        .unwrap_or_default()
+                };
+                for item in items {
+                    let fresh = is_updated_within_fresh_window(&item.updated_at, now_ms);
+                    let bucket = if item.status == "running" {
+                        Some("running")
+                    } else if item.status == "waiting" {
+                        Some("reply_needed")
+                    } else if item.status == "failed" && fresh {
+                        Some("recoverable")
+                    } else if let Some(&b) = stream_buckets.get(&item.id) {
+                        Some(b)
+                    } else if item.read_error.is_some() {
+                        Some("recoverable")
+                    } else {
+                        None
+                    };
+                    if let Some(bucket) = bucket {
+                        sessions.push(live_session(
+                            "pi",
                             item.id,
                             item.session_key,
                             item.title,
@@ -1436,6 +1497,31 @@ mod tests {
         )
         .unwrap();
 
+        // Pi: a failed tail is listed as failed, and a reply cut off at its
+        // length limit only shows as a failure through the notification scan.
+        let pi_project = root.join(".pi/agent/sessions/--Users-example-project--");
+        std::fs::create_dir_all(&pi_project).unwrap();
+        let pi_iso = jiff::Timestamp::from_millisecond(now_ms)
+            .unwrap()
+            .to_string();
+        for (id, stop) in [("pi-failed", "error"), ("pi-length", "length")] {
+            let lines = [
+                serde_json::json!({"type": "session", "version": 3, "id": id, "timestamp": pi_iso, "cwd": "/Users/example/project"}),
+                serde_json::json!({"type": "message", "id": "u1", "parentId": null, "timestamp": pi_iso,
+                    "message": {"role": "user", "content": "Fixture request", "timestamp": now_ms - 1_000}}),
+                serde_json::json!({"type": "message", "id": "a1", "parentId": "u1", "timestamp": pi_iso,
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "partial"}], "stopReason": stop, "timestamp": now_ms}}),
+            ];
+            std::fs::write(
+                pi_project.join(format!("2026-01-01T00-00-00-000Z_{id}.jsonl")),
+                lines
+                    .iter()
+                    .map(|line| format!("{line}\n"))
+                    .collect::<String>(),
+            )
+            .unwrap();
+        }
+
         let mut config = Config::current_defaults().unwrap();
         config.codex.home = codex_home;
         config.paths.db_path = root.join("panel.sqlite");
@@ -1454,6 +1540,15 @@ mod tests {
             "expected grok reply_needed in active_sessions, got {:?}",
             agg.active_sessions
         );
+        for id in ["pi-failed", "pi-length"] {
+            assert!(
+                agg.active_sessions
+                    .iter()
+                    .any(|s| s.provider == "pi" && s.id == id && s.bucket == "recoverable"),
+                "expected Pi {id} recoverable in active_sessions, got {:?}",
+                agg.active_sessions
+            );
+        }
 
         // Production path resolution must reuse each Provider's own default_for_user()
         // rather than deriving .claude / .grok / .dsh / Grok Bot from custom codex.home.
@@ -1466,6 +1561,13 @@ mod tests {
                 .ok()
                 .as_ref()
                 .map(|p| &p.home)
+        );
+        assert_eq!(
+            prod_resolved.pi.as_ref().map(|p| &p.sessions),
+            crate::pi::PiPaths::default_for_user()
+                .ok()
+                .as_ref()
+                .map(|p| &p.sessions)
         );
         assert_eq!(
             prod_resolved.grok.as_ref().map(|p| &p.home),
