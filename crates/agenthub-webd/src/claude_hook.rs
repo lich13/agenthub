@@ -58,7 +58,10 @@ fn permission_request(value: &Value) -> Option<String> {
                 .unwrap_or("计划已完成，等待确认")
                 .to_owned(),
         ),
-        "AskUserQuestion" => Some(claude::question_body(input)),
+        // Without readable questions the permission notification still reports it.
+        "AskUserQuestion" => {
+            Some(claude::question_body(input)).filter(|body| !body.trim().is_empty())
+        }
         _ => None,
     }
 }
@@ -279,10 +282,15 @@ mod tests {
         .unwrap();
         assert_eq!(question.kind, "reply_needed");
         assert!(question.body.contains("Which fixture option?") && question.body.contains("One"));
-        for tool in ["Bash", "Edit", ""] {
-            assert!(parse(&request(tool, serde_json::json!({})))
-                .unwrap()
-                .is_none());
+        // Other tools, and a question payload without questions, keep the
+        // permission notification instead.
+        for (tool, input) in [
+            ("Bash", serde_json::json!({})),
+            ("Edit", serde_json::json!({})),
+            ("", serde_json::json!({})),
+            ("AskUserQuestion", serde_json::json!({"questions":[]})),
+        ] {
+            assert!(parse(&request(tool, input)).unwrap().is_none(), "{tool}");
         }
         // Grok runs Claude's hooks in its compatibility mode; a transcript
         // outside Claude's projects is refused, and the CLI still exits 0.
