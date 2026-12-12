@@ -24,7 +24,7 @@ v2.1.28 将 macOS 桌面端全面重构为原生 Swift 6（SwiftUI + AppKit）�
 
 - **统一阅读与检索**：浏览 Codex、Claude Code、Grok Build、Grok Bot、Antigravity、DeepSeek Harness 与 Pi；`⌘F` 搜索当前线程或当前 Provider，支持历史分页与原生消息定位。达到 200 条结果后停止后续读取，当前线程不受最近列表数量限制。
 - **Grok Bot 近期缓存**：本机独立入口只读当前账户的 `.blob`／`.kblob`；复制实际存在的线程缓存路径，未缓存线程仍保留列表项并禁用路径动作。不提供改名、归档、删除或发送，也不承诺完整云端历史。
-- **Pi 会话与受管扩展**：读取 `~/.pi/agent/sessions`（可由 `PI_CODING_AGENT_SESSION_DIR` 或 `PI_CODING_AGENT_DIR` 改位置；`settings.json` 的 `sessionDir` 与 `--session-dir` 指向的目录不会被发现）的 JSONL 会话树，呈现当前活动分支的原始历史，支持分页、搜索、时间线与用户消息图片；同一文件的其他分支不可浏览，v1／v2 旧格式只读。改名追加 pi 原生的 `session_info` 记录，与 pi 自身的改名一致。改名、删除与「Pi 空残余会话」清理只在确认该会话未被任何 pi 进程打开时可用，不提供归档。在 Probe 为本机或远程机器安装受管扩展 `extensions/agenthub-status.ts` 后，可获得准确的运行状态以及需要回复／需要授权通知；未安装时只有按文件静止推断的完成／失败通知，且同一目录有 pi 运行时，未能确认的会话不能改名或删除。AgentHub 只读写 `sessions` 与 `extensions` 两个目录，不接触 pi 的凭据文件。
+- **Pi 会话与受管扩展**：读取 `~/.pi/agent/sessions`（可由 `PI_CODING_AGENT_SESSION_DIR` 或 `PI_CODING_AGENT_DIR` 改位置；`settings.json` 的 `sessionDir` 与 `--session-dir` 指向的目录不会被发现）的 JSONL 会话树，呈现当前活动分支的原始历史，支持分页、搜索、时间线与用户消息图片；同一文件的其他分支不可浏览，v1／v2 旧格式不能改名（删除与清理不受格式限制）。改名追加 pi 原生的 `session_info` 记录，与 pi 自身的改名一致。改名、删除与「Pi 空残余会话」清理只在确认该会话未被任何 pi 进程打开时可用，不提供归档。在 Probe 为本机或远程机器安装受管扩展 `extensions/agenthub-status.ts` 后，可获得准确的运行状态以及需要回复／需要授权通知；未安装时只有按文件静止推断的完成／失败通知，且同一目录有 pi 运行时，未能确认的会话不能改名或删除。AgentHub 只读写 `sessions` 与 `extensions` 两个目录，不接触 pi 的凭据文件。
 - **无框流式排版与过程折叠**：保持文本与工具调用的原始时序；同一回合内连续的思考、过渡说明与命令／工具执行自动收敛为单行轻量披露块（`<details>`），最终答复独立清晰展示；`AGENTS.md`、环境与自动上下文默认合并为单行“上下文”入口，搜索命中时自动展开对应折叠块并保留用户手动展开状态。
 - **最优交接路径与一键定位**：六大平台统一提供复制线程 ID、复制最优交接文件路径（Codex 明文／归档／`.jsonl.zst` rollout、Claude 主 JSONL、Grok `chat_history.jsonl` 优先、Antigravity 纯文本转录优先、DSH 明文／`.zstd` 日志、Pi 会话 JSONL）、本机 `在 Finder 中显示`（`⌘⇧R`）、复制助手纯净 Markdown 回复，以及 Codex／Grok Plan Markdown 导出。
 - **访达风格多选与底部归档抽屉**：六大平台共用 `⌘` 单击切换、`Shift` 连续区间追加、`⌘A` 全选、`Escape` 清空、`⌘⌫` 批量删除及右键上下文菜单；双击或按 `F2` 行内改名。Codex、Antigravity 与 DSH 在列表底部提供按需加载的可折叠「已归档」抽屉，支持单条或批量归档、恢复与包含已核验子代理闭包的永久删除。
@@ -65,7 +65,7 @@ Bark 通知统一采用 `Provider｜状态｜线程标题` 格式（状态涵盖
   - **Claude Code**：管理 `~/.claude/settings.json` 的 `Stop`、`Notification`、`StopFailure` Hooks；
   - **Grok Build**：管理 `~/.grok/hooks/agenthub.json`，将完成、失败与待回复延迟从 15 秒轮询降至 `<1 秒` 实时回调，同时保留 15 秒轮询兜底；
   - **Antigravity**：管理 `~/.gemini/config/hooks.json` 中 `"agenthub"` 命名空间的 `Stop` Hook（立即返回 `{"decision":"allow"}` 不阻塞 IDE），实现回合结束瞬间实时推送，并与 15 秒原生 Language Server 轮询共享去重；
-  - **Pi**：管理受管扩展 `~/.pi/agent/extensions/agenthub-status.ts`（内容与路径固定，本机与远端 Linux 均可在 Probe 安装／移除），由它登记运行状态与未结束的提问／授权对话框；完成／失败绑定 pi 的最终空闲事件 `agent_settled`，不把自动重试前的中间结束当作终态。本机在该事件与对话框出现时即时唤醒一次扫描，远端由轮询读取登记，两次轮询之间开启又关闭的对话框不通知；
+  - **Pi**：管理受管扩展 `~/.pi/agent/extensions/agenthub-status.ts`（内容与路径固定，本机与远端 Linux 均可在 Probe 安装／移除），由它登记运行状态与未结束的提问／授权对话框；完成／失败绑定 pi 的最终空闲事件 `agent_settled`，不把自动重试前的中间结束当作终态。本机在该事件与对话框出现时即时唤醒一次扫描，远端由轮询读取登记，两次轮询之间开启又关闭的对话框不通知，新会话发出第一条消息前弹出的对话框也不通知；
   - **DeepSeek Harness**：直接通过原生 `session.lock` 与 `.zstd`／v4 JSONL 增量流及 `turn/end` 精确结算，无需外部 Hook 文件即可零侵入实时监测。
 - **安全校验与有限重试**：Bark 仅允许 HTTPS 服务或 HTTP 本机回环地址；临时网络故障按既有退避策略有限重试，升级和重启保留已有队列与未确认分段。首次启用或重新启用建立基线，不补发此前历史通知。
 - **正文与去重保留**：待发正文加密保存，终态清除正文副本；保留期清理仍保护当前游标需要的去重身份，避免旧完成事件重新发送。桌面端首次运行生成独立密钥，已有配置或密钥异常会明确报错并保留数据。
