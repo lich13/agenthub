@@ -11,6 +11,7 @@ pub const SCOPE_ANTIGRAVITY_ARCHIVED: &str = "antigravity_archived";
 pub const SCOPE_DSH_ARCHIVED: &str = "dsh_archived";
 pub const SCOPE_CLAUDE_EMPTY: &str = "claude_empty";
 pub const SCOPE_GROK_EMPTY: &str = "grok_empty";
+pub const SCOPE_PI_EMPTY: &str = "pi_empty";
 
 #[derive(Clone, Copy)]
 enum CleanupScope {
@@ -20,6 +21,7 @@ enum CleanupScope {
     DshArchived,
     ClaudeEmpty,
     GrokEmpty,
+    PiEmpty,
 }
 
 const ALL_UNIFIED_SCOPES: &[CleanupScope] = &[
@@ -29,6 +31,7 @@ const ALL_UNIFIED_SCOPES: &[CleanupScope] = &[
     CleanupScope::DshArchived,
     CleanupScope::ClaudeEmpty,
     CleanupScope::GrokEmpty,
+    CleanupScope::PiEmpty,
 ];
 impl CleanupScope {
     fn meta(self) -> (&'static str, &'static str, &'static str) {
@@ -43,6 +46,7 @@ impl CleanupScope {
             Self::DshArchived => (SCOPE_DSH_ARCHIVED, "dsh", "DeepSeek Harness 已归档线程"),
             Self::ClaudeEmpty => (SCOPE_CLAUDE_EMPTY, "claude", "Claude Code 空残余会话"),
             Self::GrokEmpty => (SCOPE_GROK_EMPTY, "grok", "Grok Build 空残余会话"),
+            Self::PiEmpty => (SCOPE_PI_EMPTY, "pi", "Pi 空残余会话"),
         }
     }
 }
@@ -54,6 +58,7 @@ pub struct UnifiedCleanupPaths {
     pub dsh: crate::dsh::DshPaths,
     pub claude: crate::claude::ClaudePaths,
     pub grok: crate::grok::GrokPaths,
+    pub pi: crate::pi::PiPaths,
 }
 
 impl UnifiedCleanupPaths {
@@ -64,6 +69,7 @@ impl UnifiedCleanupPaths {
             dsh: crate::dsh::DshPaths::default_for_user()?,
             claude: crate::claude::ClaudePaths::default_for_user()?,
             grok: crate::grok::GrokPaths::default_for_user()?,
+            pi: crate::pi::PiPaths::default_for_user()?,
         })
     }
 }
@@ -280,6 +286,22 @@ fn dry_run_single_scope(
             }
             Err(err) => out.issues.push(err.to_string()),
         },
+        CleanupScope::PiEmpty => match crate::pi::sessions::find_empty_inactive_sessions(&paths.pi)
+        {
+            Ok(items) => {
+                for (summary, fp, bytes) in items {
+                    push_candidate(
+                        &mut out,
+                        summary.session_key,
+                        summary.title,
+                        bytes,
+                        Some(fp),
+                        None,
+                    );
+                }
+            }
+            Err(err) => out.issues.push(err.to_string()),
+        },
     }
     out
 }
@@ -318,6 +340,12 @@ fn validate_unified_target_id(scope: &str, id: &str) -> Result<()> {
                     && id.len() == 71
                     && id[7..].bytes().all(|c| c.is_ascii_hexdigit()),
                 "Claude 清理目标键格式非法: {id}"
+            );
+        }
+        SCOPE_PI_EMPTY => {
+            anyhow::ensure!(
+                crate::pi::validate_session_key(id).is_ok(),
+                "Pi 清理目标键格式非法: {id}"
             );
         }
         SCOPE_ANTIGRAVITY_ARCHIVED => {
@@ -643,6 +671,52 @@ fn execute_grok_empty_scope(
     Ok(())
 }
 
+fn execute_pi_empty_scope(
+    paths: &crate::pi::PiPaths,
+    targets: Vec<UnifiedCleanupTargetSelection>,
+    scope: &mut UnifiedCleanupScopeResult,
+    deleted_ids: &mut Vec<String>,
+) -> Result<()> {
+    let allowed = crate::pi::sessions::find_empty_inactive_sessions(paths)?
+        .into_iter()
+        .map(|(s, fp, _)| (s.session_key, fp))
+        .collect();
+    let targets = empty_scope_targets(
+        targets,
+        &allowed,
+        |key| crate::pi::sessions::empty_cleanup_block_reason(paths, key),
+        scope,
+    );
+    let requests = targets
+        .iter()
+        .map(|target| crate::pi::sessions::EmptyCleanupRequest {
+            key: target.id.clone(),
+            confirmed: true,
+            fingerprint: target.fingerprint.clone().unwrap(),
+        })
+        .collect();
+    for (target, result) in targets
+        .iter()
+        .zip(crate::pi::sessions::execute_empty_cleanup_batch(
+            paths, requests,
+        ))
+    {
+        record_target_result(
+            scope,
+            Some(deleted_ids),
+            &target.id,
+            result.map(|r| {
+                if r.deleted && r.residuals.is_empty() {
+                    TargetStepOutcome::Deleted(r.bytes)
+                } else {
+                    TargetStepOutcome::Failed(None, r.residuals)
+                }
+            }),
+        );
+    }
+    Ok(())
+}
+
 pub type DeletedProbeStreams = Vec<(crate::native_probe::NativeProvider, Vec<String>)>;
 
 #[cfg(test)]
@@ -761,6 +835,12 @@ pub fn execute_unified_with_deleted_streams(
                     &mut scope_res,
                     &mut scope_deleted_ids,
                 ),
+                SCOPE_PI_EMPTY => execute_pi_empty_scope(
+                    &paths.pi,
+                    scope_targets,
+                    &mut scope_res,
+                    &mut scope_deleted_ids,
+                ),
                 _ => unreachable!("validated cleanup scope"),
             };
             if let Err(error) = result {
@@ -829,6 +909,7 @@ mod tests {
             home: tmp.join("dsh"),
         };
         fs::create_dir_all(&dsh.home).unwrap();
+        let pi = crate::pi::PiPaths::at(tmp.join("pi"));
         let claude = crate::claude::ClaudePaths {
             config: tmp.join("claude"),
             projects: tmp.join("claude/projects"),
@@ -890,6 +971,7 @@ mod tests {
             dsh,
             claude,
             grok,
+            pi,
         };
         // Both Linux (`agy` CLI) and macOS support Antigravity archived cleanup.
         let linux_plan = super::dry_run_unified_with_capability(&paths).unwrap();
@@ -1276,6 +1358,7 @@ fn linux_unified_cleanup_supports_archived_antigravity_cli_sessions() {
         dsh: crate::dsh::DshPaths {
             home: tmp.join("dsh"),
         },
+        pi: crate::pi::PiPaths::at(tmp.join("pi")),
         claude: crate::claude::ClaudePaths {
             config: tmp.join("claude"),
             projects: tmp.join("claude/projects"),
@@ -1412,6 +1495,7 @@ fn antigravity_unified_cleanup_includes_verified_orphan_subagents_and_skips_lock
         dsh: crate::dsh::DshPaths {
             home: tmp.join("dsh"),
         },
+        pi: crate::pi::PiPaths::at(tmp.join("pi")),
         claude: crate::claude::ClaudePaths {
             config: tmp.join("claude"),
             projects: tmp.join("claude/projects"),
@@ -1471,5 +1555,154 @@ fn antigravity_unified_cleanup_includes_verified_orphan_subagents_and_skips_lock
     unsafe {
         let _ = libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
     }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn pi_empty_cleanup_deletes_only_previewed_unoccupied_empty_sessions() {
+    use std::fs;
+    let tmp = std::env::temp_dir().join(format!("agenthub-pi-cleanup-{}", uuid::Uuid::new_v4()));
+    let paths = UnifiedCleanupPaths {
+        codex: crate::codex::CodexPaths::new(tmp.join("codex")),
+        antigravity: crate::antigravity::sessions::AntigravityPaths::offline(
+            tmp.join("antigravity"),
+        ),
+        dsh: crate::dsh::DshPaths {
+            home: tmp.join("dsh"),
+        },
+        claude: crate::claude::ClaudePaths {
+            config: tmp.join("claude"),
+            projects: tmp.join("claude/projects"),
+        },
+        grok: crate::grok::GrokPaths {
+            home: tmp.join("grok"),
+        },
+        pi: crate::pi::PiPaths::at(tmp.join("pi")),
+    };
+    let cwd = "/Users/example/project";
+    let empty_key = "--Users-example-project--/empty.jsonl";
+    let talked_key = "--Users-example-project--/talked.jsonl";
+    let header = |id: &str| {
+        serde_json::json!({"type": "session", "version": 3, "id": id,
+                           "timestamp": "2026-01-01T00:00:00.000Z", "cwd": cwd})
+    };
+    fs::create_dir_all(paths.pi.sessions.join("--Users-example-project--")).unwrap();
+    fs::write(
+        paths.pi.sessions.join(empty_key),
+        format!("{}\n", header("empty")),
+    )
+    .unwrap();
+    fs::write(
+        paths.pi.sessions.join(talked_key),
+        format!(
+            "{}\n{}\n",
+            header("talked"),
+            serde_json::json!({"type": "message", "id": "u1", "parentId": null,
+                               "timestamp": "2026-01-01T00:00:01.000Z",
+                               "message": {"role": "user", "content": "hello"}})
+        ),
+    )
+    .unwrap();
+    let bytes = fs::metadata(paths.pi.sessions.join(empty_key))
+        .unwrap()
+        .len();
+
+    let plan = dry_run_unified_with_capability(&paths).unwrap();
+    let scope = plan
+        .scopes
+        .iter()
+        .find(|scope| scope.scope == SCOPE_PI_EMPTY)
+        .unwrap();
+    assert_eq!(
+        (scope.provider.as_str(), scope.label.as_str()),
+        ("pi", "Pi 空残余会话")
+    );
+    assert_eq!(
+        (
+            scope.candidate_count,
+            scope.deletable_count,
+            scope.estimated_bytes
+        ),
+        (1, 1, bytes)
+    );
+    assert_eq!(scope.candidates[0].id, empty_key);
+    let fingerprint = scope.candidates[0].fingerprint.clone();
+    assert!(fingerprint.is_some());
+
+    let execute = |id: &str, fingerprint: Option<String>| {
+        execute_unified_with_capability(
+            &paths,
+            UnifiedCleanupExecuteRequest {
+                confirmed: true,
+                scopes: vec![SCOPE_PI_EMPTY.into()],
+                targets: vec![UnifiedCleanupTargetSelection {
+                    scope: SCOPE_PI_EMPTY.into(),
+                    id: id.into(),
+                    fingerprint,
+                }],
+            },
+        )
+    };
+    let counts = |result: &UnifiedCleanupResult| {
+        (
+            result.deleted_count,
+            result.skipped_count,
+            result.failed_count,
+        )
+    };
+
+    // Only keys shaped like a Pi session file reach the provider.
+    for forged in [
+        "../escape.jsonl",
+        "/absolute/session.jsonl",
+        "a/b/c.jsonl",
+        "plain-id",
+        "--project--/notes.txt",
+    ] {
+        let error = execute(forged, Some("forged".into())).unwrap_err();
+        assert!(error.to_string().contains("非法"), "{forged}: {error}");
+    }
+    // A session with a conversation is not a candidate, whatever the request says.
+    assert_eq!(
+        counts(&execute(talked_key, Some("forged".into())).unwrap()),
+        (0, 1, 0)
+    );
+    assert_eq!(
+        counts(&execute(empty_key, Some("stale".into())).unwrap()),
+        (0, 1, 0)
+    );
+    assert_eq!(counts(&execute(empty_key, None).unwrap()), (0, 1, 0));
+
+    // A Pi process that may have resumed the file since the preview blocks it.
+    crate::pi::activity::test_processes(Some(vec![crate::pi::activity::PiProcess {
+        pid: 4242,
+        started_ms: Some(jiff::Timestamp::now().as_millisecond() + 60_000),
+        cwd: Some(cwd.into()),
+        named: true,
+    }]));
+    let blocked = execute(empty_key, fingerprint.clone()).unwrap();
+    assert_eq!(counts(&blocked), (0, 0, 1));
+    assert!(blocked.scopes[0].issues[0].contains("Pi 进程"));
+    assert!(paths.pi.sessions.join(empty_key).exists());
+    crate::pi::activity::test_processes(Some(Vec::new()));
+
+    let (done, streams) = execute_unified_with_deleted_streams(
+        &paths,
+        UnifiedCleanupExecuteRequest {
+            confirmed: true,
+            scopes: Vec::new(),
+            targets: vec![UnifiedCleanupTargetSelection {
+                scope: SCOPE_PI_EMPTY.into(),
+                id: empty_key.into(),
+                fingerprint,
+            }],
+        },
+    )
+    .unwrap();
+    assert_eq!(counts(&done), (1, 0, 0));
+    assert_eq!(done.deleted_bytes, bytes);
+    assert!(streams.is_empty());
+    assert!(!paths.pi.sessions.join(empty_key).exists());
+    assert!(paths.pi.sessions.join(talked_key).exists());
     let _ = fs::remove_dir_all(&tmp);
 }

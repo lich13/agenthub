@@ -447,6 +447,123 @@ pub fn pid_is_alive(pid: u32) -> bool {
     }
 }
 
+/// Kernel evidence slots of one native CLI process row, filled by
+/// [`collect_native_processes`].
+pub(crate) trait NativeProcess {
+    fn pid(&self) -> u32;
+    fn set_start_ticks(&mut self, ticks: Option<u64>);
+    fn cwd_mut(&mut self) -> &mut Option<PathBuf>;
+    /// Open-file evidence sinks. `None` skips the per-process descriptor scan.
+    fn open_vnodes_mut(&mut self) -> Option<OpenVnodeSinks<'_>>;
+}
+
+pub(crate) type OpenVnodeSinks<'a> = (
+    &'a mut std::collections::HashSet<PathBuf>,
+    &'a mut std::collections::HashSet<(u64, u64)>,
+);
+
+/// A non-root service only reads its own account's sessions. Another
+/// account's processes hide their executable and cwd from it, and would
+/// otherwise block every local session as `cwd_unknown`. Root can inspect
+/// every process, and an undetermined owner stays in the list.
+pub(crate) fn owned_by_other_account(service_euid: u32, process_uid: Option<u32>) -> bool {
+    service_euid != 0 && process_uid.is_some_and(|uid| uid != service_euid)
+}
+
+/// Lists live native CLI processes with their kernel cwd and open files.
+/// `select` picks one provider's rows out of the `ps` table
+/// (`pid stat lstart(5 fields) comm args…`, `lstart` in UTC); a `None` result
+/// reports the process list as unavailable.
+pub(crate) fn collect_native_processes<P: NativeProcess>(
+    select: impl FnOnce(&[u8]) -> Option<Vec<P>>,
+) -> Option<Vec<P>> {
+    // macOS truncates `comm` paths to 16 characters even with -ww. `ucomm`
+    // comes from the native process name, so long CLI installation paths do
+    // not hide a live process or rely on a caller-controlled argv[0].
+    #[cfg(target_os = "macos")]
+    let format = "pid=,stat=,lstart=,ucomm=,args=";
+    #[cfg(not(target_os = "macos"))]
+    let format = "pid=,stat=,lstart=,comm=,args=";
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-ww", "-axo", format])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut processes = select(&output.stdout)?;
+    // `cfg!` keeps this glue compiled on every platform; only Linux runs it.
+    if cfg!(target_os = "linux") {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let service_euid = unsafe { libc::geteuid() };
+        processes
+            .retain(|p| !owned_by_other_account(service_euid, linux_process_owner_uid(p.pid())));
+    }
+    if processes.is_empty() {
+        return Some(processes);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let mut missing_cwd_pids = Vec::new();
+    for p in &mut processes {
+        let pid = p.pid();
+        p.set_start_ticks(linux_process_start_ticks(pid));
+        *p.cwd_mut() = resolve_kernel_cwd(pid);
+        if let Some((files, inodes)) = p.open_vnodes_mut() {
+            if let Some((open_files, open_inodes)) = collect_kernel_open_vnodes(pid) {
+                *files = open_files;
+                *inodes = open_inodes;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if p.cwd_mut().is_none() {
+            missing_cwd_pids.push(pid);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    if !missing_cwd_pids.is_empty() {
+        let pids = missing_cwd_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Ok(output) = sanitized_lsof_command(default_lsof_bin())
+            .args(["-nP", "-p", &pids, "-Fpnf"])
+            .output()
+        {
+            let mut current = None;
+            let mut descriptor = "";
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                if let Some(pid) = line.strip_prefix('p').and_then(|s| s.parse::<u32>().ok()) {
+                    current = processes.iter().position(|p| p.pid() == pid);
+                } else if let Some(fd) = line.strip_prefix('f') {
+                    descriptor = fd;
+                } else if let (Some(index), Some(name)) = (current, line.strip_prefix('n')) {
+                    let decoded = decode_lsof_path(name);
+                    let process = &mut processes[index];
+                    if descriptor == "cwd" && process.cwd_mut().is_none() {
+                        *process.cwd_mut() = Some(decoded);
+                    } else if name.starts_with('/') {
+                        if let Some((files, _)) = process.open_vnodes_mut() {
+                            files.insert(decoded);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    processes.retain_mut(|p| {
+        p.cwd_mut().is_some()
+            || p.open_vnodes_mut()
+                .is_some_and(|(files, inodes)| !files.is_empty() || !inodes.is_empty())
+            || pid_is_alive(p.pid())
+    });
+    Some(processes)
+}
+
 pub fn default_lsof_bin() -> &'static str {
     if std::path::Path::new("/usr/sbin/lsof").is_file() {
         "/usr/sbin/lsof"

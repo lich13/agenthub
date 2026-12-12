@@ -192,7 +192,7 @@ async fn unified_cleanup_preview_accepts_no_arguments_and_legacy_empty_request()
     let omitted = request_rpc_json(state, "cleanup.unifiedDryRun", "null").await;
     assert_eq!(without_args, legacy);
     assert_eq!(without_args, omitted);
-    assert_eq!(without_args["scopes"].as_array().unwrap().len(), 6);
+    assert_eq!(without_args["scopes"].as_array().unwrap().len(), 7);
 }
 
 #[tokio::test]

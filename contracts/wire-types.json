@@ -4160,6 +4160,145 @@
         "serde": []
       }
     },
+    "crates/agenthub-core/src/pi/activity.rs": {
+      "RegisteredPrompt": {
+        "fields": [
+          {
+            "name": "id",
+            "serde": [],
+            "type": "String"
+          },
+          {
+            "name": "kind",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "String"
+          },
+          {
+            "name": "title",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "Option < String >"
+          },
+          {
+            "name": "started_at_ms",
+            "serde": [
+              "serde (default , deserialize_with = \"millis\")"
+            ],
+            "type": "i64"
+          }
+        ],
+        "kind": "struct",
+        "serde": [
+          "serde (rename_all = \"camelCase\")"
+        ]
+      },
+      "RegisteredSettled": {
+        "fields": [
+          {
+            "name": "at_ms",
+            "serde": [
+              "serde (deserialize_with = \"millis\")"
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "leaf_id",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "Option < String >"
+          },
+          {
+            "name": "aborted",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          }
+        ],
+        "kind": "struct",
+        "serde": [
+          "serde (rename_all = \"camelCase\")"
+        ]
+      },
+      "Registration": {
+        "fields": [
+          {
+            "name": "v",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "pid",
+            "serde": [],
+            "type": "u32"
+          },
+          {
+            "name": "started_at_ms",
+            "serde": [
+              "serde (deserialize_with = \"millis\")"
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "session_id",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "String"
+          },
+          {
+            "name": "session_file",
+            "serde": [],
+            "type": "PathBuf"
+          },
+          {
+            "name": "cwd",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "PathBuf"
+          },
+          {
+            "name": "state",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "String"
+          },
+          {
+            "name": "settled",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "Option < RegisteredSettled >"
+          },
+          {
+            "name": "prompt",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "Option < RegisteredPrompt >"
+          },
+          {
+            "name": "updated_at_ms",
+            "serde": [
+              "serde (default , deserialize_with = \"millis\")"
+            ],
+            "type": "i64"
+          }
+        ],
+        "kind": "struct",
+        "serde": [
+          "serde (rename_all = \"camelCase\")"
+        ]
+      }
+    },
     "crates/agenthub-core/src/platform.rs": {
       "PlatformKind": {
         "kind": "enum",
@@ -6624,6 +6763,11 @@
             "fields": [],
             "name": "Dsh",
             "serde": []
+          },
+          {
+            "fields": [],
+            "name": "Pi",
+            "serde": []
           }
         ]
       }
@@ -7232,6 +7376,13 @@
           },
           {
             "name": "dsh_sessions",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "pi_sessions",
             "serde": [
               "serde (default)"
             ],

@@ -870,7 +870,7 @@ impl PanelDb {
             SessionProvider::Grokbot => NativeProvider::GrokBot,
             SessionProvider::Antigravity => NativeProvider::Antigravity,
             SessionProvider::Dsh => NativeProvider::Dsh,
-            SessionProvider::Codex => return Ok(0),
+            SessionProvider::Codex | SessionProvider::Pi => return Ok(0),
         };
         let mut keys = Vec::new();
         for item in &result.items {

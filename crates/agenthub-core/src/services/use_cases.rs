@@ -94,6 +94,12 @@ impl<'a> AgentHubUseCases<'a> {
         })
     }
 
+    pub fn pi(self) -> Result<PiUseCases> {
+        Ok(PiUseCases {
+            paths: crate::pi::PiPaths::default_for_user()?,
+        })
+    }
+
     pub fn jobs(self) -> JobUseCases {
         JobUseCases
     }
@@ -109,6 +115,7 @@ impl<'a> AgentHubUseCases<'a> {
             claude: crate::claude::ClaudePaths::default_for_user()?,
             antigravity: crate::antigravity::sessions::AntigravityPaths::default_for_user()?,
             dsh: crate::dsh::DshPaths::default_for_user()?,
+            pi: crate::pi::PiPaths::default_for_user()?,
         })
     }
 
@@ -484,6 +491,32 @@ impl DshUseCases {
     }
     pub fn restore(&self, key: &str) -> Result<crate::provider_sessions::ProviderSessionSummary> {
         crate::dsh::sessions::set_archived(&self.paths, key, false)
+    }
+}
+
+pub struct PiUseCases {
+    paths: crate::pi::PiPaths,
+}
+
+impl PiUseCases {
+    pub fn list(
+        &self,
+        request: crate::provider_sessions::ProviderListRequest,
+    ) -> Result<Vec<crate::provider_sessions::ProviderSessionSummary>> {
+        crate::pi::sessions::list_sessions(&self.paths, &request)
+    }
+    pub fn detail(
+        &self,
+        request: crate::provider_sessions::ProviderDetailRequest,
+    ) -> Result<crate::provider_sessions::ProviderSessionDetail> {
+        crate::pi::sessions::session_detail(&self.paths, &request)
+    }
+    pub fn rename(
+        &self,
+        key: &str,
+        title: &str,
+    ) -> Result<crate::provider_sessions::ProviderSessionSummary> {
+        crate::pi::sessions::rename_session(&self.paths, key, title)
     }
 }
 

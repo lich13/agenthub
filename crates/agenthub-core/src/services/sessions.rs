@@ -19,6 +19,7 @@ pub enum SessionProvider {
     Grokbot,
     Antigravity,
     Dsh,
+    Pi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +112,7 @@ pub struct SessionUseCases {
     pub claude: crate::claude::ClaudePaths,
     pub antigravity: crate::antigravity::sessions::AntigravityPaths,
     pub dsh: crate::dsh::DshPaths,
+    pub pi: crate::pi::PiPaths,
 }
 
 fn validate(provider: SessionProvider, operation: SessionOperation, keys: &[String]) -> Result<()> {
@@ -184,6 +186,9 @@ impl SessionUseCases {
             }
             SessionProvider::Dsh => {
                 return crate::dsh::sessions::read_attachment(&self.dsh, &request);
+            }
+            SessionProvider::Pi => {
+                return crate::pi::sessions::read_attachment(&self.pi, &request);
             }
             SessionProvider::Codex => {
                 codex::local_thread_summary(&self.codex, &request.session_key)?
@@ -286,6 +291,10 @@ impl SessionUseCases {
                     request.include_descendants,
                 ))
             }
+            SessionProvider::Pi => Some(crate::pi::sessions::preview_delete_batch(
+                &self.pi,
+                &request.session_keys,
+            )),
             _ => None,
         };
         if let Some(batch) = batch {
@@ -391,6 +400,11 @@ impl SessionUseCases {
                     .ok()
                     .map(|s| (s.id, s.title, vec![s.path]))
             }
+            SessionProvider::Pi => {
+                crate::pi::sessions::session_summary_without_storage(&self.pi, key)
+                    .ok()
+                    .map(|s| (s.id, s.title, vec![s.path]))
+            }
         };
         if let Some((id, title, paths)) = summary {
             item.id = id;
@@ -422,7 +436,7 @@ impl SessionUseCases {
                 warnings = p.warnings.unwrap_or_default();
                 (p.id, p.title, p.paths, p.bytes, p.fingerprint)
             }
-            SessionProvider::Codex | SessionProvider::Antigravity => {
+            SessionProvider::Codex | SessionProvider::Antigravity | SessionProvider::Pi => {
                 unreachable!("provider preview handled as a batch")
             }
             SessionProvider::Grok => {
@@ -502,7 +516,7 @@ impl SessionUseCases {
             let action = (|| -> Result<()> {
                 if matches!(
                     request.provider,
-                    SessionProvider::Antigravity | SessionProvider::Dsh
+                    SessionProvider::Antigravity | SessionProvider::Dsh | SessionProvider::Pi
                 ) {
                     let outcome = match request.provider {
                         SessionProvider::Antigravity => {
@@ -521,6 +535,9 @@ impl SessionUseCases {
                             &item.descendants,
                             request.include_descendants,
                         )?,
+                        SessionProvider::Pi => {
+                            crate::pi::sessions::execute_batch_item(&self.pi, &item.session_key)?
+                        }
                         _ => unreachable!(),
                     };
                     result.status = outcome.status;
@@ -716,6 +733,7 @@ mod tests {
             dsh: crate::dsh::DshPaths {
                 home: root.join("dsh"),
             },
+            pi: crate::pi::PiPaths::at(root.join("pi")),
         };
         let keys = (0..101)
             .map(|_| uuid::Uuid::new_v4().to_string())
@@ -762,6 +780,7 @@ mod tests {
             dsh: crate::dsh::DshPaths {
                 home: root.join("dsh"),
             },
+            pi: crate::pi::PiPaths::at(root.join("pi")),
         };
         let codex_a = uuid::Uuid::new_v4().to_string();
         let codex_b = uuid::Uuid::new_v4().to_string();
@@ -854,6 +873,7 @@ mod tests {
             dsh: crate::dsh::DshPaths {
                 home: root.join("dsh"),
             },
+            pi: crate::pi::PiPaths::at(root.join("pi")),
         };
         std::fs::create_dir_all(service.codex.sessions_dir()).unwrap();
         let conn = rusqlite::Connection::open(service.codex.state_db()).unwrap();

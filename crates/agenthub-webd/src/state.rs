@@ -125,6 +125,7 @@ impl AppState {
                 dsh: agenthub_core::dsh::DshPaths {
                     home: sandbox.0.join(".dsh"),
                 },
+                pi: agenthub_core::pi::PiPaths::at(sandbox.0.join(".pi/agent")),
                 claude: agenthub_core::claude::ClaudePaths {
                     projects: claude_cfg.join("projects"),
                     config: claude_cfg,

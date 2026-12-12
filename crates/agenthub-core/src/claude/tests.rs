@@ -774,6 +774,7 @@ fn batch_delete_has_partial_results_and_never_removes_an_unselected_sibling() {
         dsh: crate::dsh::DshPaths {
             home: f.root.join("dsh"),
         },
+        pi: crate::pi::PiPaths::at(f.root.join("pi")),
     };
     let unknown = format!("claude:{}", "f".repeat(64));
     let preview = cases
@@ -2908,6 +2909,7 @@ fn batch_delete_filters_shared_history_only_for_successful_projects() {
         dsh: crate::dsh::DshPaths {
             home: f.root.join("dsh"),
         },
+        pi: crate::pi::PiPaths::at(f.root.join("pi")),
     };
     let root = f.paths.projects.canonicalize().unwrap();
     let keys = [&f.file, &good, &bad].map(|path| key_for(&root, &path.canonicalize().unwrap(), ""));

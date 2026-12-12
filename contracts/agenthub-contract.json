@@ -44,6 +44,7 @@
       "Grok Build",
       "Antigravity",
       "DeepSeek Harness",
+      "Pi",
       "Probe",
       "设置"
     ],
@@ -790,6 +791,39 @@
       "ffiHandler": "dispatch::providers::dsh_restore",
       "dtoOwner": "dsh",
       "requestDto": "ProviderSessionRequest",
+      "responseDto": "ProviderMutationResponse"
+    },
+    {
+      "id": "pi.list",
+      "kind": "rpc",
+      "scope": "shared",
+      "coreUseCase": "pi.list",
+      "linuxRpc": "pi.list",
+      "ffiHandler": "dispatch::providers::pi_list",
+      "dtoOwner": "pi",
+      "requestDto": "ProviderListRequest",
+      "responseDto": "ProviderListResponse"
+    },
+    {
+      "id": "pi.detail",
+      "kind": "rpc",
+      "scope": "shared",
+      "coreUseCase": "pi.detail",
+      "linuxRpc": "pi.detail",
+      "ffiHandler": "dispatch::providers::pi_detail",
+      "dtoOwner": "pi",
+      "requestDto": "ProviderDetailRequest",
+      "responseDto": "ProviderDetailResponse"
+    },
+    {
+      "id": "pi.rename",
+      "kind": "rpc",
+      "scope": "shared",
+      "coreUseCase": "pi.rename",
+      "linuxRpc": "pi.rename",
+      "ffiHandler": "dispatch::providers::pi_rename",
+      "dtoOwner": "pi",
+      "requestDto": "ProviderRenameRequest",
       "responseDto": "ProviderMutationResponse"
     },
     {

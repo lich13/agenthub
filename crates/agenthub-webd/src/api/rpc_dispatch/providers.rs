@@ -251,3 +251,26 @@ pub(super) async fn handle_dsh_restore(state: AppState, args: Value) -> ApiRespo
     })
     .await
 }
+
+pub(super) async fn handle_pi_list(state: AppState, args: Value) -> ApiResponse {
+    let request = parse_provider_list_args(&args)?;
+    run_blocking_provider(state, move |p| AgentHubUseCases::new(p).pi()?.list(request)).await
+}
+
+pub(super) async fn handle_pi_detail(state: AppState, args: Value) -> ApiResponse {
+    let request: ProviderDetailRequest = rpc_wrapped_payload(&args, &["request"])?;
+    run_blocking_provider(state, move |p| {
+        AgentHubUseCases::new(p).pi()?.detail(request)
+    })
+    .await
+}
+
+pub(super) async fn handle_pi_rename(state: AppState, args: Value) -> ApiResponse {
+    let request: ProviderRenameRequest = rpc_wrapped_payload(&args, &["request"])?;
+    run_blocking_provider(state, move |p| {
+        AgentHubUseCases::new(p)
+            .pi()?
+            .rename(&request.session_key, &request.title)
+    })
+    .await
+}
