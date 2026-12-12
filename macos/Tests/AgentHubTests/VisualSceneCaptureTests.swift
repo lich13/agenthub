@@ -550,7 +550,8 @@ final class VisualSceneCaptureTests: XCTestCase {
         await store.bootstrap()
 
         // A. 1000pt Narrow AppShell Probe Window (contentWidth = 804pt < 880pt, Light & Dark)
-        let narrowSize = NSSize(width: 1000, height: 1320)
+        // Tall enough to mount the Bark panel below the notification grid, which carries one row per provider.
+        let narrowSize = NSSize(width: 1000, height: 1520)
         let narrowWin = NSWindow(contentRect: NSRect(origin: .zero, size: narrowSize), styleMask: [.borderless], backing: .buffered, defer: false)
         for (scheme, appName, fileName) in [
             (ColorSchemeKind.light, NSAppearance.Name.aqua, "swift-12a-probe-1000x680-light.png"),
