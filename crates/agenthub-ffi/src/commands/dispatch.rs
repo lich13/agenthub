@@ -206,3 +206,30 @@ desktop_handlers! {
     ids::REMOTE_SELECT => connections::remote_select,
     ids::REMOTE_INVOKE => connections::remote_invoke,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_extension_arguments_parse_strictly() {
+        for empty in ["", "  ", "{}", "null"] {
+            assert!(parse_args::<Option<NoArgs>>(empty).is_ok(), "{empty:?}");
+        }
+        assert!(parse_args::<Option<NoArgs>>(r#"{"path":"/tmp"}"#).is_err());
+        // A missing confirmation parses as unconfirmed, which the use case refuses.
+        let request: WrappedRequest<ClaudeHooksRequest> =
+            parse_args(r#"{"request":{"action":"install"}}"#).unwrap();
+        assert!(!request.request.confirmed);
+        for invalid in [
+            "{}",
+            r#"{"request":{"action":"install","confirmed":true,"path":"/tmp/x.ts"}}"#,
+            r#"{"request":{"action":"upgrade","confirmed":true}}"#,
+        ] {
+            assert!(
+                parse_args::<WrappedRequest<ClaudeHooksRequest>>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+}
