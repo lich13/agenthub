@@ -70,7 +70,7 @@ pub(super) async fn run_probe_error_monitor_daemon(config_path: PathBuf) -> Resu
         let poll_seconds = match cache.load_config(&config_path) {
             Ok(config) => {
                 if !upgraded_hooks {
-                    refresh_managed_provider_hooks(&config)?;
+                    refresh_managed_provider_hooks(&config_path)?;
                     upgraded_hooks = true;
                 }
                 match cache.panel_db(&config) {

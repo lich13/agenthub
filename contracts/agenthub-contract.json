@@ -654,15 +654,26 @@
       "responseDto": "ClaudeDeleteResult"
     },
     {
+      "id": "claude.hooksStatus",
+      "kind": "rpc",
+      "scope": "shared",
+      "coreUseCase": "probe.provider_hooks_status",
+      "linuxRpc": "claude.hooksStatus",
+      "ffiHandler": "dispatch::providers::claude_hooks_status",
+      "dtoOwner": "claude",
+      "requestDto": "ProviderHooksStatusRequest",
+      "responseDto": "ClaudeHooksStatus"
+    },
+    {
       "id": "claude.hooks",
       "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "probe.claude_hooks",
+      "scope": "shared",
+      "coreUseCase": "probe.manage_provider_hooks",
+      "linuxRpc": "claude.hooks",
       "ffiHandler": "dispatch::providers::claude_hooks",
       "dtoOwner": "claude",
-      "requestDto": "ClaudeHooksRequest",
-      "responseDto": "ClaudeHooksStatus",
-      "hostOnlyReason": "Explicit local macOS Claude settings status/install/remove; never exposed by the server or remote.invoke"
+      "requestDto": "ProviderHooksRequest",
+      "responseDto": "ClaudeHooksStatus"
     },
     {
       "id": "grokbot.list",
@@ -1076,6 +1087,12 @@
     },
     "ClaudeHooksStatus": {
       "core": "ClaudeHooksStatus"
+    },
+    "ProviderHooksRequest": {
+      "core": "ProviderHooksRequest"
+    },
+    "ProviderHooksStatusRequest": {
+      "core": "ProviderHooksStatusRequest"
     },
     "ClaudeHooksAction": {
       "core": "ClaudeHooksAction"

@@ -3,7 +3,9 @@
 //
 // While a session is open it keeps `<status dir>/<pid>.json` current: the
 // session this Pi process holds, whether a run is going, how the last run
-// settled, and which dialog waits for the user. AgentHub only reads it.
+// settled, which dialog waits for the user, and whether it wakes AgentHub.
+// AgentHub only reads it. When a run settles or a dialog opens it wakes the
+// AgentHub monitor with the session id, so the monitor reads that session.
 // Every write is synchronous, so writes never interleave, and every handler
 // swallows its own errors so that status reporting cannot disturb Pi.
 import { spawn } from "node:child_process";
@@ -12,7 +14,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 const STATUS_DIR: string = __AGENTHUB_STATUS_DIR__;
-// Command that wakes the local AgentHub monitor, or null without one.
+// Command that wakes this host's AgentHub monitor, or null without one; the
+// session id is appended as its last argument.
 const WAKE: string[] | null = __AGENTHUB_WAKE__;
 
 type Settled = { atMs: number; leafId: string | null; aborted: boolean };
@@ -33,6 +36,7 @@ type Registration = {
 	state: "running" | "idle";
 	settled: Settled | null;
 	prompt: Prompt | null;
+	wake: boolean;
 	updatedAtMs: number;
 };
 
@@ -85,9 +89,10 @@ function forget(): void {
 	fs.rmSync(statusFile, { force: true });
 }
 
-function wake(): void {
+function wake(sessionId: string): void {
 	if (!WAKE) return;
-	const child = spawn(WAKE[0], WAKE.slice(1), { detached: true, stdio: "ignore" });
+	const args = sessionId ? [...WAKE.slice(1), sessionId] : WAKE.slice(1);
+	const child = spawn(WAKE[0], args, { detached: true, stdio: "ignore" });
 	child.on("error", () => {});
 	child.unref();
 }
@@ -131,6 +136,7 @@ export default function agenthubStatus(pi: any): void {
 				state: ctx.isIdle?.() === false ? "running" : "idle",
 				settled: null,
 				prompt: null,
+				wake: WAKE !== null,
 				updatedAtMs: 0,
 			};
 			write(record);
@@ -153,7 +159,7 @@ export default function agenthubStatus(pi: any): void {
 			current.state = "idle";
 			current.settled = { atMs: Date.now(), leafId: leafId(ctx), aborted: event?.aborted === true };
 		});
-		if (reported) quietly(wake);
+		if (reported) quietly(() => wake(record?.sessionId ?? ""));
 	});
 
 	// Pi coalesces nested dialogs into one span; each span gets its own id.
@@ -167,7 +173,7 @@ export default function agenthubStatus(pi: any): void {
 				leafId: leafId(ctx),
 			};
 		});
-		if (reported) quietly(wake);
+		if (reported) quietly(() => wake(record?.sessionId ?? ""));
 	});
 
 	pi.on("ui_prompt_end", () => {

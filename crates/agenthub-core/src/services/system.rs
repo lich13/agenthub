@@ -148,6 +148,10 @@ pub struct SystemCapabilities {
     pub pi_notifications: bool,
     #[serde(default)]
     pub thread_archive_actions: bool,
+    /// Claude Code, Grok Build, and Antigravity hooks are managed through
+    /// `claude.hooksStatus` and `claude.hooks`.
+    #[serde(default)]
+    pub provider_hooks: bool,
     pub systemd: bool,
     pub linux_update_job: bool,
     pub prune_backups: bool,
@@ -193,6 +197,7 @@ pub fn system_capabilities_for_surface(host_surface: HostSurface) -> SystemCapab
         pi_sessions: true,
         pi_notifications: Capability::PiNotifications.is_supported_on_surface(host_surface),
         thread_archive_actions: true,
+        provider_hooks: true,
         systemd: Capability::Systemd.is_supported_on_surface(host_surface),
         linux_update_job: Capability::LinuxUpdateJob.is_supported_on_surface(host_surface),
         prune_backups: Capability::PruneBackups.is_supported_on_surface(host_surface),
@@ -214,6 +219,8 @@ mod tests {
     fn api_surface_has_no_web_authentication_capabilities() {
         let capabilities = system_capabilities_for_surface(HostSurface::LinuxServerApi);
         assert!(capabilities.threads && capabilities.linux_update_job);
+        assert!(capabilities.provider_hooks);
+        assert!(system_capabilities_for_surface(HostSurface::DesktopEmbedded).provider_hooks);
         let json = serde_json::to_value(capabilities).unwrap();
         for key in [
             "web_auth",

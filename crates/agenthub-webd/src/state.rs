@@ -55,6 +55,14 @@ impl AppState {
         self.ci_wake.notify_one();
     }
 
+    /// Serves another host layout, such as a fixture whose daemon binary is
+    /// not the system's.
+    #[cfg(test)]
+    pub(crate) fn with_platform(mut self, platform: PlatformPaths) -> Self {
+        self.platform = platform;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_test_sandbox(mut self, root: std::path::PathBuf) -> Self {
         self.test_sandbox = Some(Arc::new(TestSandboxDir(root)));

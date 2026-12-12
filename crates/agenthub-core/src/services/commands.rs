@@ -30,6 +30,8 @@ remote_commands! {
     CLAUDE_RENAME = "claude.rename", Write;
     CLAUDE_DELETE_PREVIEW = "claude.deletePreview", Read;
     CLAUDE_DELETE_EXECUTE = "claude.deleteExecute", Write;
+    CLAUDE_HOOKS_STATUS = "claude.hooksStatus", Read;
+    CLAUDE_HOOKS = "claude.hooks", Write;
     ANTIGRAVITY_LIST = "antigravity.list", Read;
     ANTIGRAVITY_DETAIL = "antigravity.detail", Read;
     ANTIGRAVITY_RENAME = "antigravity.rename", Write;
@@ -73,7 +75,6 @@ remote_commands! {
     CLEANUP_HIDDEN_DRY_RUN = "cleanup.hiddenDryRun", Read;
 }
 
-pub const CLAUDE_HOOKS: &str = "claude.hooks";
 pub const CLAUDE_OWNERSHIP_DIAGNOSTICS: &str = "claude.ownershipDiagnostics";
 pub const GROKBOT_LIST: &str = "grokbot.list";
 pub const GROKBOT_DETAIL: &str = "grokbot.detail";
@@ -88,14 +89,13 @@ pub const REMOTE_REMOVE: &str = "remote.remove";
 pub const REMOTE_SELECT: &str = "remote.select";
 pub const REMOTE_INVOKE: &str = "remote.invoke";
 
-pub fn desktop_command_is_read(command: &str, hook_status: bool) -> bool {
+pub fn desktop_command_is_read(command: &str) -> bool {
     match remote_access(command) {
         Some(access) => access == RemoteAccess::Read,
-        None => match command {
-            CLAUDE_HOOKS => hook_status,
-            CLAUDE_OWNERSHIP_DIAGNOSTICS | GROKBOT_LIST | GROKBOT_DETAIL => true,
-            _ => false,
-        },
+        None => matches!(
+            command,
+            CLAUDE_OWNERSHIP_DIAGNOSTICS | GROKBOT_LIST | GROKBOT_DETAIL
+        ),
     }
 }
 
@@ -120,5 +120,8 @@ mod tests {
         assert!(!is_allowed_rpc_command("unknown.command"));
         assert!(is_mutating_rpc_command("unknown.command"));
         assert!(!is_mutating_rpc_command(GITHUB_CI_STATUS));
+        assert!(desktop_command_is_read(CLAUDE_HOOKS_STATUS));
+        assert!(!desktop_command_is_read(CLAUDE_HOOKS));
+        assert!(is_mutating_rpc_command(CLAUDE_HOOKS));
     }
 }

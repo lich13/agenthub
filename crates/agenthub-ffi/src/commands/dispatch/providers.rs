@@ -15,23 +15,28 @@ where
     encode(crate::commands::blocking(move || work(state, args)).await)
 }
 
+pub(super) async fn claude_hooks_status(
+    ctx: DispatchContext<'_>,
+    args_json: &str,
+) -> Result<String, String> {
+    run_blocking(ctx, args_json, |state, args: ProviderHooksStatusRequest| {
+        AgentHubUseCases::new(state.platform())
+            .probe()
+            .provider_hooks_status(args.provider)
+    })
+    .await
+}
+
 pub(super) async fn claude_hooks(
     ctx: DispatchContext<'_>,
     args_json: &str,
 ) -> Result<String, String> {
-    let args: ClaudeHooksArgs = parse_args(args_json)?;
-    let state = ctx.state.clone();
-    let provider = args.provider.unwrap_or_default();
-    encode(
-        agenthub_core::read_tasks::spawn_blocking(move || {
-            AgentHubUseCases::new(state.platform())
-                .probe()
-                .provider_hooks(provider, args.request)
-        })
-        .await
-        .map_err(|_| "Hooks 设置任务未完成".to_string())?
-        .map_err(|e| e.to_string()),
-    )
+    run_blocking(ctx, args_json, |state, args: ProviderHooksRequest| {
+        AgentHubUseCases::new(state.platform())
+            .probe()
+            .manage_provider_hooks(args.provider, args.request)
+    })
+    .await
 }
 
 pub(super) async fn grok_list(ctx: DispatchContext<'_>, args_json: &str) -> Result<String, String> {

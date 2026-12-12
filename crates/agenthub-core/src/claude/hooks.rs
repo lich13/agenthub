@@ -1,4 +1,7 @@
-//! Explicit local settings management. Never runs as part of App installation.
+//! Managed hook entries in the settings of Claude Code, Grok Build, and
+//! Antigravity. The desktop and the Linux service manage them alike. Only a
+//! confirmed request, or the startup repair of this instance's own stale
+//! entries, writes a settings file; every other entry and setting is kept.
 use super::*;
 use serde_json::json;
 use std::io::Write;
@@ -8,14 +11,28 @@ static SETTINGS: Mutex<()> = Mutex::new(());
 pub const HANDLER: &str = "claude-hook";
 pub const GROK_HANDLER: &str = "grok-hook";
 pub const ANTIGRAVITY_HANDLER: &str = "antigravity-hook";
-const EVENTS: [(&str, &str); 3] = [
+const HANDLERS: [&str; 3] = [HANDLER, GROK_HANDLER, ANTIGRAVITY_HANDLER];
+/// Claude Code's events; Grok Build takes the first three.
+const EVENTS: [(&str, &str); 4] = [
     ("Stop", ""),
     (
         "Notification",
         "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input|idle_prompt",
     ),
     ("StopFailure", ""),
+    // Observed only: the hook reports the plan or question and never decides.
+    ("PermissionRequest", "ExitPlanMode|AskUserQuestion"),
 ];
+const ANTIGRAVITY_CONFLICT: &str =
+    "Antigravity 设置中已有名为 agenthub 的 Hook 分组，无法确认由 AgentHub 管理，未作修改";
+
+fn events(handler: &str) -> &'static [(&'static str, &'static str)] {
+    if handler == GROK_HANDLER {
+        &EVENTS[..3]
+    } else {
+        &EVENTS
+    }
+}
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -72,45 +89,99 @@ pub struct ClaudeHooksRequest {
     pub confirmed: bool,
 }
 
+/// Arguments of `claude.hooksStatus`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderHooksStatusRequest {
+    pub provider: HookProvider,
+}
+
+/// Arguments of `claude.hooks`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderHooksRequest {
+    pub provider: HookProvider,
+    pub request: ClaudeHooksRequest,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeHooksStatus {
+    /// The entries are this release's, run this instance's binary with its
+    /// config, and are not disabled.
     pub installed: bool,
     pub managed_count: usize,
     pub changed: bool,
     #[serde(default)]
     pub config_path: String,
+    /// Claude Code's `disableAllHooks` turns every hook off.
+    #[serde(default)]
+    pub disabled: bool,
+    /// Why this service may not change the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
 }
 
-fn is_any_agenthub_handler_name(name: &str) -> bool {
-    matches!(name, HANDLER | GROK_HANDLER | ANTIGRAVITY_HANDLER)
+fn quoted(path: &Path) -> String {
+    crate::shell::shell_quote(
+        &path.display().to_string(),
+        crate::shell::QuoteStyle::Always,
+    )
 }
 
-fn managed_for_handler(value: &Value, binary: &Path, handler: &str) -> bool {
-    value["type"] == "command"
+/// The shell command Claude Code and Grok Build run. Grok reads only
+/// `command`, so the arguments cannot live in `args`.
+fn command_line(binary: &Path, config: &Path, handler: &str) -> String {
+    format!("{} --config {} {handler}", quoted(binary), quoted(config))
+}
+
+/// Older releases wrote the exec form, `command` plus `args`, which Grok does
+/// not run. Returns the handler of such an entry for `binary`.
+fn legacy_handler<'a>(value: &'a Value, binary: &Path) -> Option<&'a str> {
+    let args = value["args"].as_array()?;
+    (value["type"] == "command"
         && value["command"].as_str() == binary.to_str()
-        && value["args"].as_array().is_some_and(|args| {
-            args.len() == 3 && args[0] == "--config" && args[1].is_string() && args[2] == handler
-        })
+        && args.len() == 3
+        && args[0] == "--config"
+        && args[1].is_string())
+    .then(|| args[2].as_str())
+    .flatten()
+    .filter(|name| HANDLERS.contains(name))
+}
+
+fn shell_handler(value: &Value, binary: &Path) -> Option<&'static str> {
+    let command = value["command"]
+        .as_str()
+        .filter(|_| value["type"] == "command")?;
+    let rest = command.strip_prefix(&format!("{} --config '", quoted(binary)))?;
+    HANDLERS
+        .into_iter()
+        .find(|handler| rest.ends_with(&format!(" {handler}")))
 }
 
 fn managed_any_agenthub_handler(value: &Value, binary: &Path) -> bool {
-    (value["type"] == "command"
-        && value["command"].as_str() == binary.to_str()
-        && value["args"].as_array().is_some_and(|args| {
-            args.len() == 3
-                && args[0] == "--config"
-                && args[1].is_string()
-                && args[2].as_str().is_some_and(is_any_agenthub_handler_name)
-        }))
+    legacy_handler(value, binary).is_some()
+        || shell_handler(value, binary).is_some()
         || is_managed_antigravity_stop_entry(value, binary)
 }
 
+/// Whether a managed entry runs with `config`.
+fn points_to(value: &Value, binary: &Path, config: &Path) -> bool {
+    if legacy_handler(value, binary).is_some() {
+        return value["args"][1].as_str() == config.to_str();
+    }
+    let command = value["command"].as_str();
+    shell_handler(value, binary)
+        .is_some_and(|handler| command == Some(command_line(binary, config, handler).as_str()))
+        || command == Some(antigravity_command_string(binary, config).as_str())
+}
+
 fn expected_for_handler(binary: &Path, config: &Path, handler: &str) -> Value {
+    let command = command_line(binary, config, handler);
     if handler == GROK_HANDLER {
-        json!({"type": "command", "command": binary, "args": ["--config", config, handler]})
+        json!({"type": "command", "command": command})
     } else {
-        json!({"type": "command", "command": binary, "args": ["--config", config, handler], "async": true})
+        json!({"type": "command", "command": command, "async": true})
     }
 }
 
@@ -230,124 +301,170 @@ fn checked(bytes: Option<&[u8]>) -> Result<Value> {
     Ok(root)
 }
 
-fn count_legacy_hooks_entries(root: &Value, binary: &Path, handler: &str) -> usize {
-    let in_hooks = root["hooks"]
+/// Managed entries for `binary` under `hooks`, and for Grok also under the
+/// top-level event keys an older release wrote by mistake.
+fn managed_entries<'a>(root: &'a Value, binary: &Path, handler: &str) -> Vec<&'a Value> {
+    let misplaced = events(handler)
+        .iter()
+        .filter(|_| handler == GROK_HANDLER)
+        .filter_map(|(event, _)| root.get(*event));
+    root["hooks"]
         .as_object()
         .into_iter()
-        .flat_map(|o| o.values())
-        .flat_map(|v| v.as_array().into_iter().flatten())
-        .flat_map(|g| g["hooks"].as_array().into_iter().flatten())
-        .filter(|h| managed_any_agenthub_handler(h, binary))
-        .count();
-    let misplaced_top = if handler == GROK_HANDLER {
-        EVENTS
-            .iter()
-            .filter_map(|(ev, _)| root.get(*ev)?.as_array())
-            .flat_map(|groups| groups.iter())
-            .flat_map(|g| g["hooks"].as_array().into_iter().flatten())
-            .filter(|h| managed_any_agenthub_handler(h, binary))
-            .count()
-    } else {
-        0
-    };
-    in_hooks + misplaced_top
+        .flat_map(|hooks| hooks.values())
+        .chain(misplaced)
+        .flat_map(|groups| groups.as_array().into_iter().flatten())
+        .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
+        .filter(|hook| managed_any_agenthub_handler(hook, binary))
+        .collect()
 }
 
-fn status_for_handler(
-    path: &Path,
-    root: &Value,
-    binary: &Path,
-    config: &Path,
-    handler: &str,
-) -> ClaudeHooksStatus {
-    let legacy_count = count_legacy_hooks_entries(root, binary, handler);
+struct Inspection {
+    status: ClaudeHooksStatus,
+    /// Every managed entry runs this instance's binary with its config.
+    owned: bool,
+    /// The entries are this release's, whether or not hooks are disabled.
+    current: bool,
+}
 
-    if handler == ANTIGRAVITY_HANDLER {
-        let stop_entries = root["agenthub"]["Stop"].as_array();
-        let agy_count = stop_entries
-            .into_iter()
-            .flatten()
-            .filter(|h| is_managed_antigravity_stop_entry(h, binary))
-            .count()
-            + usize::from(
-                root.get("agenthub").is_some()
-                    && stop_entries.is_none_or(|items| {
-                        !items
-                            .iter()
-                            .any(|h| is_managed_antigravity_stop_entry(h, binary))
-                    }),
-            );
+fn inspect(path: &Path, root: &Value, binary: &Path, config: &Path, handler: &str) -> Inspection {
+    let mut entries = managed_entries(root, binary, handler);
+    let (current, disabled, blocked_reason) = if handler == ANTIGRAVITY_HANDLER {
+        let group = &root["agenthub"];
+        let stop = group["Stop"].as_array();
+        // The group is AgentHub's only while it holds nothing but entries
+        // AgentHub recognizes; a group of the same name is left alone.
+        let ours = group
+            .as_object()
+            .is_some_and(|group| group.keys().all(|key| key == "enabled" || key == "Stop"))
+            && stop.is_some_and(|items| {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|hook| is_managed_antigravity_stop_entry(hook, binary))
+            });
+        if ours {
+            entries.extend(stop.into_iter().flatten());
+        }
         let expected = expected_for_antigravity(binary, config);
-        let installed = legacy_count == 0
-            && root["agenthub"]["enabled"] == true
-            && stop_entries.is_some_and(|items| items.len() == 1 && items[0] == expected);
-        return ClaudeHooksStatus {
-            installed,
-            managed_count: agy_count + legacy_count,
+        let current = ours
+            && entries.len() == 1
+            && group["enabled"] == true
+            && stop.is_some_and(|items| items.len() == 1 && items[0] == expected);
+        let conflict = !group.is_null() && !ours;
+        (
+            current,
+            false,
+            conflict.then(|| ANTIGRAVITY_CONFLICT.to_owned()),
+        )
+    } else {
+        let expected = expected_for_handler(binary, config, handler);
+        let current = entries.len() == events(handler).len()
+            && events(handler).iter().all(|(event, matcher)| {
+                root["hooks"][event].as_array().is_some_and(|groups| {
+                    groups.iter().any(|group| {
+                        group_matcher_matches(group, handler, matcher)
+                            && group["hooks"]
+                                .as_array()
+                                .is_some_and(|hooks| hooks.contains(&expected))
+                    })
+                })
+            });
+        (
+            current,
+            handler == HANDLER && root["disableAllHooks"] == true,
+            None,
+        )
+    };
+    let owned = blocked_reason.is_none()
+        && !entries.is_empty()
+        && entries.iter().all(|hook| points_to(hook, binary, config));
+    Inspection {
+        status: ClaudeHooksStatus {
+            installed: current && !disabled,
+            managed_count: entries.len(),
             changed: false,
             config_path: path.display().to_string(),
-        };
-    }
-
-    let expected_hook = expected_for_handler(binary, config, handler);
-    let installed = legacy_count == EVENTS.len()
-        && EVENTS.iter().all(|(event, matcher)| {
-            root["hooks"][event].as_array().is_some_and(|groups| {
-                groups.iter().any(|g| {
-                    group_matcher_matches(g, handler, matcher)
-                        && g["hooks"]
-                            .as_array()
-                            .is_some_and(|hs| hs.contains(&expected_hook))
-                })
-            })
-        });
-    ClaudeHooksStatus {
-        installed,
-        managed_count: legacy_count,
-        changed: false,
-        config_path: path.display().to_string(),
+            disabled,
+            blocked_reason,
+        },
+        owned,
+        current,
     }
 }
 
+/// The directory the service must own and be able to write: Claude's
+/// settings directory, `~/.grok`, or `~/.gemini/config`.
+fn managed_root<'a>(path: &'a Path, handler: &str) -> &'a Path {
+    let parent = path.parent().unwrap_or(path);
+    if handler == GROK_HANDLER {
+        parent.parent().unwrap_or(parent)
+    } else {
+        parent
+    }
+}
+
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    #[cfg(test)]
+    if let Some(uid) = FAKE_EUID.with(std::cell::Cell::get) {
+        return uid;
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Why this service may not change the file: the managed directory, a
+/// directory below it, or the file belongs to another account, or the
+/// service sandbox keeps the location read-only.
+#[cfg(unix)]
+fn filesystem_blocked(path: &Path, handler: &str, label: &str) -> Option<String> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let root = managed_root(path, handler);
+    let euid = effective_uid();
+    let file_owner = fs::symlink_metadata(path).map(|meta| meta.uid());
+    let directory_owners = path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+        .map(|dir| (dir, fs::metadata(dir).map(|meta| meta.uid())));
+    for (candidate, owner) in std::iter::once((path, file_owner)).chain(directory_owners) {
+        if owner.is_ok_and(|owner| owner != euid) {
+            return Some(format!(
+                "{} 不属于服务账号，未作修改：服务账号须与运行 {label} 的账号相同",
+                candidate.display()
+            ));
+        }
+    }
+    let nearest = path.parent()?.ancestors().find(|dir| dir.exists())?;
+    let read_only = [path, nearest]
+        .into_iter()
+        .filter(|candidate| candidate.exists())
+        .any(|candidate| {
+            let Ok(c_path) = std::ffi::CString::new(candidate.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: `c_path` is a NUL-terminated path that outlives the call.
+            let result = unsafe { libc::access(c_path.as_ptr(), libc::W_OK) };
+            result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EROFS)
+        });
+    read_only.then(|| crate::platform::read_only_message(root))
+}
+
+#[cfg(not(unix))]
+fn filesystem_blocked(_path: &Path, _handler: &str, _label: &str) -> Option<String> {
+    None
+}
+
+/// Whether this instance's Claude hook is installed and not disabled.
 pub fn installed(paths: &ClaudePaths, binary: &Path, config: &Path) -> bool {
     let settings_path = paths.config.join("settings.json");
     read(&settings_path)
         .and_then(|bytes| checked(bytes.as_deref()))
         .is_ok_and(|root| {
-            status_for_handler(&settings_path, &root, binary, config, HANDLER).installed
-        })
-}
-
-/// The monitor runs the same fixed executable as the hook, including when a
-/// user selected a non-default AgentHub config file.
-pub fn configured(paths: &ClaudePaths, binary: &Path) -> bool {
-    configured_path(&paths.config.join("settings.json"), binary, HANDLER)
-}
-
-pub fn configured_path(settings_path: &Path, binary: &Path, handler: &str) -> bool {
-    read(settings_path)
-        .and_then(|bytes| checked(bytes.as_deref()))
-        .is_ok_and(|root| {
-            if handler == ANTIGRAVITY_HANDLER {
-                return count_legacy_hooks_entries(&root, binary, handler) == 0
-                    && root["agenthub"]["enabled"] == true
-                    && root["agenthub"]["Stop"].as_array().is_some_and(|items| {
-                        items.len() == 1
-                            && is_managed_antigravity_stop_entry(&items[0], binary)
-                            && items[0]["timeout"] == 10
-                    });
-            }
-            let config = root["hooks"]["Stop"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|g| g["hooks"].as_array().into_iter().flatten())
-                .find(|h| managed_for_handler(h, binary, handler))
-                .and_then(|h| h["args"][1].as_str());
-            config.is_some_and(|config| {
-                status_for_handler(settings_path, &root, binary, Path::new(config), handler)
-                    .installed
-            })
+            inspect(&settings_path, &root, binary, config, HANDLER)
+                .status
+                .installed
         })
 }
 
@@ -367,6 +484,39 @@ pub fn manage_provider(
     )
 }
 
+/// Brings this instance's own stale entries, an older release's format or
+/// events, up to date. Entries that run another config, a group AgentHub
+/// cannot claim, and current entries stay as they are. Returns whether the
+/// file was rewritten.
+pub fn repair_provider(provider: HookProvider, binary: &Path, config: &Path) -> Result<bool> {
+    repair_file(
+        &provider.default_settings_path()?,
+        provider.handler(),
+        provider.label(),
+        binary,
+        config,
+    )
+}
+
+fn repair_file(
+    path: &Path,
+    handler: &str,
+    label: &str,
+    binary: &Path,
+    config: &Path,
+) -> Result<bool> {
+    let root = checked(read(path)?.as_deref())?;
+    let inspection = inspect(path, &root, binary, config, handler);
+    if !inspection.owned || inspection.current {
+        return Ok(false);
+    }
+    let request = ClaudeHooksRequest {
+        action: ClaudeHooksAction::Install,
+        confirmed: true,
+    };
+    Ok(manage_file(path, handler, label, binary, config, request)?.changed)
+}
+
 pub fn manage_file(
     path: &Path,
     handler: &str,
@@ -384,12 +534,22 @@ pub fn manage_file(
         .map(|_| super::reader::stamp(path))
         .transpose()?;
     let mut root = checked(before.as_deref())?;
-    let prior = status_for_handler(path, &root, binary, config, handler);
+    let Inspection {
+        status: mut prior,
+        current,
+        ..
+    } = inspect(path, &root, binary, config, handler);
+    if prior.blocked_reason.is_none() {
+        prior.blocked_reason = filesystem_blocked(path, handler, label);
+    }
     if request.action == ClaudeHooksAction::Status {
         return Ok(prior);
     }
     ensure!(request.confirmed, "{label} hooks 安装或移除需要明确确认");
-    if (request.action == ClaudeHooksAction::Install && prior.installed)
+    if let Some(reason) = &prior.blocked_reason {
+        anyhow::bail!("{reason}");
+    }
+    if (request.action == ClaudeHooksAction::Install && current)
         || (request.action == ClaudeHooksAction::Remove && prior.managed_count == 0)
     {
         return Ok(prior);
@@ -397,7 +557,7 @@ pub fn manage_file(
     if request.action == ClaudeHooksAction::Install {
         ensure!(
             binary.is_absolute() && binary.is_file(),
-            "本机通知程序不可用，请修复 App 安装"
+            "AgentHub 通知程序不可用，请修复 AgentHub 安装"
         );
     }
     let object = root
@@ -427,8 +587,8 @@ pub fn manage_file(
         }
     }
     if handler == GROK_HANDLER {
-        for (ev, _) in EVENTS {
-            let remove_key = if let Some(groups) = object.get_mut(ev).and_then(Value::as_array_mut)
+        for (ev, _) in events(handler) {
+            let remove_key = if let Some(groups) = object.get_mut(*ev).and_then(Value::as_array_mut)
             {
                 let mut removed_any = false;
                 groups.retain_mut(|group| {
@@ -449,7 +609,7 @@ pub fn manage_file(
                 false
             };
             if remove_key {
-                object.remove(ev);
+                object.remove(*ev);
             }
         }
     }
@@ -471,9 +631,9 @@ pub fn manage_file(
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .context("Claude hooks 格式错误，未作修改")?;
-        for (event, matcher) in EVENTS {
+        for (event, matcher) in events(handler) {
             hooks
-                .entry(event)
+                .entry(*event)
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
                 .context("Claude hook 分组格式错误，未作修改")?
@@ -481,48 +641,50 @@ pub fn manage_file(
         }
     }
     let bytes = serde_json::to_vec_pretty(&root)?;
-    let existing_perms = fs::symlink_metadata(path)
+    // The replacement keeps the owner and mode of the file it replaces.
+    let source = fs::symlink_metadata(path)
         .ok()
-        .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
-        .map(|meta| meta.permissions());
-    let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent_dir)?;
-    crate::session_delete::atomic_replace_file(
-        path,
-        "agenthub-hooks",
-        None,
-        existing_perms,
-        |file| {
-            file.write_all(&bytes)?;
-            Ok(())
-        },
-        || {
-            #[cfg(test)]
-            SETTINGS_CHECKPOINT.with(|slot| {
-                if let Some(hook) = slot.borrow_mut().as_mut() {
-                    hook(path);
-                }
-            });
-            ensure!(
-                read(path)? == before
-                    && before_stamp
-                        == if path.exists() {
-                            Some(super::reader::stamp(path)?)
-                        } else {
-                            None
-                        },
-                "{label} 设置已被其他程序修改，请刷新后重试"
-            );
-            Ok(())
-        },
-    )?;
+        .filter(|meta| meta.is_file() && !meta.file_type().is_symlink());
+    let write = || -> Result<()> {
+        fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        crate::session_delete::atomic_replace_file(
+            path,
+            "agenthub-hooks",
+            source.as_ref(),
+            None,
+            |file| {
+                file.write_all(&bytes)?;
+                Ok(())
+            },
+            || {
+                #[cfg(test)]
+                SETTINGS_CHECKPOINT.with(|slot| {
+                    if let Some(hook) = slot.borrow_mut().as_mut() {
+                        hook(path);
+                    }
+                });
+                ensure!(
+                    read(path)? == before
+                        && before_stamp
+                            == if path.exists() {
+                                Some(super::reader::stamp(path)?)
+                            } else {
+                                None
+                            },
+                    "{label} 设置已被其他程序修改，请刷新后重试"
+                );
+                Ok(())
+            },
+        )
+    };
+    write().map_err(|error| crate::platform::read_only_hint(error, managed_root(path, handler)))?;
     ensure!(
         read(path)?.as_deref() == Some(bytes.as_slice()),
         "{label} 设置读回发生变化，请刷新后检查"
     );
     Ok(ClaudeHooksStatus {
         changed: true,
-        ..status_for_handler(path, &root, binary, config, handler)
+        ..inspect(path, &root, binary, config, handler).status
     })
 }
 
@@ -530,287 +692,8 @@ pub fn manage_file(
 type SettingsHook = Box<dyn FnMut(&Path)>;
 #[cfg(test)]
 thread_local! { static SETTINGS_CHECKPOINT: std::cell::RefCell<Option<SettingsHook>> = const { std::cell::RefCell::new(None) }; }
+#[cfg(all(test, unix))]
+thread_local! { static FAKE_EUID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) }; }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn merge_repair_remove_preserve_user_hooks_and_reject_conflicts() {
-        let dir = std::env::temp_dir().join(format!("claude-hooks-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&dir).unwrap();
-        let binary = dir.join("agenthub-webd");
-        fs::write(&binary, "fixture").unwrap();
-        let config = dir.join("fixture.toml");
-        let path = dir.join("settings.json");
-        let original = json!({"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"user-fixture","args":[]}]}]}});
-        fs::write(&path, original.to_string()).unwrap();
-        let run = |action| {
-            manage_file(
-                &path,
-                HANDLER,
-                "Claude",
-                &binary,
-                &config,
-                ClaudeHooksRequest {
-                    action,
-                    confirmed: true,
-                },
-            )
-        };
-        let status = run(ClaudeHooksAction::Install).unwrap();
-        assert!(status.installed && status.config_path == path.display().to_string());
-        assert!(!run(ClaudeHooksAction::Install).unwrap().changed);
-        let installed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(installed["theme"], "dark");
-        assert_eq!(installed["hooks"]["Stop"][0], original["hooks"]["Stop"][0]);
-        assert_eq!(
-            installed["hooks"]["Stop"][1]["hooks"][0]["args"][2],
-            HANDLER
-        );
-        assert_eq!(installed["hooks"]["Stop"][1]["hooks"][0]["async"], true);
-        assert!(!run(ClaudeHooksAction::Remove).unwrap().installed);
-        assert!(!run(ClaudeHooksAction::Remove).unwrap().changed);
-
-        SETTINGS_CHECKPOINT.with(|s| {
-            *s.borrow_mut() = Some(Box::new(|p| fs::write(p, "{\"concurrent\":true}").unwrap()))
-        });
-        assert!(run(ClaudeHooksAction::Install).is_err());
-        SETTINGS_CHECKPOINT.with(|s| *s.borrow_mut() = None);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"concurrent\":true}");
-        for broken in ["{broken", "[]", "{\"hooks\":{\"Stop\":false}}"] {
-            fs::write(&path, broken).unwrap();
-            assert!(run(ClaudeHooksAction::Install).is_err());
-            assert_eq!(fs::read_to_string(&path).unwrap(), broken);
-        }
-
-        // Grok hook cleans legacy claude-hook / misplaced top-level keys, omits async and empty matcher.
-        let grok_path = dir.join("grok/hooks/agenthub.json");
-        fs::create_dir_all(grok_path.parent().unwrap()).unwrap();
-        fs::write(
-            &grok_path,
-            serde_json::to_vec(&json!({
-                "Stop": [{"hooks": [expected_for_handler(&binary, &config, GROK_HANDLER)]}],
-                "Notification": [{"hooks": [{"type": "command", "command": "/usr/local/bin/user-grok-hook"}]}],
-                "hooks": {
-                    "Stop": [{"matcher": "", "hooks": [expected_for_handler(&binary, &config, HANDLER)]}]
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let run_grok = |action| {
-            manage_file(
-                &grok_path,
-                GROK_HANDLER,
-                "Grok",
-                &binary,
-                &config,
-                ClaudeHooksRequest {
-                    action,
-                    confirmed: true,
-                },
-            )
-        };
-        assert_eq!(
-            run_grok(ClaudeHooksAction::Status).unwrap().managed_count,
-            2
-        );
-        let grok_st = run_grok(ClaudeHooksAction::Install).unwrap();
-        assert!(grok_st.installed && grok_st.managed_count == 3);
-        assert!(configured_path(&grok_path, &binary, GROK_HANDLER));
-        let grok_json: Value = serde_json::from_slice(&fs::read(&grok_path).unwrap()).unwrap();
-        assert!(grok_json.get("Stop").is_none());
-        assert_eq!(
-            grok_json["Notification"][0]["hooks"][0]["command"],
-            "/usr/local/bin/user-grok-hook"
-        );
-        assert!(grok_json["hooks"]["Stop"][0].get("matcher").is_none());
-        assert!(grok_json["hooks"]["Stop"][0]["hooks"][0]
-            .get("async")
-            .is_none());
-        let grok_rem = run_grok(ClaudeHooksAction::Remove).unwrap();
-        assert!(!grok_rem.installed && grok_rem.managed_count == 0);
-
-        // Antigravity hook registers Stop under top-level "agenthub" and cleans command-style or args-style "hooks".
-        let agy_path = dir.join("gemini/config/hooks.json");
-        fs::create_dir_all(agy_path.parent().unwrap()).unwrap();
-        fs::write(
-            &agy_path,
-            serde_json::to_vec(&json!({
-                "cargo-target-gc": {
-                    "enabled": true,
-                    "Stop": [{"type": "command", "command": "/bin/true", "decision": "stop", "timeout": 10}]
-                },
-                "hooks": {
-                    "AfterAgent": [{"matcher": "*", "hooks": [
-                        {"name": "agenthub-antigravity-hook", "type": "command", "command": antigravity_command_string(&binary, &config), "timeout": 10000},
-                        {"name": "agenthub-third-party", "type": "command", "command": "/opt/other/bin/agenthub-custom", "timeout": 5000}
-                    ]}]
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let run_agy = |action| {
-            manage_file(
-                &agy_path,
-                ANTIGRAVITY_HANDLER,
-                "Antigravity",
-                &binary,
-                &config,
-                ClaudeHooksRequest {
-                    action,
-                    confirmed: true,
-                },
-            )
-        };
-        assert_eq!(run_agy(ClaudeHooksAction::Status).unwrap().managed_count, 1);
-        let agy_st = run_agy(ClaudeHooksAction::Install).unwrap();
-        assert!(agy_st.installed && agy_st.managed_count == 1);
-        assert!(configured_path(&agy_path, &binary, ANTIGRAVITY_HANDLER));
-        let agy_json: Value = serde_json::from_slice(&fs::read(&agy_path).unwrap()).unwrap();
-        assert_eq!(
-            agy_json["hooks"]["AfterAgent"][0]["hooks"][0]["command"],
-            "/opt/other/bin/agenthub-custom"
-        );
-        assert_eq!(agy_json["cargo-target-gc"]["enabled"], true);
-        assert_eq!(agy_json["cargo-target-gc"]["Stop"][0]["decision"], "stop");
-        assert_eq!(agy_json["agenthub"]["enabled"], true);
-        let agy_rem = run_agy(ClaudeHooksAction::Remove).unwrap();
-        assert!(!agy_rem.installed && agy_rem.managed_count == 0);
-        let agy_after: Value = serde_json::from_slice(&fs::read(&agy_path).unwrap()).unwrap();
-        assert!(
-            agy_after.get("agenthub").is_none()
-                && agy_after["cargo-target-gc"]["enabled"] == true
-                && agy_after["cargo-target-gc"]["Stop"][0]["decision"] == "stop"
-                && agy_after["hooks"]["AfterAgent"][0]["hooks"][0]["name"]
-                    == "agenthub-third-party"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn preserves_other_binary_agenthub_named_entries_and_cargo_target_gc_decision_stop_while_cleaning_legacy_residuals(
-    ) {
-        let dir =
-            std::env::temp_dir().join(format!("claude-hooks-strict-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        let binary = dir.join("agenthub-webd");
-        fs::write(&binary, "fixture").unwrap();
-        let config = dir.join("fixture.toml");
-        let agy_path = dir.join("hooks.json");
-
-        // 1. Other binary's `agenthub-*` entry + 2. cargo-target-gc's decision:stop + 3. legacy format residual
-        fs::write(
-            &agy_path,
-            serde_json::to_vec(&json!({
-                "cargo-target-gc": {
-                    "enabled": true,
-                    "Stop": [{
-                        "type": "command",
-                        "command": "~/.codex/bin/cargo-target-gc",
-                        "decision": "stop",
-                        "timeout": 10
-                    }]
-                },
-                "hooks": {
-                    "Stop": [{
-                        "matcher": "*",
-                        "hooks": [
-                            {
-                                "name": "agenthub-other-binary",
-                                "type": "command",
-                                "command": "/usr/local/bin/other-tool",
-                                "args": ["--flag"]
-                            },
-                            expected_for_handler(&binary, &config, ANTIGRAVITY_HANDLER)
-                        ]
-                    }]
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let status = manage_file(
-            &agy_path,
-            ANTIGRAVITY_HANDLER,
-            "Antigravity",
-            &binary,
-            &config,
-            ClaudeHooksRequest {
-                action: ClaudeHooksAction::Install,
-                confirmed: true,
-            },
-        )
-        .unwrap();
-        assert!(status.installed);
-        assert_eq!(status.managed_count, 1);
-
-        let after_install: Value = serde_json::from_slice(&fs::read(&agy_path).unwrap()).unwrap();
-        // 1. Other binary's agenthub-* entry is preserved
-        assert_eq!(
-            after_install["hooks"]["Stop"][0]["hooks"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            after_install["hooks"]["Stop"][0]["hooks"][0]["name"],
-            "agenthub-other-binary"
-        );
-        assert_eq!(
-            after_install["hooks"]["Stop"][0]["hooks"][0]["command"],
-            "/usr/local/bin/other-tool"
-        );
-        // 2. cargo-target-gc's decision:stop is preserved
-        assert_eq!(
-            after_install["cargo-target-gc"]["Stop"][0]["decision"],
-            "stop"
-        );
-        // 3. Legacy format residual for our binary was removed, and top-level agenthub.Stop is installed
-        assert_eq!(after_install["agenthub"]["enabled"], true);
-        assert_eq!(
-            after_install["agenthub"]["Stop"].as_array().unwrap().len(),
-            1
-        );
-
-        // Also verify when only legacy format residuals exist under `hooks`, the entire `hooks` key is cleaned
-        fs::write(
-            &agy_path,
-            serde_json::to_vec(&json!({
-                "cargo-target-gc": {
-                    "enabled": true,
-                    "Stop": [{"type": "command", "command": "~/.codex/bin/cargo-target-gc", "decision": "stop"}]
-                },
-                "hooks": {
-                    "Stop": [{"matcher": "*", "hooks": [expected_for_handler(&binary, &config, ANTIGRAVITY_HANDLER)]}]
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let status2 = manage_file(
-            &agy_path,
-            ANTIGRAVITY_HANDLER,
-            "Antigravity",
-            &binary,
-            &config,
-            ClaudeHooksRequest {
-                action: ClaudeHooksAction::Install,
-                confirmed: true,
-            },
-        )
-        .unwrap();
-        assert!(status2.installed);
-        let after_clean: Value = serde_json::from_slice(&fs::read(&agy_path).unwrap()).unwrap();
-        assert!(after_clean.get("hooks").is_none());
-        assert_eq!(
-            after_clean["cargo-target-gc"]["Stop"][0]["decision"],
-            "stop"
-        );
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-}
+mod tests;

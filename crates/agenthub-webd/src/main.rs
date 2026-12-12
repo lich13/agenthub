@@ -107,6 +107,7 @@ async fn run(cli: Cli) -> Result<()> {
         Some(path) => path,
         None => PlatformPaths::current()?.config_file,
     };
+    claude_hook::bind_config_path(&config_path);
     if matches!(
         cli.command,
         Command::ClaudeHook | Command::GrokHook | Command::PiHook | Command::AntigravityHook { .. }
@@ -912,55 +913,48 @@ fn ensure_probe_hook(
     true
 }
 
-fn refresh_managed_provider_hooks(_config: &Config) -> Result<()> {
-    // Each host renders the Pi extension for itself: the desktop wakes its
-    // local monitor, the Linux service polls. Edited copies stay untouched.
+/// Brings this instance's own managed Pi extension and hook entries up to
+/// this release, for its binary and its config file. Edited, foreign, and
+/// other instances' entries stay as they are.
+fn refresh_managed_provider_hooks(config_path: &Path) -> Result<()> {
     #[cfg(not(test))]
     {
-        let pi = PlatformPaths::current().and_then(|platform| {
-            agenthub_core::services::use_cases::AgentHubUseCases::new(&platform)
-                .pi()?
-                .repair_extension()
-        });
-        match pi {
+        use agenthub_core::{claude::hooks::HookProvider, services::use_cases::AgentHubUseCases};
+        let mut platform = PlatformPaths::current()?;
+        platform.config_file = config_path.to_path_buf();
+        match AgentHubUseCases::new(&platform)
+            .pi()
+            .and_then(|pi| pi.repair_extension())
+        {
             Ok(true) => tracing::info!("updated the managed Pi extension"),
             Ok(false) => {}
             Err(error) => tracing::warn!(%error, "could not check the managed Pi extension"),
         }
-    }
-    #[cfg(all(target_os = "macos", not(test)))]
-    {
-        let platform = PlatformPaths::current()?;
-        let binary = platform.daemon_binary();
-        if binary.is_file() {
+        if platform.daemon_binary().is_file() {
             for provider in [
-                agenthub_core::claude::hooks::HookProvider::Grok,
-                agenthub_core::claude::hooks::HookProvider::Antigravity,
+                HookProvider::Claude,
+                HookProvider::Grok,
+                HookProvider::Antigravity,
             ] {
-                if let Ok(status) = agenthub_core::claude::hooks::manage_provider(
-                    provider,
-                    &binary,
-                    &platform.config_file,
-                    agenthub_core::claude::hooks::ClaudeHooksRequest {
-                        action: agenthub_core::claude::hooks::ClaudeHooksAction::Status,
-                        confirmed: false,
-                    },
-                ) {
-                    if status.managed_count > 0 && !status.installed {
-                        let _ = agenthub_core::claude::hooks::manage_provider(
-                            provider,
-                            &binary,
-                            &platform.config_file,
-                            agenthub_core::claude::hooks::ClaudeHooksRequest {
-                                action: agenthub_core::claude::hooks::ClaudeHooksAction::Install,
-                                confirmed: true,
-                            },
-                        );
+                match AgentHubUseCases::new(&platform)
+                    .probe()
+                    .repair_provider_hooks(provider)
+                {
+                    Ok(true) => {
+                        tracing::info!(provider = provider.label(), "updated managed hooks")
                     }
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(
+                        %error,
+                        provider = provider.label(),
+                        "could not check managed hooks"
+                    ),
                 }
             }
         }
     }
+    #[cfg(test)]
+    let _ = config_path;
     Ok(())
 }
 
@@ -1274,7 +1268,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         "Management API is available only on Linux"
     );
     let config = Config::load_runtime(&config_path)?;
-    refresh_managed_provider_hooks(&config)?;
+    refresh_managed_provider_hooks(&config_path)?;
     let db = open_panel_db(&config)?;
     db.bind_legacy_panel_records()?;
     let state = AppState::new(config.clone(), db).with_config_path(config_path.clone());

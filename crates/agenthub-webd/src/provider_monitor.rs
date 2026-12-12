@@ -70,7 +70,7 @@ pub(crate) async fn run_with_fresh_loader(
             fresh_config,
             provider == NativeProvider::Claude
                 && provider.enabled(config)
-                && super::claude_hook::installed(),
+                && super::claude_hook::config_path().is_some_and(super::claude_hook::installed),
             provider.enabled(config),
         )?;
     }

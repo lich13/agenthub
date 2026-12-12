@@ -219,6 +219,36 @@ struct Parsed {
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }
+/// The questions of an `AskUserQuestion` call's input, each with its
+/// options. The transcript and the `PermissionRequest` hook word it alike.
+pub fn question_body(input: &Value) -> String {
+    input["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|q| {
+            let question = field(q, "question");
+            if question.is_empty() {
+                return None;
+            }
+            let options = q
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|opts| {
+                    opts.iter()
+                        .filter_map(|o| {
+                            o.as_str()
+                                .or_else(|| o.get("label").and_then(Value::as_str))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                })
+                .unwrap_or_default();
+            Some(format!("{question}\n{options}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
 const MAX_LOCATED_SESSIONS: usize = 20_000;
 type LocatedSessionKey = (PathBuf, String);
 type LocatedSessionsCache = crate::lru::BoundedLruMap<LocatedSessionKey, PathBuf>;

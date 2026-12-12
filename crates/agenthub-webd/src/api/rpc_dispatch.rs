@@ -51,6 +51,8 @@ remote_handlers! {
     rpc_commands::CLAUDE_RENAME => providers::handle_claude_rename,
     rpc_commands::CLAUDE_DELETE_PREVIEW => providers::handle_claude_delete_preview,
     rpc_commands::CLAUDE_DELETE_EXECUTE => providers::handle_claude_delete_execute,
+    rpc_commands::CLAUDE_HOOKS_STATUS => providers::handle_claude_hooks_status,
+    rpc_commands::CLAUDE_HOOKS => providers::handle_claude_hooks,
     rpc_commands::ANTIGRAVITY_LIST => providers::handle_antigravity_list,
     rpc_commands::ANTIGRAVITY_DETAIL => providers::handle_antigravity_detail,
     rpc_commands::ANTIGRAVITY_RENAME => providers::handle_antigravity_rename,
@@ -187,9 +189,43 @@ mod tests {
         let status: Value = serde_json::from_str(raw.get()).unwrap();
         assert_eq!(status["installed"], true);
         assert_eq!(status["changed"], true);
+        // The extension wakes this instance's monitor with its own config.
+        let wake = |instance: &AppState| {
+            let platform = instance.platform();
+            format!(
+                "const WAKE: string[] | null = [{}, \"--config\", {}, \"pi-hook\"];",
+                serde_json::to_string(&platform.daemon_binary()).unwrap(),
+                serde_json::to_string(&platform.config_file).unwrap()
+            )
+        };
         let rendered = std::fs::read_to_string(&path).unwrap();
-        // The server never wakes a monitor through the extension; it polls.
-        assert!(rendered.contains("const WAKE: string[] | null = null;"));
+        assert!(rendered.contains(&wake(&st)));
+        assert!(rendered.contains(
+            "[\"/usr/local/bin/agenthub-webd\", \"--config\", \"/etc/agenthub-webd/config.toml\", \"pi-hook\"]"
+        ));
+        let named = st
+            .clone()
+            .with_config_path("/etc/agenthub-webd-example/config.toml".into());
+        let raw = rpc_dispatch(named.clone(), "pi.extensionStatus".into(), Value::Null)
+            .await
+            .unwrap();
+        let status: Value = serde_json::from_str(raw.get()).unwrap();
+        assert_eq!(
+            status["installed"], false,
+            "another instance's wake command"
+        );
+        let raw = rpc_dispatch(
+            named.clone(),
+            "pi.extension".into(),
+            json!({"request": {"action": "install", "confirmed": true}}),
+        )
+        .await
+        .unwrap();
+        let status: Value = serde_json::from_str(raw.get()).unwrap();
+        assert_eq!(status["installed"], true);
+        let rendered = std::fs::read_to_string(&path).unwrap();
+        assert!(rendered.contains(&wake(&named)));
+        assert!(rendered.contains("\"/etc/agenthub-webd-example/config.toml\""));
         let raw = rpc_dispatch(
             st.clone(),
             "pi.extension".into(),
@@ -201,6 +237,115 @@ mod tests {
         assert_eq!(status["installed"], false);
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    #[tokio::test]
+    async fn provider_hooks_status_is_a_read_and_changes_need_a_confirmed_install_or_remove() {
+        let root =
+            std::env::temp_dir().join(format!("agenthub-rpc-hooks-{}", uuid::Uuid::new_v4()));
+        let claude = root.join("claude");
+        let grok = root.join("grok");
+        std::fs::create_dir_all(&claude).unwrap();
+        let _env = crate::api::test_support::AsyncEnvGuard::set_many(&[
+            ("CLAUDE_CONFIG_DIR", &claude),
+            ("GROK_HOME", &grok),
+        ])
+        .await;
+        // The fixture's own daemon binary, never the system's.
+        let platform = agenthub_core::platform::PlatformPaths {
+            data_dir: root.join("data"),
+            config_file: root.join("config.toml"),
+            service_kind: "fixture".into(),
+            ..agenthub_core::platform::PlatformPaths::linux_server()
+        };
+        let binary = platform.daemon_binary();
+        assert!(binary.starts_with(&root));
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "fixture").unwrap();
+        let st = state().with_platform(platform);
+        let settings = claude.join("settings.json");
+        for (provider, path) in [
+            ("claude", settings.clone()),
+            ("grok", grok.join("hooks/agenthub.json")),
+        ] {
+            let raw = rpc_dispatch(
+                st.clone(),
+                "claude.hooksStatus".into(),
+                json!({"provider": provider}),
+            )
+            .await
+            .unwrap();
+            let status: Value = serde_json::from_str(raw.get()).unwrap();
+            assert_eq!(status["installed"], false);
+            assert_eq!(status["managedCount"], 0);
+            assert_eq!(status["disabled"], false);
+            assert!(status.get("blockedReason").is_none());
+            assert_eq!(status["configPath"], path.display().to_string());
+        }
+        for args in [
+            Value::Null,
+            json!({}),
+            json!({"provider": "codex"}),
+            json!({"provider": "claude", "path": "/tmp/settings.json"}),
+            json!({"provider": "claude", "request": {"action": "status", "confirmed": true}}),
+        ] {
+            assert!(
+                rpc_dispatch(st.clone(), "claude.hooksStatus".into(), args.clone())
+                    .await
+                    .is_err(),
+                "{args}"
+            );
+        }
+        for args in [
+            json!({"provider": "claude", "request": {"action": "install"}}),
+            json!({"provider": "claude", "request": {"action": "install", "confirmed": false}}),
+            json!({"provider": "claude", "request": {"action": "status", "confirmed": true}}),
+            json!({"provider": "claude", "request": {"action": "install", "confirmed": true, "path": "/tmp/x.json"}}),
+            json!({"provider": "claude", "request": {"action": "install", "confirmed": true}, "path": "/tmp/x.json"}),
+            json!({"request": {"action": "install", "confirmed": true}}),
+            json!({"provider": "claude"}),
+            json!({}),
+        ] {
+            assert!(
+                rpc_dispatch(st.clone(), "claude.hooks".into(), args.clone())
+                    .await
+                    .is_err(),
+                "{args}"
+            );
+        }
+        assert!(!settings.exists());
+        for provider in ["claude", "grok"] {
+            let raw = rpc_dispatch(
+                st.clone(),
+                "claude.hooks".into(),
+                json!({"provider": provider, "request": {"action": "install", "confirmed": true}}),
+            )
+            .await
+            .unwrap();
+            let status: Value = serde_json::from_str(raw.get()).unwrap();
+            assert_eq!(status["installed"], true, "{provider}");
+            assert_eq!(status["changed"], true, "{provider}");
+        }
+        let installed: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(
+            installed["hooks"]["Stop"][0]["hooks"][0]["command"],
+            format!(
+                "'{}' --config '{}' claude-hook",
+                binary.display(),
+                root.join("config.toml").display()
+            )
+        );
+        let raw = rpc_dispatch(
+            st.clone(),
+            "claude.hooks".into(),
+            json!({"provider": "claude", "request": {"action": "remove", "confirmed": true}}),
+        )
+        .await
+        .unwrap();
+        let status: Value = serde_json::from_str(raw.get()).unwrap();
+        assert_eq!(status["installed"], false);
+        assert_eq!(status["managedCount"], 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

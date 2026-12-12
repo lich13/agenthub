@@ -43,6 +43,29 @@ pub(crate) fn provider_root(variable: &str, relative: &str) -> anyhow::Result<Pa
     }
 }
 
+/// The Linux service may write only the directories that existed when it
+/// started; elsewhere in a home it meets a read-only file system.
+pub(crate) fn read_only_message(dir: &std::path::Path) -> String {
+    format!(
+        "服务无权写入 {}：Linux 服务只能写入启动时已存在的目录。请由服务账号建立该目录后重启 agenthub-webd，再重试",
+        dir.display()
+    )
+}
+
+/// Replaces a read-only file system error with [`read_only_message`] for `dir`.
+pub(crate) fn read_only_hint(error: anyhow::Error, dir: &std::path::Path) -> anyhow::Error {
+    let read_only = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ReadOnlyFilesystem)
+    });
+    if read_only {
+        anyhow::anyhow!(read_only_message(dir))
+    } else {
+        error
+    }
+}
+
 impl PlatformPaths {
     pub fn current() -> anyhow::Result<Self> {
         match PlatformKind::current() {
@@ -628,6 +651,24 @@ pub fn decode_lsof_path(raw: &str) -> PathBuf {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn read_only_service_sandbox_explains_how_to_make_the_directory_writable() {
+        let dir = std::path::Path::new("/home/example/.pi/agent/extensions");
+        let sandboxed =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem))
+                .context("无法创建 Pi 扩展目录");
+        let message = read_only_hint(sandboxed, dir).to_string();
+        assert!(message.contains("/home/example/.pi/agent/extensions："));
+        assert!(message.contains("由服务账号建立该目录后重启 agenthub-webd"));
+
+        let other = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            .context("无法创建 Pi 扩展目录");
+        assert_eq!(
+            read_only_hint(other, dir).to_string(),
+            "无法创建 Pi 扩展目录"
+        );
+    }
 
     #[test]
     fn lsof_hex_escape_decoder_restores_utf8_chinese_paths() {

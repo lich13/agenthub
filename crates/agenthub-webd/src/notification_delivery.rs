@@ -508,7 +508,7 @@ fn claude_aliases(db: &PanelDb, candidate: &Candidate) -> Result<Vec<String>> {
         }
         Source::Native { delivery }
             if delivery.provider == native_probe::NativeProvider::Claude
-                && super::claude_hook::installed() =>
+                && super::claude_hook::config_path().is_some_and(super::claude_hook::installed) =>
         {
             let context = agenthub_core::claude::notification_context_for_key(
                 &agenthub_core::claude::ClaudePaths::default_for_user()?,
@@ -928,7 +928,7 @@ async fn process(
             }
             outcome
         } else if matches!(&candidate.source, Source::Native { delivery } if delivery.provider == native_probe::NativeProvider::Claude && delivery.event.prompt_id.is_none())
-            && super::claude_hook::installed()
+            && super::claude_hook::config_path().is_some_and(super::claude_hook::installed)
         {
             // Missing native promptId is not a license to use message uuid as
             // hook identity. Keep it in the existing bounded retry queue.

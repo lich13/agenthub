@@ -1,4 +1,5 @@
-//! Local Claude hook ingestion. Persist first; the existing monitor owns retries.
+//! Claude hook ingestion on the desktop and the Linux service. Persist
+//! first; the existing monitor owns retries.
 use agenthub_core::claude::{self, hooks, ClaudePaths};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -6,6 +7,7 @@ use serde_json::Value;
 use std::{
     io::Read,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -21,10 +23,44 @@ pub(super) struct HookEvent {
     pub identity: Option<String>,
 }
 
-pub(super) fn installed() -> bool {
+static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Records the config file this process runs with: the instance its hooks
+/// must name.
+pub(super) fn bind_config_path(path: &Path) {
+    let _ = CONFIG_PATH.set(path.to_path_buf());
+}
+
+/// The config file bound at startup, for code that only has a config loader.
+pub(super) fn config_path() -> Option<&'static Path> {
+    CONFIG_PATH.get().map(PathBuf::as_path)
+}
+
+/// Whether the managed Claude hook runs this binary with `config_path`, in
+/// this release's format, and is not disabled by `disableAllHooks`.
+pub(super) fn installed(config_path: &Path) -> bool {
     std::env::current_exe().is_ok_and(|binary| {
-        ClaudePaths::default_for_user().is_ok_and(|paths| hooks::configured(&paths, &binary))
+        ClaudePaths::default_for_user()
+            .is_ok_and(|paths| hooks::installed(&paths, &binary, config_path))
     })
+}
+
+/// The plan or questions a `PermissionRequest` waits on. Other tools keep
+/// their permission notification.
+fn permission_request(value: &Value) -> Option<String> {
+    let input = &value["tool_input"];
+    match value["tool_name"].as_str()? {
+        "ExitPlanMode" => Some(
+            input["plan"]
+                .as_str()
+                .map(str::trim)
+                .filter(|plan| !plan.is_empty())
+                .unwrap_or("计划已完成，等待确认")
+                .to_owned(),
+        ),
+        "AskUserQuestion" => Some(claude::question_body(input)),
+        _ => None,
+    }
 }
 
 /// The Stop payload lists in-flight background work so a hook can tell a
@@ -59,6 +95,11 @@ pub(super) fn parse(value: &Value) -> Result<Option<HookEvent>> {
             ("reply_needed", get("message").to_string(), false)
         }
         ("Notification", "idle_prompt") => ("completion", String::new(), true),
+        // Observed only: the hook prints no decision, so Claude Code still asks.
+        ("PermissionRequest", _) => match permission_request(value) {
+            Some(body) => ("reply_needed", body, false),
+            None => return Ok(None),
+        },
         ("StopFailure", _) => (
             "failure",
             format!(
@@ -142,11 +183,7 @@ pub(super) async fn run(config_path: &Path) -> Result<()> {
     let cache = super::monitor_start::DaemonMonitorCache::default();
     let load_config = || cache.load_config(config_path);
     let config = load_config()?;
-    let paths = ClaudePaths::default_for_user()?;
-    ensure!(
-        hooks::installed(&paths, &std::env::current_exe()?, config_path),
-        "managed hook is not installed"
-    );
+    ensure!(installed(config_path), "managed hook is not installed");
     let db = super::open_panel_db(&config)?;
     let bytes = agenthub_core::read_tasks::spawn_blocking(|| {
         let mut bytes = Vec::new();
@@ -214,5 +251,163 @@ mod tests {
         let mut failure = base("StopFailure");
         failure["background_tasks"] = serde_json::json!([{"id":"a1","type":"subagent","status":"running","description":"Fixture agent"}]);
         assert_eq!(parse(&failure).unwrap().unwrap().kind, "failure");
+    }
+
+    #[test]
+    fn permission_requests_report_plans_and_questions_and_ignore_other_tools() {
+        let _env_guard = crate::api::test_support::CONFIG_ENV_LOCK.blocking_lock();
+        let root = ClaudePaths::default_for_user().unwrap().projects;
+        let request = |tool: &str, input: Value| serde_json::json!({"hook_event_name":"PermissionRequest", "tool_name":tool, "tool_input":input, "session_id":"fixture", "prompt_id":"prompt-fixture", "transcript_path":root.join("fixture/session.jsonl")});
+        let plan = parse(&request(
+            "ExitPlanMode",
+            serde_json::json!({"plan":"Fixture plan\nShip the change"}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.kind, "reply_needed");
+        assert!(plan.body.contains("Fixture plan") && !plan.idle);
+        assert_eq!(plan.prompt_id.as_deref(), Some("prompt-fixture"));
+        for empty in [serde_json::json!({}), serde_json::json!({"plan":"  "})] {
+            let event = parse(&request("ExitPlanMode", empty)).unwrap().unwrap();
+            assert_eq!(event.body, "计划已完成，等待确认");
+        }
+        let question = parse(&request(
+            "AskUserQuestion",
+            serde_json::json!({"questions":[{"question":"Which fixture option?","header":"Fixture","options":[{"label":"One","description":"First"},{"label":"Two","description":"Second"}],"multiSelect":false}]}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(question.kind, "reply_needed");
+        assert!(question.body.contains("Which fixture option?") && question.body.contains("One"));
+        for tool in ["Bash", "Edit", ""] {
+            assert!(parse(&request(tool, serde_json::json!({})))
+                .unwrap()
+                .is_none());
+        }
+        // Grok runs Claude's hooks in its compatibility mode; a transcript
+        // outside Claude's projects is refused, and the CLI still exits 0.
+        let mut foreign = request("ExitPlanMode", serde_json::json!({"plan":"Fixture plan"}));
+        foreign["transcript_path"] = "/home/example/.grok/sessions/fixture/updates.jsonl".into();
+        assert!(parse(&foreign).is_err());
+        let mut stop = foreign.clone();
+        stop["hook_event_name"] = "Stop".into();
+        assert!(parse(&stop).is_err());
+    }
+
+    #[tokio::test]
+    async fn plan_permission_request_shares_one_claim_with_its_notice_and_polling() {
+        use agenthub_core::native_probe::{NativeProvider, NativeScan};
+        let server = crate::tests::TestHttpServer::start_n(
+            1,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"code\":200}",
+        );
+        let (mut config, sandbox_root) = crate::api::test_support::sandboxed_test_config();
+        config.probe.enabled = true;
+        config.probe.notifications.enabled = true;
+        config.probe.notifications.server_url = server.url();
+        config.probe.notifications.notify_claude = true;
+        config.probe.notifications.notify_claude_reply_needed = true;
+        let db = agenthub_core::db::PanelDb::open_with_secret_box(
+            ":memory:",
+            agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        db.set_secret_setting_bytes("probe_bark_device_key", b"fixture-device")
+            .unwrap();
+        let claude_config_dir = sandbox_root.join("claude");
+        let _env_guard = crate::api::test_support::AsyncEnvGuard::set_many(&[(
+            "CLAUDE_CONFIG_DIR",
+            &claude_config_dir,
+        )])
+        .await;
+        let load = || Ok(config.clone());
+        db.sync_notification_channels_from_config(&load).unwrap();
+        db.stage_native_notifications_from_config(
+            NativeProvider::Claude,
+            &NativeScan::default(),
+            &load,
+            false,
+            true,
+        )
+        .unwrap();
+
+        let projects = ClaudePaths::default_for_user().unwrap().projects;
+        std::fs::create_dir_all(projects.join("fixture")).unwrap();
+        let session = "00000000-0000-4000-8000-000000000021";
+        let path = projects.join("fixture/plan.jsonl");
+        let at = |offset: i64| {
+            jiff::Timestamp::from_millisecond(
+                jiff::Timestamp::now().as_millisecond() + 1_000 + offset,
+            )
+            .unwrap()
+            .to_string()
+        };
+        let prompt = serde_json::json!({"type":"user","uuid":"request","parentUuid":null,"promptId":"prompt-plan","sessionId":session,"version":"2.1.322","cwd":"/fixture/project","timestamp":at(0),"message":{"role":"user","content":"Plan fixture"}});
+        let call = serde_json::json!({"type":"assistant","uuid":"plan","parentUuid":"request","sessionId":session,"version":"2.1.322","cwd":"/fixture/project","timestamp":at(1),"message":{"role":"assistant","content":[{"type":"tool_use","id":"plan-call","name":"ExitPlanMode","input":{"plan":"Fixture plan\nShip the change"}}],"stop_reason":"tool_use"}});
+        std::fs::write(&path, format!("{prompt}\n{call}\n")).unwrap();
+        let hook = |event: &str, extra: Value| {
+            let mut value = serde_json::json!({"session_id":session, "prompt_id":"prompt-plan", "transcript_path":path, "hook_event_name":event});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parse(&value).unwrap().unwrap()
+        };
+        let request = hook(
+            "PermissionRequest",
+            serde_json::json!({"tool_name":"ExitPlanMode","tool_input":{"plan":"Fixture plan\nShip the change"}}),
+        );
+        assert_eq!(request.kind, "reply_needed");
+        crate::notification_delivery::claude_hook(&load, &db, request, Duration::from_secs(3))
+            .await
+            .unwrap();
+        // The idle permission notice of the same prompt claims the same
+        // prompt-level key and sends nothing more.
+        let notice = hook(
+            "Notification",
+            serde_json::json!({"notification_type":"permission_prompt","message":"Claude needs your permission"}),
+        );
+        assert_eq!(notice.kind, "authorization");
+        crate::notification_delivery::claude_hook(&load, &db, notice, Duration::from_secs(3))
+            .await
+            .unwrap();
+        // Polling finds the plan in the transcript and is claimed already.
+        let scan = agenthub_core::native_probe::scan(NativeProvider::Claude).unwrap();
+        assert_eq!(scan.errors, 0);
+        db.stage_native_notifications_from_config(NativeProvider::Claude, &scan, &load, true, true)
+            .unwrap();
+        let (deliveries, _) = db
+            .pending_native_deliveries_with_retired(100, Some(NativeProvider::Claude))
+            .unwrap();
+        for delivery in deliveries {
+            if db.claim_native_delivery(&delivery.event_key).unwrap() {
+                let outcome = crate::notification_delivery::native(
+                    &load,
+                    &db,
+                    &delivery,
+                    Duration::from_secs(3),
+                )
+                .await
+                .unwrap();
+                db.finish_native_delivery(&delivery, serde_json::to_value(outcome).unwrap())
+                    .unwrap();
+            }
+        }
+        assert!(server.request().contains("Fixture plan"));
+        // Polling records the plan under the claim the hook already sent.
+        let events = db.list_probe_events(20).unwrap();
+        assert!(!events.is_empty());
+        for event in &events {
+            assert_eq!(event.kind, "reply_needed");
+            assert_eq!(
+                event.payload["notification_event_key"],
+                events[0].payload["notification_event_key"]
+            );
+            assert_eq!(
+                event.payload["bark_status"], "sent",
+                "a second claim would reach the closed Bark fixture and fail"
+            );
+        }
+        let _ = std::fs::remove_dir_all(sandbox_root);
     }
 }

@@ -386,35 +386,12 @@ impl Parser {
             self.calls.insert(call.into(), self.parsed.events.len());
         }
         if name == "AskUserQuestion" && !call.is_empty() {
-            if let (Some(turn), Some(ts), Some(qs)) = (
+            if let (Some(turn), Some(ts), Some(input)) = (
                 &self.turn,
                 millis(field(record, "timestamp")),
-                part.pointer("/input/questions").and_then(Value::as_array),
+                part.get("input"),
             ) {
-                let body = qs
-                    .iter()
-                    .filter_map(|q| {
-                        let question = field(q, "question");
-                        if question.is_empty() {
-                            return None;
-                        }
-                        let options = q
-                            .get("options")
-                            .and_then(Value::as_array)
-                            .map(|opts| {
-                                opts.iter()
-                                    .filter_map(|o| {
-                                        o.as_str()
-                                            .or_else(|| o.get("label").and_then(Value::as_str))
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(" / ")
-                            })
-                            .unwrap_or_default();
-                        Some(format!("{question}\n{options}"))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
+                let body = question_body(input);
                 if !body.trim().is_empty() {
                     self.questions.insert(
                         call.into(),

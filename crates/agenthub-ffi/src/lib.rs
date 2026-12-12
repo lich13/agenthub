@@ -35,7 +35,6 @@ pub struct AgentHubCommandAccess {
 #[no_mangle]
 pub unsafe extern "C" fn agenthub_ffi_command_access(
     command_utf8: *const c_char,
-    hook_status: bool,
 ) -> AgentHubCommandAccess {
     use agenthub_core::services::commands::{desktop_command_is_read, is_allowed_rpc_command};
     let command = if command_utf8.is_null() {
@@ -48,7 +47,7 @@ pub unsafe extern "C" fn agenthub_ffi_command_access(
     };
     AgentHubCommandAccess {
         remote: is_allowed_rpc_command(command),
-        read_only: desktop_command_is_read(command, hook_status),
+        read_only: desktop_command_is_read(command),
     }
 }
 

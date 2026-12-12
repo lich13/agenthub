@@ -1,4 +1,5 @@
 use crate::{
+    claude::hooks::{self, ClaudeHooksAction, ClaudeHooksRequest, ClaudeHooksStatus, HookProvider},
     codex::{self, CodexPaths, ThreadStatus, ThreadSummary},
     config::Config,
     platform::PlatformPaths,
@@ -37,21 +38,51 @@ impl<'a> ProbeUseCases<'a> {
         Self { platform }
     }
 
-    pub fn provider_hooks(
+    /// The managed hook of `provider` for this host's monitor: its binary and
+    /// this instance's config.
+    pub fn provider_hooks_status(self, provider: HookProvider) -> Result<ClaudeHooksStatus> {
+        hooks::manage_provider(
+            provider,
+            &self.platform.daemon_binary(),
+            &self.platform.config_file,
+            ClaudeHooksRequest {
+                action: ClaudeHooksAction::Status,
+                confirmed: false,
+            },
+        )
+    }
+
+    /// Installs or removes the managed hook of `provider`; only a confirmed
+    /// `install` or `remove` is accepted.
+    pub fn manage_provider_hooks(
         self,
-        provider: crate::claude::hooks::HookProvider,
-        request: crate::claude::hooks::ClaudeHooksRequest,
-    ) -> Result<crate::claude::hooks::ClaudeHooksStatus> {
+        provider: HookProvider,
+        request: ClaudeHooksRequest,
+    ) -> Result<ClaudeHooksStatus> {
         anyhow::ensure!(
-            self.platform.kind == crate::platform::PlatformKind::Macos,
-            "{} hooks 仅支持本机 macOS 设置",
+            request.action != ClaudeHooksAction::Status,
+            "claude.hooks 只支持 install 或 remove"
+        );
+        anyhow::ensure!(
+            request.confirmed,
+            "{} hooks 安装或移除需要明确确认",
             provider.label()
         );
-        crate::claude::hooks::manage_provider(
+        hooks::manage_provider(
             provider,
             &self.platform.daemon_binary(),
             &self.platform.config_file,
             request,
+        )
+    }
+
+    /// Rewrites this instance's own stale hook entries; see
+    /// [`hooks::repair_provider`]. Returns whether the file was rewritten.
+    pub fn repair_provider_hooks(self, provider: HookProvider) -> Result<bool> {
+        hooks::repair_provider(
+            provider,
+            &self.platform.daemon_binary(),
+            &self.platform.config_file,
         )
     }
 

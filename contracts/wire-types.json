@@ -208,6 +208,14 @@
       "rust": "crates/agenthub-core/src/provider_sessions.rs#ProviderSessionDetail",
       "swift": "macos/Sources/AgentHubCore/Models/ProviderSearchAndGfmModels.swift#ProviderSessionDetail"
     },
+    "ProviderHooksRequest": {
+      "inlineSwift": "Inline Swift Codable or dictionary envelope; verified in FFI dispatch.rs and Swift parity tests.",
+      "rust": "crates/agenthub-core/src/claude/hooks.rs#ProviderHooksRequest"
+    },
+    "ProviderHooksStatusRequest": {
+      "inlineSwift": "Inline Swift Codable or dictionary envelope; verified in FFI dispatch.rs and Swift parity tests.",
+      "rust": "crates/agenthub-core/src/claude/hooks.rs#ProviderHooksStatusRequest"
+    },
     "ProviderListRequest": {
       "inlineSwift": "Inline Swift Codable or dictionary envelope; verified in FFI dispatch.rs and Swift parity tests.",
       "rust": "crates/agenthub-core/src/provider_sessions.rs#ProviderListRequest"
@@ -1253,6 +1261,20 @@
               "serde (default)"
             ],
             "type": "String"
+          },
+          {
+            "name": "disabled",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "blocked_reason",
+            "serde": [
+              "serde (default , skip_serializing_if = \"Option::is_none\")"
+            ],
+            "type": "Option < String >"
           }
         ],
         "kind": "struct",
@@ -1281,6 +1303,37 @@
             "name": "Antigravity",
             "serde": []
           }
+        ]
+      },
+      "ProviderHooksRequest": {
+        "fields": [
+          {
+            "name": "provider",
+            "serde": [],
+            "type": "HookProvider"
+          },
+          {
+            "name": "request",
+            "serde": [],
+            "type": "ClaudeHooksRequest"
+          }
+        ],
+        "kind": "struct",
+        "serde": [
+          "serde (rename_all = \"camelCase\" , deny_unknown_fields)"
+        ]
+      },
+      "ProviderHooksStatusRequest": {
+        "fields": [
+          {
+            "name": "provider",
+            "serde": [],
+            "type": "HookProvider"
+          }
+        ],
+        "kind": "struct",
+        "serde": [
+          "serde (rename_all = \"camelCase\" , deny_unknown_fields)"
         ]
       }
     },
@@ -7534,6 +7587,13 @@
             "type": "bool"
           },
           {
+            "name": "provider_hooks",
+            "serde": [
+              "serde (default)"
+            ],
+            "type": "bool"
+          },
+          {
             "name": "systemd",
             "serde": [],
             "type": "bool"
@@ -8427,24 +8487,6 @@
       }
     },
     "crates/agenthub-ffi/src/commands/dispatch.rs": {
-      "ClaudeHooksArgs": {
-        "fields": [
-          {
-            "name": "request",
-            "serde": [],
-            "type": "ClaudeHooksRequest"
-          },
-          {
-            "name": "provider",
-            "serde": [],
-            "type": "Option < HookProvider >"
-          }
-        ],
-        "kind": "struct",
-        "serde": [
-          "serde (rename_all = \"camelCase\")"
-        ]
-      },
       "GrokDetailArgs": {
         "fields": [
           {

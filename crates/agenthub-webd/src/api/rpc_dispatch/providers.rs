@@ -1,6 +1,9 @@
 use super::*;
 use agenthub_core::{
-    claude::{hooks::ClaudeHooksRequest, ClaudeDeleteRequest, ClaudeDetailRequest},
+    claude::{
+        hooks::{ClaudeHooksRequest, ProviderHooksRequest, ProviderHooksStatusRequest},
+        ClaudeDeleteRequest, ClaudeDetailRequest,
+    },
     grok::GrokDeleteRequest,
     native_probe::NativeProvider,
     platform::PlatformPaths,
@@ -158,6 +161,26 @@ pub(super) async fn handle_claude_delete_execute(state: AppState, args: Value) -
         .await
         .map_err(anyhow::Error::from)??,
     )
+}
+
+pub(super) async fn handle_claude_hooks_status(state: AppState, args: Value) -> ApiResponse {
+    let request: ProviderHooksStatusRequest = rpc_payload(&args)?;
+    run_blocking_provider(state, move |p| {
+        AgentHubUseCases::new(p)
+            .probe()
+            .provider_hooks_status(request.provider)
+    })
+    .await
+}
+
+pub(super) async fn handle_claude_hooks(state: AppState, args: Value) -> ApiResponse {
+    let request: ProviderHooksRequest = rpc_payload(&args)?;
+    run_blocking_provider(state, move |p| {
+        AgentHubUseCases::new(p)
+            .probe()
+            .manage_provider_hooks(request.provider, request.request)
+    })
+    .await
 }
 
 pub(super) async fn handle_antigravity_list(state: AppState, args: Value) -> ApiResponse {

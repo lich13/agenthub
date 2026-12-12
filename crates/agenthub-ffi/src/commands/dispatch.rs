@@ -10,7 +10,7 @@ use crate::{
 use agenthub_core::{
     archive::hidden_scan::HiddenScanRequest,
     claude::{
-        hooks::{ClaudeHooksRequest, HookProvider},
+        hooks::{ClaudeHooksRequest, ProviderHooksRequest, ProviderHooksStatusRequest},
         ClaudeDeleteRequest, ClaudeDetailRequest,
     },
     codex::subagents::SubagentDetailRequest,
@@ -68,13 +68,6 @@ struct ThreadIdArgs {
 #[derive(Deserialize)]
 struct ProbeSettingsSaveArgs {
     settings: ProbeSettingsSaveRequest,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudeHooksArgs {
-    request: ClaudeHooksRequest,
-    provider: Option<HookProvider>,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +149,7 @@ desktop_handlers! {
     ids::PROBE_BARK_TEST => maintenance::probe_bark_test,
     ids::PROBE_INSTALL_HOOKS => maintenance::probe_install_hooks,
     ids::PROBE_REMOVE_HOOKS => maintenance::probe_remove_hooks,
+    ids::CLAUDE_HOOKS_STATUS => providers::claude_hooks_status,
     ids::CLAUDE_HOOKS => providers::claude_hooks,
     ids::UPDATES_STATUS => maintenance::updates_status,
     ids::UPDATES_CHECK => maintenance::updates_check,
@@ -228,6 +222,42 @@ mod tests {
         ] {
             assert!(
                 parse_args::<WrappedRequest<ClaudeHooksRequest>>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_hooks_arguments_name_the_provider_and_nothing_else() {
+        let status: ProviderHooksStatusRequest = parse_args(r#"{"provider":"grok"}"#).unwrap();
+        assert_eq!(
+            status.provider,
+            agenthub_core::claude::hooks::HookProvider::Grok
+        );
+        for invalid in [
+            "",
+            "{}",
+            r#"{"provider":"codex"}"#,
+            r#"{"provider":"claude","path":"/tmp/settings.json"}"#,
+        ] {
+            assert!(
+                parse_args::<ProviderHooksStatusRequest>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        let change: ProviderHooksRequest = parse_args(
+            r#"{"provider":"antigravity","request":{"action":"install","confirmed":true}}"#,
+        )
+        .unwrap();
+        assert!(change.request.confirmed);
+        for invalid in [
+            r#"{"request":{"action":"install","confirmed":true}}"#,
+            r#"{"provider":"claude"}"#,
+            r#"{"provider":"claude","request":{"action":"install","confirmed":true},"path":"/tmp"}"#,
+            r#"{"provider":"claude","request":{"action":"install","confirmed":true,"path":"/tmp"}}"#,
+        ] {
+            assert!(
+                parse_args::<ProviderHooksRequest>(invalid).is_err(),
                 "{invalid}"
             );
         }

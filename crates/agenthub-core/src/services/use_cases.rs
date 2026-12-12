@@ -97,7 +97,7 @@ impl<'a> AgentHubUseCases<'a> {
     pub fn pi(self) -> Result<PiUseCases> {
         Ok(PiUseCases {
             paths: crate::pi::PiPaths::default_for_user()?,
-            wake: crate::pi::extension::Wake::for_platform(self.platform),
+            wake: Some(crate::pi::extension::Wake::for_platform(self.platform)),
         })
     }
 

@@ -1,14 +1,14 @@
 //! The managed Pi extension, `<agent_dir>/extensions/agenthub-status.ts`.
 //!
 //! The extension writes the status registrations that [`super::activity`]
-//! reads and, on a local install, wakes the monitor through `pi-hook` when a
+//! reads and wakes this host's monitor through `pi-hook <session id>` when a
 //! run settles or a dialog opens. AgentHub owns the file only while its first
 //! line carries the managed marker. The marker hashes the rest of the file,
 //! so a copy the user edited is told apart from an older release and kept.
 use super::PiPaths;
 use crate::{
     claude::hooks::{ClaudeHooksAction, ClaudeHooksRequest, ClaudeHooksStatus},
-    platform::{PlatformKind, PlatformPaths},
+    platform::{read_only_hint, PlatformPaths},
 };
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -27,7 +27,7 @@ const MAX_BYTES: u64 = 1024 * 1024;
 /// The `agenthub-webd` subcommand the extension runs to wake the monitor.
 pub const HOOK_COMMAND: &str = "pi-hook";
 
-/// The local monitor that the extension wakes.
+/// The monitor that the extension wakes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wake {
     pub daemon_binary: PathBuf,
@@ -35,12 +35,12 @@ pub struct Wake {
 }
 
 impl Wake {
-    /// Only the desktop runs its monitor next to Pi; the Linux service polls.
-    pub fn for_platform(platform: &PlatformPaths) -> Option<Self> {
-        (platform.kind == PlatformKind::Macos).then(|| Self {
+    /// The desktop and the Linux service both run their monitor next to Pi.
+    pub fn for_platform(platform: &PlatformPaths) -> Self {
+        Self {
             daemon_binary: platform.daemon_binary(),
             config_file: platform.config_file.clone(),
-        })
+        }
     }
 }
 
@@ -144,6 +144,8 @@ fn report(
         managed_count: usize::from(matches!(existing, Existing::Managed { .. })),
         changed,
         config_path: extension_path(paths).display().to_string(),
+        disabled: false,
+        blocked_reason: None,
     }
 }
 
@@ -231,7 +233,7 @@ pub fn manage(
             paths.agent_dir.is_dir(),
             "未找到 Pi 配置目录，请先运行一次 Pi"
         );
-        replace(&path, &existing, &rendered).map_err(|error| read_only_hint(error, &path))?;
+        replace(&path, &existing, &rendered).map_err(|error| read_only_hint(error, dir(&path)))?;
     } else {
         match &existing {
             Existing::Missing => return Ok(report(paths, &existing, &rendered, false)),
@@ -243,30 +245,17 @@ pub fn manage(
                 );
                 fs::remove_file(&path)
                     .context("无法删除 Pi 扩展文件")
-                    .map_err(|error| read_only_hint(error, &path))?;
+                    .map_err(|error| read_only_hint(error, dir(&path)))?;
             }
         }
     }
     Ok(report(paths, &inspect(&path)?, &rendered, true))
 }
 
-/// The Linux service may write only the Pi directories that existed when it
-/// started. Pi never creates `extensions` itself, so a fresh install hits a
-/// read-only file system; say how to make it writable.
-fn read_only_hint(error: anyhow::Error, path: &Path) -> anyhow::Error {
-    let read_only = error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::ReadOnlyFilesystem)
-    });
-    if !read_only {
-        return error;
-    }
-    let dir = path.parent().unwrap_or(path);
-    anyhow::anyhow!(
-        "服务无权写入 {}：Linux 服务只能写入启动时已存在的 Pi 目录。请用服务账号建立该目录后重启 agenthub-webd，再重试",
-        dir.display()
-    )
+/// Pi never creates `extensions` itself, so on the Linux service a fresh
+/// install meets a read-only file system unless the directory existed.
+fn dir(path: &Path) -> &Path {
+    path.parent().unwrap_or(path)
 }
 
 /// Brings an installed extension that nobody edited up to this release and
@@ -373,11 +362,13 @@ mod tests {
     }
 
     #[test]
-    fn render_embeds_paths_as_literals_and_wakes_only_locally() {
+    fn render_embeds_paths_as_literals_and_the_wake_command() {
         let paths = PiPaths::at("/Users/example/.pi/agent");
         let local = render(&paths, Some(&local_wake())).unwrap();
+        let server = Wake::for_platform(&PlatformPaths::linux_server());
+        let linux = render(&PiPaths::at("/home/example/.pi/agent"), Some(&server)).unwrap();
         let remote = render(&PiPaths::at("/home/example/.pi/agent"), None).unwrap();
-        for content in [&local, &remote] {
+        for content in [&local, &linux, &remote] {
             assert!(!content.contains(STATUS_DIR_SLOT) && !content.contains(WAKE_SLOT));
             let (first, body) = content.split_once('\n').unwrap();
             assert_eq!(first, format!("{MARKER}{}", digest(body)));
@@ -396,10 +387,23 @@ mod tests {
             ])
         );
         assert_eq!(
+            constant(&linux, "WAKE"),
+            serde_json::json!([
+                "/usr/local/bin/agenthub-webd",
+                "--config",
+                "/etc/agenthub-webd/config.toml",
+                "pi-hook"
+            ])
+        );
+        assert_eq!(
             constant(&remote, "STATUS_DIR"),
             "/home/example/.pi/agent/agenthub-status"
         );
         assert_eq!(constant(&remote, "WAKE"), serde_json::Value::Null);
+        // The extension names its session when it wakes the monitor and says
+        // so in its registration.
+        assert!(TEMPLATE.contains("[...WAKE.slice(1), sessionId]"));
+        assert!(TEMPLATE.contains("wake: WAKE !== null,"));
 
         // Quotes, backslashes, and line breaks stay inside the literal.
         let odd = PiPaths::at("/Users/example/a\"b\\c\nd");
@@ -412,34 +416,34 @@ mod tests {
     }
 
     #[test]
-    fn wake_is_rendered_only_for_the_desktop() {
+    fn wake_is_rendered_for_each_platform_and_instance() {
         let desktop = PlatformPaths::macos("/Users/example");
         assert_eq!(
             Wake::for_platform(&desktop),
-            Some(Wake {
+            Wake {
                 daemon_binary: desktop.daemon_binary(),
                 config_file: desktop.config_file.clone(),
-            })
+            }
         );
-        assert_eq!(Wake::for_platform(&PlatformPaths::linux_server()), None);
+        let mut instance = PlatformPaths::linux_server();
+        instance.config_file = PathBuf::from("/etc/agenthub-webd-example/config.toml");
+        assert_eq!(
+            Wake::for_platform(&instance),
+            Wake {
+                daemon_binary: PathBuf::from("/usr/local/bin/agenthub-webd"),
+                config_file: PathBuf::from("/etc/agenthub-webd-example/config.toml"),
+            }
+        );
     }
 
     #[test]
-    fn read_only_service_sandbox_explains_how_to_make_the_directory_writable() {
+    fn read_only_install_names_the_extensions_directory() {
         let path = Path::new("/home/example/.pi/agent/extensions/agenthub-status.ts");
         let sandboxed =
             anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem))
                 .context("无法创建 Pi 扩展目录");
-        let message = read_only_hint(sandboxed, path).to_string();
+        let message = read_only_hint(sandboxed, dir(path)).to_string();
         assert!(message.contains("/home/example/.pi/agent/extensions："));
-        assert!(message.contains("重启 agenthub-webd"));
-
-        let other = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-            .context("无法创建 Pi 扩展目录");
-        assert_eq!(
-            read_only_hint(other, path).to_string(),
-            "无法创建 Pi 扩展目录"
-        );
     }
 
     #[test]
