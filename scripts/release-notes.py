@@ -8,6 +8,19 @@ import sys
 
 
 VERSION_NOTES: dict[str, dict[str, list[str]]] = {
+    "2.1.45": {
+        "summary": [
+            "修复 Claude Code 计划完成、等待批准时没有推送通知"
+        ],
+        "features": [],
+        "fixes": [
+            "修复 Claude Code 在计划模式完成计划、等待批准时不推送：等待批准的 `ExitPlanMode` 现与 `AskUserQuestion` 一样计为「需回复」，通知正文为计划内容（与 Codex 计划一致），批准或继续规划后撤销；等待批准期间会话显示为等待状态。Linux 服务按 Probe 轮询发现，本机 Hook 仍只推送一次。",
+        ],
+        "migration": [
+            "API 协议 2、数据库 schema 3，无数据迁移。沿用已有配置、凭据、通知游标与会话数据，先升级 Linux 服务再升级 Mac App；需在 Probe 中开启 Claude Code 的「需回复」通知。",
+            "早于 schema 3 的数据库先经过 v2.0.10。",
+        ],
+    },
     "2.1.44": {
         "summary": [
             "重新原生支持 Pi：会话浏览、检索、改名、删除与空会话清理、实时态势、四类通知，以及可在本机和 Linux 服务端安装的受管状态扩展；并修补 serde_json 安全公告"
