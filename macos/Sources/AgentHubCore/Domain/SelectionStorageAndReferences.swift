@@ -473,7 +473,11 @@ enum SessionBatchChunkExecutor {
     static let archiveRestoreChunkSize = 100
 
     static func hasSubagentTree(provider: SessionProvider, operation: SessionOperation) -> Bool {
-        (provider == .codex || provider == .antigravity || provider == .dsh) && operation == .delete
+        guard operation == .delete else { return false }
+        switch provider {
+        case .codex, .antigravity, .dsh: return true
+        case .claudeCode, .grok, .grokbot, .pi: return false
+        }
     }
 
     static func confirmedSucceededKeys(from result: SessionBatchResult) -> [String] {

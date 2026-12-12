@@ -43,7 +43,7 @@ struct CrossProviderBatchPlan: Equatable, Sendable {
 @MainActor
 final class UnifiedWorkspaceHubStore: ObservableObject {
     static let codingProviders: [SessionProvider] = [
-        .codex, .claudeCode, .grok, .antigravity, .dsh,
+        .codex, .claudeCode, .grok, .antigravity, .dsh, .pi,
     ]
 
     let store: RuntimeConnectionStore
@@ -276,7 +276,7 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
                 canDelete: false
             )
             searchFallbackEntry = CrossProviderSessionItem(provider: provider, item: placeholder)
-            if !archivedOpen && (provider == .codex || provider == .antigravity || provider == .dsh) {
+            if !archivedOpen && provider.supportsArchive {
                 archivedOpen = true
             }
         }
@@ -293,9 +293,7 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
         let selKeys = Set(partitionedSelection.state(for: partition).keys)
         let pool = (partition == .archived) ? filteredArchivedItems : filteredActiveItems
         let selectedProviders = Set(pool.filter { selKeys.contains($0.compositeKey) }.map(\.provider))
-        let allSupportArchive = !selectedProviders.isEmpty && selectedProviders.allSatisfy {
-            $0 == .codex || $0 == .antigravity || $0 == .dsh
-        }
+        let allSupportArchive = !selectedProviders.isEmpty && selectedProviders.allSatisfy(\.supportsArchive)
         if partition == .archived {
             return [.restore, .delete]
         }
@@ -460,9 +458,7 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
 
         var allErrs = activeErrs
         if requestedArchived {
-            let archiveProviders = supportedProviders.filter {
-                $0 == .codex || $0 == .antigravity || $0 == .dsh
-            }
+            let archiveProviders = supportedProviders.filter(\.supportsArchive)
             let (mergedArch, archErrs) = await Self.fetchConcurrently(
                 providers: archiveProviders,
                 store: targetStore,
@@ -1131,7 +1127,7 @@ struct UnifiedWorkspaceHubView: View {
         partition: SessionSelectionPartition
     ) -> [SessionMenuAction] {
         let item = entry.item
-        let supportsArch = (entry.provider == .codex || entry.provider == .antigravity || entry.provider == .dsh)
+        let supportsArch = entry.provider.supportsArchive
         return ProviderMenuMatrixBuilder.buildActions(
             provider: entry.provider,
             isHeaderMenu: false,

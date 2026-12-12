@@ -45,6 +45,11 @@ enum HistoryAndResumeHelpers {
         return "\(prefix)grok --resume \(shellSingleQuote(id))"
     }
 
+    static func piResumeCommand(cwd: String, id: String) -> String {
+        let prefix = cwd.isEmpty ? "" : "cd -- \(shellSingleQuote(cwd)) && "
+        return "\(prefix)pi --session \(shellSingleQuote(id))"
+    }
+
     static func grokHandoffPath(_ session: GrokSessionSummary) -> String {
         if let hp = session.handoffPath?.trimmingCharacters(in: .whitespacesAndNewlines), !hp.isEmpty {
             return hp
