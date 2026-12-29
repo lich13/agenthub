@@ -304,12 +304,13 @@ struct SessionSearchModalView: View {
                 .background(
                     RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                         .fill(palette.elevated.color)
+                        // On the whole window every row and button would cast one too.
+                        .shadow(color: Color.black.opacity(0.24), radius: 16, x: 0, y: 6)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                         .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                 )
-                .shadow(color: Color.black.opacity(0.24), radius: 16, x: 0, y: 6)
                 .padding(.top, topInset)
             }
         }
