@@ -59,13 +59,21 @@ fn candidate_daemon_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-pub(super) fn resolve_daemon_hub_endpoint(
-    daemon_dirs: &[PathBuf],
+pub(super) struct DaemonHubRecord {
     pid: u32,
+    port: u16,
+    token: String,
+    #[cfg(target_os = "macos")]
+    written_at: SystemTime,
+}
+
+/// The app's own `hub_*.json` endpoint records, newest first in each directory.
+pub(super) fn read_daemon_hub_records(
+    daemon_dirs: &[PathBuf],
     expected_uid: u32,
-    listening_ports: &[u16],
-) -> Option<(Vec<u16>, String)> {
+) -> Vec<DaemonHubRecord> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut records = Vec::new();
     for dir in daemon_dirs {
         let Ok(dir_meta) = fs::symlink_metadata(dir) else {
             continue;
@@ -116,26 +124,36 @@ pub(super) fn resolve_daemon_hub_endpoint(
             let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
                 continue;
             };
-            if json["pid"].as_u64() != Some(u64::from(pid)) {
-                continue;
-            }
-            let Some(http_port) = json["httpPort"]
+            let pid = json["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+            let port = json["httpPort"]
                 .as_u64()
-                .and_then(|p| u16::try_from(p).ok())
-                .filter(|&p| p > 0 && listening_ports.contains(&p))
-            else {
-                continue;
-            };
-            let Some(token) = json["csrfToken"]
+                .and_then(|p| u16::try_from(p).ok());
+            let token = json["csrfToken"]
                 .as_str()
-                .filter(|t| is_valid_csrf_token(t))
-            else {
-                continue;
-            };
-            return Some((vec![http_port], token.to_owned()));
+                .filter(|t| is_valid_csrf_token(t));
+            if let (Some(pid @ 1..), Some(port @ 1..), Some(token)) = (pid, port, token) {
+                records.push(DaemonHubRecord {
+                    pid,
+                    port,
+                    token: token.to_owned(),
+                    #[cfg(target_os = "macos")]
+                    written_at: meta.modified().unwrap_or(UNIX_EPOCH),
+                });
+            }
         }
     }
-    None
+    records
+}
+
+pub(super) fn resolve_daemon_hub_endpoint(
+    records: &[DaemonHubRecord],
+    pid: u32,
+    listening_ports: &[u16],
+) -> Option<(Vec<u16>, String)> {
+    records
+        .iter()
+        .find(|hub| hub.pid == pid && listening_ports.contains(&hub.port))
+        .map(|hub| (vec![hub.port], hub.token.clone()))
 }
 
 fn is_antigravity_app_data_dir_value(value: &str) -> bool {
@@ -147,6 +165,12 @@ fn is_antigravity_app_data_dir_value(value: &str) -> bool {
             .is_some_and(|name| name == "antigravity")
 }
 
+fn names_language_server(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "language_server" || name.starts_with("language_server_"))
+}
+
 pub(crate) fn is_antigravity_language_server_args(args: &[&str]) -> bool {
     let Some(&exe) = args.first() else {
         return false;
@@ -154,8 +178,7 @@ pub(crate) fn is_antigravity_language_server_args(args: &[&str]) -> bool {
     if exe.ends_with("/Antigravity.app/Contents/Resources/bin/language_server") {
         return true;
     }
-    let bin = exe.rsplit('/').next().unwrap_or(exe);
-    if !(bin == "language_server" || bin.starts_with("language_server_")) {
+    if !names_language_server(Path::new(exe)) {
         return false;
     }
     args.windows(2)
@@ -214,7 +237,7 @@ pub(crate) fn parse_proc_net_tcp_loopback_ports(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_pid_loopback_ports(pid: u32) -> Vec<u16> {
+fn loopback_ports(pid: u32) -> Vec<u16> {
     let mut socket_inodes = BTreeSet::new();
     if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) {
         for entry in entries.flatten() {
@@ -247,6 +270,9 @@ fn linux_pid_loopback_ports(pid: u32) -> Vec<u16> {
     }
     lsof_loopback_ports(pid)
 }
+
+#[cfg(not(target_os = "linux"))]
+use lsof_loopback_ports as loopback_ports;
 
 fn lsof_loopback_ports(pid: u32) -> Vec<u16> {
     if !crate::platform::pid_is_alive(pid) {
@@ -288,241 +314,178 @@ fn extract_cli_csrf_token<'a>(args: &[&'a str]) -> Option<&'a str> {
         })
 }
 
-fn push_discovered_candidate(
-    pid: u32,
-    uid: u32,
-    args: &[&str],
-    ports: Vec<u16>,
-    daemon_dirs: &[PathBuf],
-    seen_pids: &mut BTreeSet<u32>,
-    candidates: &mut Vec<DiscoveredAntigravityEndpoint>,
-) {
-    if ports.is_empty() || seen_pids.contains(&pid) {
-        return;
-    }
-    if let Some(token) = extract_cli_csrf_token(args) {
-        if is_valid_csrf_token(token) && ports.len() <= 8 {
-            seen_pids.insert(pid);
-            candidates.push(DiscoveredAntigravityEndpoint {
-                pid,
-                ports,
-                token: token.to_owned(),
-            });
-        }
-    } else if let Some((hub_ports, token)) =
-        resolve_daemon_hub_endpoint(daemon_dirs, pid, uid, &ports)
-    {
-        seen_pids.insert(pid);
-        candidates.push(DiscoveredAntigravityEndpoint {
-            pid,
-            ports: hub_ports,
-            token,
-        });
-    }
-}
-
-fn collect_live_daemon_hub_candidates(
-    daemon_dirs: &[PathBuf],
-    expected_uid: u32,
-    seen_pids: &mut BTreeSet<u32>,
-    candidates: &mut Vec<DiscoveredAntigravityEndpoint>,
-) {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    for dir in daemon_dirs {
-        let Ok(dir_meta) = fs::symlink_metadata(dir) else {
-            continue;
-        };
-        if !dir_meta.file_type().is_dir() || dir_meta.uid() != expected_uid {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("hub_") && n.ends_with(".json"))
-            })
-            .collect();
-        files.sort_by(|a, b| {
-            let ma = fs::symlink_metadata(a).ok().and_then(|m| m.modified().ok());
-            let mb = fs::symlink_metadata(b).ok().and_then(|m| m.modified().ok());
-            mb.cmp(&ma).then_with(|| b.cmp(a))
-        });
-        for path in files {
-            let Ok(file) = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-            else {
-                continue;
-            };
-            let Ok(meta) = file.metadata() else {
-                continue;
-            };
-            if !meta.is_file()
-                || meta.uid() != expected_uid
-                || meta.len() == 0
-                || meta.len() > 16 * 1024
-            {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            if file.take(16 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 16 * 1024
-            {
-                continue;
-            }
-            let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            let Some(pid) = json["pid"]
-                .as_u64()
-                .and_then(|p| u32::try_from(p).ok())
-                .filter(|&p| p > 0 && !seen_pids.contains(&p) && crate::platform::pid_is_alive(p))
-            else {
-                continue;
-            };
-            let Some(http_port) = json["httpPort"]
-                .as_u64()
-                .and_then(|p| u16::try_from(p).ok())
-                .filter(|&p| p > 0)
-            else {
-                continue;
-            };
-            let Some(token) = json["csrfToken"]
-                .as_str()
-                .filter(|t| is_valid_csrf_token(t))
-            else {
-                continue;
-            };
-            #[cfg(target_os = "linux")]
-            let listening = linux_pid_loopback_ports(pid);
-            #[cfg(not(target_os = "linux"))]
-            let listening = lsof_loopback_ports(pid);
-            if listening.contains(&http_port) {
-                seen_pids.insert(pid);
-                candidates.push(DiscoveredAntigravityEndpoint {
-                    pid,
-                    ports: vec![http_port],
-                    token: token.to_owned(),
-                });
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub fn discover_host_endpoints() -> Vec<DiscoveredAntigravityEndpoint> {
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: Reading the process UID takes no pointers or arguments.
-    let process_uid = unsafe { libc::getuid() };
-    let uid = if process_uid == 0 {
-        std::env::var_os("ANTIGRAVITY_HOME")
-            .filter(|v| !v.is_empty())
-            .and_then(|p| fs::symlink_metadata(p).ok())
-            .map(|m| m.uid())
-            .unwrap_or(process_uid)
-    } else {
-        process_uid
-    };
-    let daemon_dirs = candidate_daemon_dirs();
-    let mut seen_pids = BTreeSet::new();
-    let mut candidates = Vec::new();
-    if let Ok(proc_entries) = fs::read_dir("/proc") {
-        for entry in proc_entries.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|&p| crate::platform::pid_is_alive(p))
-            else {
-                continue;
-            };
-            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            if meta.uid() != uid {
-                continue;
-            }
-            let Some(kernel_args) = crate::platform::resolve_kernel_args(pid) else {
-                continue;
-            };
-            let arg_refs: Vec<&str> = kernel_args.iter().map(String::as_str).collect();
-            if !is_antigravity_language_server_args(&arg_refs) {
-                continue;
-            }
-            let ports = linux_pid_loopback_ports(pid);
-            push_discovered_candidate(
-                pid,
-                uid,
-                &arg_refs,
-                ports,
-                &daemon_dirs,
-                &mut seen_pids,
-                &mut candidates,
-            );
-        }
-    }
-    collect_live_daemon_hub_candidates(&daemon_dirs, uid, &mut seen_pids, &mut candidates);
-    candidates
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn discover_host_endpoints() -> Vec<DiscoveredAntigravityEndpoint> {
-    use std::process::Command;
+/// The account whose processes and endpoint records are trusted.
+fn native_owner_uid() -> u32 {
     // SAFETY: Reading the process UID takes no pointers or arguments.
     let uid = unsafe { libc::getuid() };
-    let daemon_dirs = candidate_daemon_dirs();
-    let mut seen_pids = BTreeSet::new();
-    let mut candidates = Vec::new();
-    if let Ok(output) = Command::new("/bin/ps")
-        .env("LC_ALL", "C")
-        .args(["-ww", "-axo", "pid=,uid=,command="])
-        .output()
-    {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let mut parts = line.split_whitespace();
-                let Some(pid) = parts
-                    .next()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .filter(|&p| crate::platform::pid_is_alive(p))
-                else {
-                    continue;
-                };
-                let Some(owner) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-                    continue;
-                };
-                if owner != uid || seen_pids.contains(&pid) {
-                    continue;
-                }
-                let ps_args: Vec<&str> = parts.collect();
-                let kernel_args = crate::platform::resolve_kernel_args(pid);
-                let arg_refs: Vec<&str> = match &kernel_args {
-                    Some(kargs) if !kargs.is_empty() => kargs.iter().map(String::as_str).collect(),
-                    _ => ps_args,
-                };
-                if !is_antigravity_language_server_args(&arg_refs) {
-                    continue;
-                }
-                let ports = lsof_loopback_ports(pid);
-                push_discovered_candidate(
-                    pid,
-                    uid,
-                    &arg_refs,
-                    ports,
-                    &daemon_dirs,
-                    &mut seen_pids,
-                    &mut candidates,
-                );
-            }
+    #[cfg(target_os = "linux")]
+    if uid == 0 {
+        use std::os::unix::fs::MetadataExt;
+        return std::env::var_os("ANTIGRAVITY_HOME")
+            .filter(|v| !v.is_empty())
+            .and_then(|p| fs::symlink_metadata(p).ok())
+            .map_or(uid, |m| m.uid());
+    }
+    uid
+}
+
+/// The account's process IDs, or `None` when the list is unavailable.
+#[cfg(target_os = "linux")]
+fn account_process_ids(uid: u32) -> Option<Vec<u32>> {
+    use std::os::unix::fs::MetadataExt;
+    Some(
+        fs::read_dir("/proc")
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+                let owner = fs::symlink_metadata(entry.path()).ok()?.uid();
+                (owner == uid && crate::platform::pid_is_alive(pid)).then_some(pid)
+            })
+            .collect(),
+    )
+}
+
+/// The account's process IDs, or `None` when the list is unavailable.
+#[cfg(not(target_os = "linux"))]
+fn account_process_ids(uid: u32) -> Option<Vec<u32>> {
+    // <sys/proc_info.h>; the libc crate does not export it.
+    const PROC_UID_ONLY: u32 = 4;
+    const PID_SIZE: usize = std::mem::size_of::<libc::pid_t>();
+    // SAFETY: a null buffer only asks for the size the list needs.
+    let needed = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
+    // Room for processes started between the two calls.
+    let mut pids = vec![0 as libc::pid_t; usize::try_from(needed).ok()? / PID_SIZE + 64];
+    // SAFETY: `pids` is writable for exactly the byte count passed.
+    let filled = unsafe {
+        libc::proc_listpids(
+            PROC_UID_ONLY,
+            uid,
+            pids.as_mut_ptr().cast(),
+            i32::try_from(pids.len() * PID_SIZE).ok()?,
+        )
+    };
+    // This process belongs to the account, so an empty list is a failure.
+    if filled <= 0 {
+        return None;
+    }
+    pids.truncate(filled as usize / PID_SIZE);
+    Some(
+        pids.into_iter()
+            .filter_map(|pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid > 1)
+            .collect(),
+    )
+}
+
+/// Records outlive their app. A process that started after the record was
+/// written merely reuses its ID, and is not worth an `lsof` on every probe.
+#[cfg(target_os = "macos")]
+fn hub_process_is_alive(hub: &DaemonHubRecord) -> bool {
+    let Ok(pid) = i32::try_from(hub.pid) else {
+        return false;
+    };
+    // SAFETY: an all-zero value is valid for this plain C struct.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    // SAFETY: `info` is writable for `size` bytes.
+    let read =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    let written_secs = hub
+        .written_at
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |at| at.as_secs());
+    read == size && info.pbi_start_tvsec <= written_secs
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hub_process_is_alive(hub: &DaemonHubRecord) -> bool {
+    crate::platform::pid_is_alive(hub.pid)
+}
+
+/// Reading a process's path or arguments costs far more than its name, which
+/// already rules out nearly all of them. An unreadable name rules out nothing.
+#[cfg(target_os = "macos")]
+fn kernel_name_allows_language_server(pid: u32) -> bool {
+    let mut name = [0_u8; 64];
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `name` is writable for the length passed.
+    let len = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+    len <= 0 || name.starts_with(b"language_server")
+}
+
+/// The account's running app language servers with their arguments, or `None`
+/// when the process list is unavailable.
+fn language_servers(uid: u32) -> Option<Vec<(u32, Vec<String>)>> {
+    let mut servers = Vec::new();
+    for pid in account_process_ids(uid)? {
+        #[cfg(target_os = "macos")]
+        if !kernel_name_allows_language_server(pid) {
+            continue;
+        }
+        // The executable path alone still identifies the app's own server.
+        let args = crate::platform::resolve_kernel_args(pid)
+            .filter(|args| !args.is_empty())
+            .or_else(|| {
+                let exe = crate::platform::resolve_kernel_exe(pid)?;
+                Some(vec![exe.to_str()?.to_owned()])
+            });
+        let Some(args) = args else { continue };
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        if is_antigravity_language_server_args(&refs) {
+            servers.push((pid, args));
         }
     }
-    collect_live_daemon_hub_candidates(&daemon_dirs, uid, &mut seen_pids, &mut candidates);
+    Some(servers)
+}
+
+/// Every app server running for the account, whether or not it answers, or
+/// `None` when the process list is unavailable.
+pub fn running_server_ids() -> Option<BTreeSet<u32>> {
+    let uid = native_owner_uid();
+    let mut ids: BTreeSet<u32> = language_servers(uid)?
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect();
+    ids.extend(
+        read_daemon_hub_records(&candidate_daemon_dirs(), uid)
+            .iter()
+            .filter(|hub| hub_process_is_alive(hub))
+            .map(|hub| hub.pid),
+    );
+    Some(ids)
+}
+
+pub fn discover_host_endpoints() -> Vec<DiscoveredAntigravityEndpoint> {
+    let uid = native_owner_uid();
+    let hubs = read_daemon_hub_records(&candidate_daemon_dirs(), uid);
+    let mut candidates: Vec<DiscoveredAntigravityEndpoint> = Vec::new();
+    for (pid, args) in language_servers(uid).unwrap_or_default() {
+        let ports = loopback_ports(pid);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let endpoint = match extract_cli_csrf_token(&args) {
+            Some(token) => (is_valid_csrf_token(token) && (1..=8).contains(&ports.len()))
+                .then(|| (ports, token.to_owned())),
+            None => resolve_daemon_hub_endpoint(&hubs, pid, &ports),
+        };
+        if let Some((ports, token)) = endpoint {
+            candidates.push(DiscoveredAntigravityEndpoint { pid, ports, token });
+        }
+    }
+    for hub in hubs {
+        if candidates.iter().all(|known| known.pid != hub.pid)
+            && hub_process_is_alive(&hub)
+            && loopback_ports(hub.pid).contains(&hub.port)
+        {
+            candidates.push(DiscoveredAntigravityEndpoint {
+                pid: hub.pid,
+                ports: vec![hub.port],
+                token: hub.token,
+            });
+        }
+    }
     candidates
 }
 
@@ -718,14 +681,6 @@ pub fn get_cached_live_endpoints() -> Option<Result<Vec<DiscoveredAntigravityEnd
     }
 }
 
-pub fn get_cached_live_endpoint() -> Option<Result<DiscoveredAntigravityEndpoint, ()>> {
-    match get_cached_live_endpoints() {
-        Some(Ok(mut eps)) if !eps.is_empty() => Some(Ok(eps.remove(0))),
-        Some(Err(())) => Some(Err(())),
-        _ => None,
-    }
-}
-
 pub fn record_verified_live_endpoints(endpoints: Vec<DiscoveredAntigravityEndpoint>) {
     if endpoints.is_empty() {
         return;
@@ -733,14 +688,6 @@ pub fn record_verified_live_endpoints(endpoints: Vec<DiscoveredAntigravityEndpoi
     if let Ok(mut guard) = CACHED_LIVE_RPC.lock() {
         *guard = Some((Some(endpoints), std::time::Instant::now()));
     }
-}
-
-pub fn record_verified_live_endpoint(pid: u32, port: u16, token: String) {
-    record_verified_live_endpoints(vec![DiscoveredAntigravityEndpoint {
-        pid,
-        ports: vec![port],
-        token,
-    }]);
 }
 
 pub fn record_endpoint_failure(had_candidate_processes: bool) {
@@ -973,22 +920,13 @@ impl LiveEndpointSet {
         }
     }
 
-    pub(crate) fn has_multi_instance_conflict<'a>(
-        &self,
-        target_ids: impl IntoIterator<Item = &'a str>,
-    ) -> bool {
-        let mut unique = BTreeSet::new();
-        for id in target_ids {
-            if let Some(indices) = self.owners.get(id) {
-                for &idx in indices {
-                    unique.insert(idx);
-                    if unique.len() > 1 {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+    pub(crate) fn other_instances(&self, owner: &LiveRpc) -> Vec<LiveRpc> {
+        self.instances
+            .iter()
+            .map(|(rpc, _)| rpc)
+            .filter(|rpc| rpc.port != owner.port)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn resolve_mutation_owner<'a>(
@@ -1238,4 +1176,54 @@ pub(crate) fn connect_endpoint(paths: &AntigravityPaths) -> Result<Option<(LiveR
         .merged_payload
         .unwrap_or_else(|| json!({ "trajectorySummaries": {} }));
     Ok(Some((first_rpc, payload)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_language_server_is_found_by_its_kernel_name_and_arguments() {
+        let dir = std::env::temp_dir().join(format!("agenthub-ag-server-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("language_server_fixture");
+        fs::copy("/bin/bash", &exe).unwrap();
+        let start = |data_dir: &str| {
+            std::process::Command::new(&exe)
+                .args(["-c", "read x", "--app_data_dir", data_dir])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let (mut app, mut other) = (start("antigravity"), start("elsewhere"));
+        let mut found = Vec::new();
+        for _ in 0..100 {
+            found = language_servers(native_owner_uid()).unwrap();
+            if found.iter().any(|(pid, _)| *pid == app.id()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let listed = |pid: u32| found.iter().any(|(known, _)| *known == pid);
+        let (app_listed, other_listed) = (listed(app.id()), listed(other.id()));
+        for child in [&mut app, &mut other] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(app_listed && !other_listed);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_hub_record_older_than_the_process_using_its_pid_is_stale() {
+        let hub = |written_at| DaemonHubRecord {
+            pid: std::process::id(),
+            port: 50_001,
+            token: "fixture".into(),
+            written_at,
+        };
+        assert!(hub_process_is_alive(&hub(SystemTime::now())));
+        assert!(!hub_process_is_alive(&hub(UNIX_EPOCH)));
+    }
 }

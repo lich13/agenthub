@@ -26,23 +26,23 @@ use crate::{
 };
 
 mod endpoint;
-#[cfg(test)]
-use endpoint::resolve_daemon_hub_endpoint;
 pub(crate) use endpoint::{
     connect_all_endpoints, connect_all_endpoints_for_mutation, connect_endpoint, connect_rpc_post,
     fetch_live_trajectory_steps, ConnectRpcHttpError, LiveEndpointSet, LiveHistoryUnavailable,
     LiveRpc,
 };
 pub use endpoint::{
-    discover_host_endpoints, evict_idle_endpoint_cache, get_cached_live_endpoint,
-    get_cached_live_endpoints, record_endpoint_failure, record_verified_live_endpoint,
-    record_verified_live_endpoints, DiscoveredAntigravityEndpoint,
+    discover_host_endpoints, evict_idle_endpoint_cache, get_cached_live_endpoints,
+    record_endpoint_failure, record_verified_live_endpoints, running_server_ids,
+    DiscoveredAntigravityEndpoint,
 };
 #[cfg(test)]
 pub(crate) use endpoint::{
     is_antigravity_language_server_args, parse_loopback_listener_port,
     parse_proc_net_tcp_loopback_ports,
 };
+#[cfg(test)]
+use endpoint::{read_daemon_hub_records, resolve_daemon_hub_endpoint};
 
 pub(super) mod annotations;
 #[cfg(test)]
@@ -51,6 +51,8 @@ use annotations::{
     invalidate_proto_cache, parse_raw_summary, patch_raw_summary_annotations,
     read_annotation_overlay, write_annotation_overlay, ParsedRawSummary,
 };
+mod background;
+pub use background::{offline_app_stream, offline_background_work, running_command_steps};
 mod cli_meta;
 pub(super) mod prompt;
 pub use cli_meta::scan_offline_store;
@@ -199,18 +201,9 @@ impl AntigravityPaths {
         has_primary_session_storage(&cli, id).then_some(cli)
     }
 
-    pub(crate) fn store_for_id(&self, id: &str, live: Option<&Value>) -> Self {
-        if let Some(cli) = self.cli_store_for_id(id) {
-            return cli;
-        }
-        if live
-            .and_then(|v| v["trajectorySummaries"].get(id))
-            .is_some()
-            || has_primary_session_storage(self, id)
-        {
-            return self.primary_store();
-        }
-        self.primary_store()
+    pub fn store_for_id(&self, id: &str) -> Self {
+        self.cli_store_for_id(id)
+            .unwrap_or_else(|| self.primary_store())
     }
 
     pub(crate) fn other_store_for(&self, chosen_home: &Path) -> Option<Self> {
@@ -273,15 +266,21 @@ impl AntigravityPaths {
         self.home.join("presence")
     }
 
-    pub fn canonical_path(&self, id: &str) -> PathBuf {
+    /// Where a conversation's transcript may be, the fuller one first.
+    pub(crate) fn transcript_paths(&self, id: &str) -> [PathBuf; 2] {
         let logs = self.brain_dir().join(id).join(".system_generated/logs");
-        let full = logs.join("transcript_full.jsonl");
-        if full.is_file() {
-            return full;
-        }
-        let compact = logs.join("transcript.jsonl");
-        if compact.is_file() {
-            return compact;
+        ["transcript_full.jsonl", "transcript.jsonl"].map(|name| logs.join(name))
+    }
+
+    pub(crate) fn transcript_path(&self, id: &str) -> Option<PathBuf> {
+        self.transcript_paths(id)
+            .into_iter()
+            .find(|path| path.is_file())
+    }
+
+    pub fn canonical_path(&self, id: &str) -> PathBuf {
+        if let Some(transcript) = self.transcript_path(id) {
+            return transcript;
         }
         let db = self.conversations_dir().join(format!("{id}.db"));
         if db.exists() {
@@ -329,35 +328,54 @@ pub fn decode_file_uri(uri: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn is_subtrajectory(id: &str, item: &Value) -> bool {
-    let parent = item["parentConversationId"]
+/// Another conversation a loaded one names in a field the app keeps in either
+/// of two places.
+fn live_relation<'a>(id: &str, item: &'a Value, key: &str) -> Option<&'a str> {
+    item[key]
         .as_str()
-        .or_else(|| item["trajectoryMetadata"]["parentConversationId"].as_str())
-        .unwrap_or("");
+        .or_else(|| item["trajectoryMetadata"][key].as_str())
+        .filter(|other| !other.is_empty() && *other != id)
+}
+
+pub fn live_parent<'a>(id: &str, item: &'a Value) -> Option<&'a str> {
+    live_relation(id, item, "parentConversationId")
+}
+
+pub(crate) fn live_root<'a>(id: &str, item: &'a Value) -> Option<&'a str> {
+    live_relation(id, item, "rootConversationId")
+}
+
+/// Every conversation above a loaded one, as far as the loaded ones tell.
+fn live_ancestors<'a>(
+    summaries: &'a serde_json::Map<String, Value>,
+    id: &str,
+    item: &'a Value,
+) -> BTreeSet<&'a str> {
+    let mut ancestors = BTreeSet::from_iter(live_root(id, item));
+    let mut next = live_parent(id, item);
+    for _ in 0..32 {
+        let Some(parent) = next else {
+            break;
+        };
+        ancestors.insert(parent);
+        next = summaries
+            .get(parent)
+            .and_then(|item| live_parent(parent, item));
+    }
+    ancestors
+}
+
+pub fn is_subtrajectory(id: &str, item: &Value) -> bool {
     let depth = item["nestingDepth"]
         .as_i64()
         .or_else(|| item["trajectoryMetadata"]["nestingDepth"].as_i64())
         .unwrap_or(0);
-    let root = item["rootConversationId"]
-        .as_str()
-        .or_else(|| item["trajectoryMetadata"]["rootConversationId"].as_str())
-        .unwrap_or("");
-    !parent.is_empty() || depth > 0 || (!root.is_empty() && root != id)
+    depth > 0 || live_parent(id, item).is_some() || live_root(id, item).is_some()
 }
 
 pub fn collect_subagents_by_root(
     summaries: &serde_json::Map<String, Value>,
 ) -> BTreeMap<String, BTreeMap<String, super::SubagentLiveness>> {
-    let mut parents: BTreeMap<&str, &str> = BTreeMap::new();
-    for (cid, item) in summaries {
-        if let Some(pid) = item["parentConversationId"]
-            .as_str()
-            .or_else(|| item["trajectoryMetadata"]["parentConversationId"].as_str())
-            .filter(|s| !s.is_empty())
-        {
-            parents.insert(cid.as_str(), pid);
-        }
-    }
     let mut by_root: BTreeMap<String, BTreeMap<String, super::SubagentLiveness>> = BTreeMap::new();
     for (cid, item) in summaries {
         if !is_subtrajectory(cid, item) {
@@ -369,25 +387,9 @@ pub fn collect_subagents_by_root(
             last_modified_ms: crate::native_probe::timestamp(&item["lastModifiedTime"])
                 .or_else(|| crate::native_probe::timestamp(&item["createdTime"])),
         };
-        let mut target_roots = BTreeSet::new();
-        if let Some(root) = item["rootConversationId"]
-            .as_str()
-            .or_else(|| item["trajectoryMetadata"]["rootConversationId"].as_str())
-            .filter(|s| !s.is_empty() && *s != cid)
-        {
-            target_roots.insert(root.to_owned());
-        }
-        let mut curr = cid.as_str();
-        for _ in 0..16 {
-            let Some(&pid) = parents.get(curr) else {
-                break;
-            };
-            target_roots.insert(pid.to_owned());
-            curr = pid;
-        }
-        for root in target_roots {
+        for root in live_ancestors(summaries, cid, item) {
             by_root
-                .entry(root)
+                .entry(root.to_owned())
                 .or_default()
                 .insert(cid.clone(), liveness.clone());
         }
@@ -543,16 +545,7 @@ fn read_transcript_tail_rows(
     id: &str,
 ) -> Option<(PathBuf, std::sync::Arc<Vec<Value>>)> {
     use std::io::{Seek, SeekFrom};
-    let logs = paths.brain_dir().join(id).join(".system_generated/logs");
-    let full = logs.join("transcript_full.jsonl");
-    let compact = logs.join("transcript.jsonl");
-    let chosen = if full.is_file() {
-        full
-    } else if compact.is_file() {
-        compact
-    } else {
-        return None;
-    };
+    let chosen = paths.transcript_path(id)?;
     let stamp = FileStamp::of_nofollow(&chosen)?;
     if let Some(rows) = TRANSCRIPT_TAIL_CACHE.get(&chosen, &stamp) {
         return Some((chosen, rows));
@@ -582,18 +575,24 @@ fn read_transcript_tail_rows(
     Some((chosen, arc_rows))
 }
 
+/// Conversations this one's transcript says it created. The transcript is the
+/// weakest evidence of a parent, so a child whose own records name another
+/// parent, or name it a conversation of its own, is left out.
 pub(crate) fn extract_transcript_spawned_subagents(
     paths: &AntigravityPaths,
     id: &str,
 ) -> Vec<String> {
-    let logs = paths.brain_dir().join(id).join(".system_generated/logs");
-    let full = logs.join("transcript_full.jsonl");
-    let compact = logs.join("transcript.jsonl");
-    let chosen = if full.is_file() {
-        full
-    } else if compact.is_file() {
-        compact
-    } else {
+    let mut spawned = transcript_spawned_subagents(paths, id);
+    if !spawned.is_empty() {
+        let aux = load_store_auxiliary_index_for_store(paths);
+        spawned.retain(|child| !cli_meta::recorded_parent_conflicts(paths, &aux, child, id));
+    }
+    spawned
+}
+
+fn transcript_spawned_subagents(paths: &AntigravityPaths, id: &str) -> Vec<String> {
+    use std::{io::Seek, ops::ControlFlow};
+    let Some(chosen) = paths.transcript_path(id) else {
         return Vec::new();
     };
     let Some(stamp) = FileStamp::of_nofollow(&chosen) else {
@@ -607,22 +606,29 @@ pub(crate) fn extract_transcript_spawned_subagents(
     };
     let mut reader = BufReader::new(file);
     let mut spawned = BTreeSet::new();
-    let read_ok = prompt::for_each_bounded_jsonl_line(&mut reader, |line| {
-        if let Ok(line_str) = std::str::from_utf8(line) {
-            if line_str.contains("conversationId") || line_str.contains("conversation_id") {
-                if let Ok(row) = serde_json::from_str::<Value>(line_str) {
-                    if row["type"].as_str() != Some("SYSTEM_MESSAGE") {
-                        super::collect_spawned_subagent_ids(&row, &mut spawned);
-                    }
-                }
-            }
+    let mut mentioned = false;
+    // Pairing needs every row, so transcripts without a subagent stop here.
+    let mut read = prompt::for_each_bounded_jsonl_line(&mut reader, |line| {
+        mentioned = std::str::from_utf8(line)
+            .is_ok_and(|line| line.contains("subagent") || line.contains("SUBAGENT"));
+        if mentioned {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-        std::ops::ControlFlow::Continue(())
-    })
-    .is_ok();
-    spawned.remove(id);
+    });
+    if mentioned {
+        let mut calls = super::SpawnedByCall::default();
+        read = reader.rewind().and_then(|()| {
+            prompt::for_each_bounded_jsonl_row(&mut reader, |row| {
+                spawned.extend(calls.named_by_row(&row));
+                ControlFlow::Continue(())
+            })
+        });
+        spawned.remove(id);
+    }
     let result: Vec<String> = spawned.into_iter().collect();
-    if read_ok && FileStamp::of_nofollow(&chosen).as_ref() == Some(&stamp) {
+    if read.is_ok() && FileStamp::of_nofollow(&chosen).as_ref() == Some(&stamp) {
         let weight = 64 + result.iter().map(|s| 24 + s.len() as u64).sum::<u64>();
         TRANSCRIPT_SPAWNED_CACHE.insert(chosen, stamp, result.clone(), weight);
     }
@@ -672,8 +678,17 @@ fn inspect_conv_db_steps_status_uncached(db_path: &Path) -> Result<Option<&'stat
     if !cols.contains("idx") || !cols.contains("step_type") || !cols.contains("status") {
         return Ok(None);
     }
-    let mut stmt = conn
-        .prepare("SELECT step_type, COALESCE(status, 0) FROM steps ORDER BY idx DESC LIMIT 256")?;
+    // A command that moved to the background keeps its step running after the
+    // turn; the turn's state does not depend on it.
+    let status = if cols.contains("task_details") {
+        "CASE WHEN status = 2 AND task_details IS NOT NULL AND idx < (SELECT MAX(idx) FROM steps)
+         THEN 3 ELSE COALESCE(status, 0) END"
+    } else {
+        "COALESCE(status, 0)"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT step_type, {status} FROM steps ORDER BY idx DESC LIMIT 256"
+    ))?;
     let rows: Vec<(i64, i64)> = stmt
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -760,6 +775,7 @@ fn inspect_transcript_tail_status(
     id: &str,
     now_ms: i64,
     lock_held: bool,
+    ancestors: &mut Vec<String>,
 ) -> Option<&'static str> {
     let (transcript_path, rows) = read_transcript_tail_rows(paths, id)?;
     if rows.is_empty() {
@@ -800,6 +816,7 @@ fn inspect_transcript_tail_status(
     let mut open_tool_calls = 0usize;
     let mut open_waiting_tool = false;
     let mut pending_subagents: BTreeSet<String> = BTreeSet::new();
+    let mut calls = super::SpawnedByCall::default();
     for row in turn_rows {
         let rtype = row["type"].as_str().unwrap_or("");
         let rsource = row["source"].as_str().unwrap_or("");
@@ -821,25 +838,13 @@ fn inspect_transcript_tail_status(
             }
             continue;
         }
-        let mut row_spawned = BTreeSet::new();
-        super::collect_spawned_subagent_ids(row, &mut row_spawned);
-        row_spawned.remove(id);
-        for cid in row_spawned {
-            pending_subagents.insert(cid);
-        }
+        pending_subagents.extend(calls.named_by_row(row).into_iter().filter(|cid| cid != id));
         if rtype == "PLANNER_RESPONSE" {
             if let Some(calls) = row["tool_calls"].as_array() {
                 for call in calls {
-                    let cname = call["name"]
-                        .as_str()
-                        .or_else(|| call["tool_name"].as_str())
-                        .unwrap_or("");
-                    let args_val = call
-                        .get("arguments")
-                        .or_else(|| call.get("args"))
-                        .map(super::parse_json_or_value)
-                        .unwrap_or(Value::Null);
+                    let cname = super::transcript_call_name(call);
                     if cname == "manage_subagents" {
+                        let args_val = super::transcript_call_args(call);
                         let action = args_val["Action"]
                             .as_str()
                             .or_else(|| args_val["action"].as_str())
@@ -857,17 +862,9 @@ fn inspect_transcript_tail_status(
                             }
                         }
                     }
-                    let has_inline_result = call
-                        .get("output")
-                        .or_else(|| call.get("result"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty());
-                    if !has_inline_result {
+                    if super::inline_result(call).is_none() {
                         open_tool_calls = open_tool_calls.saturating_add(1);
-                        if matches!(
-                            cname,
-                            "ask_question" | "default_api:ask_question" | "ask_permission"
-                        ) {
+                        if matches!(cname, "ask_question" | "ask_permission") {
                             open_waiting_tool = true;
                         }
                     }
@@ -888,11 +885,15 @@ fn inspect_transcript_tail_status(
             return Some("waiting");
         }
         for sub_id in &pending_subagents {
+            // Conversations that spawned each other are already being evaluated.
+            if ancestors.contains(sub_id) {
+                continue;
+            }
             if probe_presence_locked_shared(paths, sub_id).unwrap_or(false) {
                 return Some("running");
             }
             let sub_node =
-                evaluate_node_status_offline_with_lock(paths, sub_id, None, None, true, now_ms);
+                evaluate_node_status_under(paths, sub_id, None, None, true, now_ms, ancestors);
             if matches!(sub_node, "running" | "waiting") {
                 return Some("running");
             }
@@ -939,21 +940,8 @@ fn inspect_transcript_tail_status(
         if fresh_reply {
             let reply_text = last["content"].as_str().unwrap_or("");
             let asks_question = crate::codex::assistant_feedback_request(reply_text).is_some();
-            let asks_artifact_feedback = turn_rows.iter().any(|r| {
-                super::step_requests_artifact_feedback(r)
-                    || r["tool_calls"].as_array().is_some_and(|calls| {
-                        calls.iter().any(|c| {
-                            let args = c
-                                .get("arguments")
-                                .or_else(|| c.get("args"))
-                                .map(super::parse_json_or_value)
-                                .unwrap_or(Value::Null);
-                            args["ArtifactMetadata"]["RequestFeedback"].as_bool() == Some(true)
-                                || args["artifactMetadata"]["requestFeedback"].as_bool()
-                                    == Some(true)
-                        })
-                    })
-            });
+            let asks_artifact_feedback =
+                cli_meta::extract_artifact_feedback_summary_from_rows(turn_rows).is_some();
             if asks_question || asks_artifact_feedback {
                 return Some("reply_needed");
             }
@@ -975,6 +963,27 @@ pub(crate) fn evaluate_node_status_offline_with_lock(
     inherited_lock: bool,
     now_ms: i64,
 ) -> &'static str {
+    evaluate_node_status_under(
+        paths,
+        id,
+        sqlite_status,
+        raw_summary,
+        inherited_lock,
+        now_ms,
+        &mut Vec::new(),
+    )
+}
+
+/// `ancestors` is the spawn path from the evaluated session down to `id`.
+fn evaluate_node_status_under(
+    paths: &AntigravityPaths,
+    id: &str,
+    sqlite_status: Option<&str>,
+    raw_summary: Option<&ParsedRawSummary>,
+    inherited_lock: bool,
+    now_ms: i64,
+    ancestors: &mut Vec<String>,
+) -> &'static str {
     let db_step = inspect_conv_db_steps_status(paths, id);
     let conv_db_active_fresh = matches!(
         db_step,
@@ -983,7 +992,9 @@ pub(crate) fn evaluate_node_status_offline_with_lock(
     let lock_held = inherited_lock
         || probe_presence_locked_shared(paths, id).unwrap_or(false)
         || conv_db_active_fresh;
-    let transcript = inspect_transcript_tail_status(paths, id, now_ms, lock_held);
+    ancestors.push(id.to_owned());
+    let transcript = inspect_transcript_tail_status(paths, id, now_ms, lock_held, ancestors);
+    ancestors.pop();
     let transcript_settled = matches!(
         transcript,
         Some("finished" | "settled_idle" | "reply_needed" | "failed")
@@ -1183,16 +1194,6 @@ pub(crate) fn make_summary_with_status(
 pub(crate) fn subagent_states_by_root(
     summaries: &serde_json::Map<String, Value>,
 ) -> BTreeMap<String, (bool, bool)> {
-    let mut parents: BTreeMap<&str, &str> = BTreeMap::new();
-    for (cid, item) in summaries {
-        if let Some(pid) = item["parentConversationId"]
-            .as_str()
-            .or_else(|| item["trajectoryMetadata"]["parentConversationId"].as_str())
-            .filter(|s| !s.is_empty())
-        {
-            parents.insert(cid.as_str(), pid);
-        }
-    }
     let mut out: BTreeMap<String, (bool, bool)> = BTreeMap::new();
     for (cid, item) in summaries {
         if !is_subtrajectory(cid, item) {
@@ -1203,24 +1204,8 @@ pub(crate) fn subagent_states_by_root(
         if !exec && !wait {
             continue;
         }
-        let mut roots = BTreeSet::new();
-        if let Some(root) = item["rootConversationId"]
-            .as_str()
-            .or_else(|| item["trajectoryMetadata"]["rootConversationId"].as_str())
-            .filter(|s| !s.is_empty() && *s != cid)
-        {
-            roots.insert(root.to_owned());
-        }
-        let mut curr = cid.as_str();
-        for _ in 0..32 {
-            let Some(&pid) = parents.get(curr) else {
-                break;
-            };
-            roots.insert(pid.to_owned());
-            curr = pid;
-        }
-        for root in roots {
-            let entry = out.entry(root).or_insert((false, false));
+        for root in live_ancestors(summaries, cid, item) {
+            let entry = out.entry(root.to_owned()).or_insert((false, false));
             entry.0 |= exec;
             entry.1 |= wait;
         }
@@ -1252,7 +1237,9 @@ pub(crate) fn live_item_status(
             .and_then(parse_any_timestamp_ms)
             .is_some_and(|ms| now_ms.saturating_sub(ms) <= OFFLINE_REPLY_NEEDED_WINDOW_MS);
         if recent {
-            if let Some(tail) = inspect_transcript_tail_status(paths, id, now_ms, true) {
+            if let Some(tail) =
+                inspect_transcript_tail_status(paths, id, now_ms, true, &mut vec![id.to_owned()])
+            {
                 if matches!(tail, "running" | "waiting" | "reply_needed") {
                     return tail;
                 }
@@ -1382,14 +1369,7 @@ fn summarize_unindexed_transcript(
     paths: &AntigravityPaths,
     id: &str,
 ) -> (Option<String>, Option<String>, usize, Option<String>) {
-    let logs = paths.brain_dir().join(id).join(".system_generated/logs");
-    let chosen = [
-        logs.join("transcript_full.jsonl"),
-        logs.join("transcript.jsonl"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file());
-    let Some(path) = chosen else {
+    let Some(path) = paths.transcript_path(id) else {
         return (None, None, 0, None);
     };
     let Some(stamp) = FileStamp::of_nofollow(&path) else {
@@ -1468,36 +1448,10 @@ fn summarize_unindexed_transcript(
 }
 
 pub(crate) fn collect_store_known_subagents(paths: &AntigravityPaths) -> BTreeSet<String> {
-    let mut known = BTreeSet::new();
     if !paths.home.is_dir() {
-        return known;
+        return BTreeSet::new();
     }
-    let aux = load_store_auxiliary_index_for_store(paths);
-    for kids in aux.sidecar_children.values() {
-        known.extend(kids.iter().cloned());
-    }
-    for (cid, entry) in &aux.conv_meta {
-        if entry.is_internal || entry.parent_id.is_some() || entry.root_id.is_some() {
-            known.insert(cid.clone());
-        }
-    }
-    for (cid, pid) in &aux.db_parent_edges {
-        if !pid.is_empty() && uuid::Uuid::parse_str(cid).is_ok() {
-            known.insert(cid.clone());
-        }
-    }
-    for row in &aux.summary_rows {
-        if !row.parent_conversation_id.is_empty()
-            || row.nesting_depth > 0
-            || row
-                .parsed_raw
-                .as_ref()
-                .is_some_and(|r| r.trajectory_meta.is_subagent(&row.id))
-        {
-            known.insert(row.id.clone());
-        }
-    }
-    known
+    load_store_auxiliary_index_for_store(paths).subagent_ids()
 }
 
 pub(crate) fn list_offline_summaries_with_raw(
@@ -1551,7 +1505,6 @@ fn list_offline_summaries_with_subagents_and_raw(
     let mut by_id: BTreeMap<String, ProviderSessionSummary> = BTreeMap::new();
     let mut seen_root_ids: BTreeSet<String> = BTreeSet::new();
     let mut indexed_ids: BTreeSet<String> = BTreeSet::new();
-    let mut known_subagents: BTreeSet<String> = BTreeSet::new();
     let mut children_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut sqlite_statuses: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut raw_summaries: BTreeMap<String, ParsedRawSummary> = BTreeMap::new();
@@ -1573,46 +1526,19 @@ fn list_offline_summaries_with_subagents_and_raw(
             }
         };
 
-    type OfflineRow = (
-        String,
-        String,
-        String,
-        i64,
-        String,
-        String,
-        String,
-        i64,
-        String,
-        bool,
-    );
-    let mut root_rows: Vec<OfflineRow> = Vec::new();
-
     let aux = load_store_auxiliary_index_for_store(paths);
-
-    for (pid, kids) in &aux.sidecar_children {
-        for cid in kids {
-            known_subagents.insert(cid.clone());
-            add_child_edge(&mut children_map, pid, cid);
-        }
+    let mut known_subagents = aux.subagent_ids();
+    for edge in aux.child_edges() {
+        add_child_edge(&mut children_map, edge.parent, edge.child);
     }
-    for (cid, entry) in &aux.conv_meta {
-        if entry.is_internal {
-            known_subagents.insert(cid.clone());
-        }
-        if let Some(pid) = entry.parent_id.as_deref().or(entry.root_id.as_deref()) {
-            known_subagents.insert(cid.clone());
-            add_child_edge(&mut children_map, pid, cid);
-        }
-    }
+    indexed_ids.extend(
+        aux.db_parent_edges
+            .iter()
+            .filter(|(id, parent)| !parent.is_empty() && uuid::Uuid::parse_str(id).is_ok())
+            .map(|(id, _)| id.clone()),
+    );
 
-    for (cid, pid) in &aux.db_parent_edges {
-        if !pid.is_empty() && uuid::Uuid::parse_str(cid).is_ok() {
-            indexed_ids.insert(cid.clone());
-            known_subagents.insert(cid.clone());
-            add_child_edge(&mut children_map, pid, cid);
-        }
-    }
-
+    let mut root_rows = Vec::new();
     for row in &aux.summary_rows {
         let id = &row.id;
         if uuid::Uuid::parse_str(id).is_err() {
@@ -1628,41 +1554,14 @@ fn list_offline_summaries_with_subagents_and_raw(
         if let Some(st) = row.sqlite_status {
             sqlite_statuses.insert(id.clone(), st);
         }
-        let raw_is_sub = row
-            .parsed_raw
-            .as_ref()
-            .is_some_and(|r| r.trajectory_meta.is_subagent(id));
-        let raw_parent = row
-            .parsed_raw
-            .as_ref()
-            .and_then(|r| r.trajectory_meta.effective_parent(id));
         if let Some(pr) = &row.parsed_raw {
             raw_summaries.insert(id.clone(), pr.clone());
         }
-        if !row.parent_conversation_id.is_empty() || row.nesting_depth > 0 || raw_is_sub {
-            known_subagents.insert(id.clone());
-            if !row.parent_conversation_id.is_empty() {
-                add_child_edge(&mut children_map, &row.parent_conversation_id, id);
-            } else if let Some(pid) = raw_parent {
-                add_child_edge(&mut children_map, pid, id);
-            }
+        if row.is_subagent() {
             continue;
         }
-        if has_primary_session_storage(paths, id) {
-            had_any_db_summary = true;
-        }
-        root_rows.push((
-            id.clone(),
-            row.title.clone(),
-            row.preview.clone(),
-            row.step_count,
-            row.last_modified_time.clone(),
-            row.workspace_uris.clone(),
-            row.parent_conversation_id.clone(),
-            row.nesting_depth,
-            row.status_str.clone(),
-            row.not_fully_idle,
-        ));
+        had_any_db_summary |= has_primary_session_storage(paths, id);
+        root_rows.push(row);
     }
 
     let mut has_recorded_parent: BTreeSet<String> = children_map
@@ -1742,14 +1641,9 @@ fn list_offline_summaries_with_subagents_and_raw(
         if let Some(meta) = inspect_conv_db_metadata(paths, uid) {
             if meta.is_subagent {
                 known_subagents.insert(uid.clone());
-                if !meta.parent_ids.is_empty() {
-                    for pid in &meta.parent_ids {
-                        has_recorded_parent.insert(uid.clone());
-                        add_child_edge(&mut children_map, pid, uid);
-                    }
-                } else if let Some(rid) = meta.root_id.as_deref() {
+                for parent in meta.parents_or_root() {
                     has_recorded_parent.insert(uid.clone());
-                    add_child_edge(&mut children_map, rid, uid);
+                    add_child_edge(&mut children_map, parent, uid);
                 }
             }
             conv_db_metas.insert(uid.clone(), meta);
@@ -1797,7 +1691,25 @@ fn list_offline_summaries_with_subagents_and_raw(
         map.get(cid).cloned().unwrap_or((None, None))
     };
 
-    for (id, db_title, preview, steps, modified, ws_raw, _, _, _, _) in root_rows {
+    let tree_state = |id: &str, archived: bool, descendants: &[String]| {
+        let status = if archived {
+            "archived"
+        } else {
+            evaluate_offline_tree_status_with_lock(
+                paths,
+                id,
+                descendants,
+                &sqlite_statuses,
+                Some(&raw_summaries),
+                false,
+                now_ms,
+            )
+        };
+        let locked = locked_ids.contains(id) || descendants.iter().any(|d| locked_ids.contains(d));
+        (status, locked)
+    };
+    for row in root_rows {
+        let (id, steps) = (row.id.clone(), row.step_count);
         if known_subagents.contains(&id) || !has_primary_session_storage(paths, &id) {
             continue;
         }
@@ -1813,8 +1725,8 @@ fn list_offline_summaries_with_subagents_and_raw(
             .or_else(|| raw_parsed.and_then(|r| r.annotations.archived))
             .or_else(|| fts_row.and_then(|f| f.archived))
             .unwrap_or(false);
-        let mut db_meta_entry = conv_db_metas.get(&id).cloned();
-        if (ws_raw.is_empty() || steps <= 0) && db_meta_entry.is_none() {
+        let mut db_meta_entry = None;
+        if row.workspace_uris.is_empty() || steps <= 0 {
             if let Some(m) = inspect_conv_db_metadata(paths, &id) {
                 if m.is_subagent {
                     known_subagents.insert(id);
@@ -1828,7 +1740,7 @@ fn list_offline_summaries_with_subagents_and_raw(
             continue;
         }
 
-        let mut cwd = serde_json::from_str::<Vec<String>>(&ws_raw)
+        let mut cwd = serde_json::from_str::<Vec<String>>(&row.workspace_uris)
             .ok()
             .and_then(|uris| uris.into_iter().next())
             .map(|uri| decode_file_uri(&uri))
@@ -1867,7 +1779,7 @@ fn list_offline_summaries_with_subagents_and_raw(
             }
         }
 
-        let cleaned_preview = prompt::extract_antigravity_user_request(&preview);
+        let cleaned_preview = prompt::extract_antigravity_user_request(&row.preview);
         let title = overlay
             .title
             .filter(|s| !s.trim().is_empty())
@@ -1876,7 +1788,7 @@ fn list_offline_summaries_with_subagents_and_raw(
                     .and_then(|r| r.annotations.title.clone())
                     .filter(|s| !s.trim().is_empty())
             })
-            .or_else(|| prompt::clean_antigravity_auto_title(&db_title))
+            .or_else(|| prompt::clean_antigravity_auto_title(&row.title))
             .or_else(|| fts_row.and_then(|f| f.title.clone()))
             .or_else(|| conv_meta_entry.and_then(|m| m.title.clone()))
             .or_else(|| {
@@ -1891,21 +1803,9 @@ fn list_offline_summaries_with_subagents_and_raw(
             .unwrap_or_else(|| "未命名会话".into());
 
         let descendants = descendant_ids(&children_map, &id);
-        let raw_status = if archived {
-            "archived"
-        } else {
-            evaluate_offline_tree_status_with_lock(
-                paths,
-                &id,
-                &descendants,
-                &sqlite_statuses,
-                Some(&raw_summaries),
-                false,
-                now_ms,
-            )
-        };
+        let (raw_status, tree_locked) = tree_state(&id, archived, &descendants);
 
-        let updated_at = index_timestamp(&modified).or_else(|| {
+        let updated_at = index_timestamp(&row.last_modified_time).or_else(|| {
             let mut best_ms = node_timestamps_ms.get(&id).copied().or_else(|| {
                 file_mtime_ms(&paths.canonical_path(&id)).and_then(cli_meta::valid_epoch_ms)
             });
@@ -1930,8 +1830,6 @@ fn list_offline_summaries_with_subagents_and_raw(
                 .unwrap_or(0)
         };
 
-        let tree_locked =
-            locked_ids.contains(&id) || descendants.iter().any(|d| locked_ids.contains(d));
         let summary = make_summary_with_status(
             paths,
             id.clone(),
@@ -1979,19 +1877,7 @@ fn list_offline_summaries_with_subagents_and_raw(
             file_mtime_ms(&paths.canonical_path(&id)).and_then(cli_meta::format_ms_utc)
         });
         let descendants = descendant_ids(&children_map, &id);
-        let raw_status = if archived {
-            "archived"
-        } else {
-            evaluate_offline_tree_status_with_lock(
-                paths,
-                &id,
-                &descendants,
-                &sqlite_statuses,
-                Some(&raw_summaries),
-                false,
-                now_ms,
-            )
-        };
+        let (raw_status, tree_locked) = tree_state(&id, archived, &descendants);
         let mut cwd = db_meta_entry
             .and_then(|m| m.cwd.clone())
             .or(meta_file_cwd)
@@ -2019,8 +1905,6 @@ fn list_offline_summaries_with_subagents_and_raw(
         } else {
             db_meta_entry.map_or(0, |m| m.step_count)
         };
-        let tree_locked =
-            locked_ids.contains(&id) || descendants.iter().any(|d| locked_ids.contains(d));
         let summary = make_summary_with_status(
             paths,
             id.clone(),
@@ -2291,7 +2175,7 @@ pub fn list_sessions(
 ) -> Result<Vec<ProviderSessionSummary>> {
     let mut items = list_sessions_without_storage(paths, request)?;
     for item in &mut items {
-        let store = paths.store_for_id(&item.id, None);
+        let store = paths.store_for_id(&item.id);
         attach_storage_size(&store, item);
     }
     Ok(items)
@@ -2316,7 +2200,7 @@ pub(crate) fn list_sessions_without_storage(
 
 pub fn session_summary(paths: &AntigravityPaths, key: &str) -> Result<ProviderSessionSummary> {
     let mut summary = session_summary_without_storage(paths, key)?;
-    let store = paths.store_for_id(&summary.id, None);
+    let store = paths.store_for_id(&summary.id);
     attach_storage_size(&store, &mut summary);
     Ok(summary)
 }
@@ -2397,10 +2281,9 @@ pub(crate) fn probe_live_stream_snapshots_batch(
             .unwrap_or_default();
         let ctx = super::TrajectoryLivenessContext {
             has_active_subagents: subagents.values().any(|s| s.active),
-            has_active_child_processes: false,
             now_ms: Some(now_ms),
             subagents,
-            tasks: BTreeMap::new(),
+            ..Default::default()
         };
         if let Ok(snap) = super::snapshot_with_context(id, summary, &resp, &ctx) {
             out.insert(id.to_owned(), snap);
@@ -2408,6 +2291,9 @@ pub(crate) fn probe_live_stream_snapshots_batch(
     }
     out
 }
+
+#[cfg(test)]
+mod offline_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3804,27 +3690,27 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         evict_idle_endpoint_cache(std::time::Duration::ZERO);
-        assert_eq!(get_cached_live_endpoint(), None);
+        assert_eq!(get_cached_live_endpoints(), None);
 
         let sample = DiscoveredAntigravityEndpoint {
             pid: 99_999,
             ports: vec![51_234],
             token: "fixture-csrf".into(),
         };
-        record_verified_live_endpoint(99_999, 51_234, "fixture-csrf".into());
-        assert_eq!(get_cached_live_endpoint(), Some(Ok(sample)));
+        record_verified_live_endpoints(vec![sample.clone()]);
+        assert_eq!(get_cached_live_endpoints(), Some(Ok(vec![sample.clone()])));
 
         // Transient RPC failure while candidate processes exist clears positive cache without negative-caching Err(())
         record_endpoint_failure(true);
-        assert_eq!(get_cached_live_endpoint(), None);
+        assert_eq!(get_cached_live_endpoints(), None);
 
         // Failure when no candidate process exists records a 5s negative cache (Some(Err(())))
         record_endpoint_failure(false);
-        assert_eq!(get_cached_live_endpoint(), Some(Err(())));
+        assert_eq!(get_cached_live_endpoints(), Some(Err(())));
 
         // Idle eviction clears the cache
         evict_idle_endpoint_cache(std::time::Duration::ZERO);
-        assert_eq!(get_cached_live_endpoint(), None);
+        assert_eq!(get_cached_live_endpoints(), None);
     }
 
     fn encode_proto_test_len(field_num: u64, payload: &[u8], out: &mut Vec<u8>) {
@@ -4498,17 +4384,13 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        let hubs = read_daemon_hub_records(std::slice::from_ref(&daemon_dir), uid);
         assert_eq!(
-            resolve_daemon_hub_endpoint(
-                std::slice::from_ref(&daemon_dir),
-                22_222,
-                uid,
-                &[50002, 50003],
-            ),
+            resolve_daemon_hub_endpoint(&hubs, 22_222, &[50002, 50003]),
             Some((vec![50002], "live_token_222".into()))
         );
         assert_eq!(
-            resolve_daemon_hub_endpoint(std::slice::from_ref(&daemon_dir), 22_222, uid, &[59999]),
+            resolve_daemon_hub_endpoint(&hubs, 22_222, &[59999]),
             None,
             "hub_*.json port not in live process loopback listeners must be rejected"
         );
@@ -7238,7 +7120,11 @@ mod tests {
                     "AutoDiscover mutation must bypass negative endpoint cache"
                 );
                 // Seed stale single-window positive cache (simulating 2nd window opening within 3s TTL).
-                record_verified_live_endpoint(self_pid, ok_port, "tok_ok".into());
+                record_verified_live_endpoints(vec![DiscoveredAntigravityEndpoint {
+                    pid: self_pid,
+                    ports: vec![ok_port],
+                    token: "tok_ok".into(),
+                }]);
                 assert!(
                     execute_batch_item(&auto_paths, shared_id, SessionOperation::Delete, &[], true)
                         .is_err(),

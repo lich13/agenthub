@@ -2,7 +2,9 @@
 pub mod sessions;
 pub mod subagents;
 mod trajectory;
-use crate::native_probe::{self, NativeProvider, NativeStreamSnapshot, NativeTurnEvent};
+use crate::native_probe::{
+    self, BackgroundWork, NativeProvider, NativeStreamSnapshot, NativeTurnEvent,
+};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -190,8 +192,60 @@ fn step_is_daemon_task(step: &Value, args: &Value) -> bool {
     step["taskDetails"]["isDaemon"].as_bool() == Some(true)
         || step["runCommand"]["isDaemon"].as_bool() == Some(true)
         || step["schedule"]["isDaemon"].as_bool() == Some(true)
-        || args["IsDaemon"].as_bool() == Some(true)
-        || args["isDaemon"].as_bool() == Some(true)
+        || args_mark_daemon(args)
+}
+
+/// Transcripts keep every argument as text, the app's own records do not.
+fn args_mark_daemon(args: &Value) -> bool {
+    ["IsDaemon", "isDaemon"]
+        .iter()
+        .any(|key| args[*key] == true || args[*key] == "true")
+}
+
+/// A command left running in the background keeps its step open after the turn.
+fn step_is_running_task(step: &Value) -> bool {
+    step["status"] == "CORTEX_STEP_STATUS_RUNNING"
+        && step["taskDetails"]["id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+}
+
+/// Whether a message from a task reports its end. The one that says a command
+/// is still running has other wording.
+fn reports_task_end(task_id: &str, message: &str) -> bool {
+    message
+        .strip_prefix("Task id \"")
+        .and_then(|rest| rest.strip_prefix(task_id))
+        .is_some_and(|rest| rest.starts_with("\" "))
+}
+
+/// The notice left behind when a restart or a cancellation ended every command.
+fn reports_all_tasks_stopped(message: &str) -> bool {
+    message
+        .strip_prefix("[Notice] All your ")
+        .map(|rest| rest.strip_prefix("subagents and ").unwrap_or(rest))
+        .is_some_and(|rest| rest.starts_with("background tasks have been stopped"))
+}
+
+/// Sender and text of a message as the transcript wraps it for the model.
+fn transcript_message(content: &str) -> Option<(&str, &str)> {
+    let body = match content.strip_prefix("The following is a <SYSTEM_MESSAGE>") {
+        Some(wrapped) => wrapped.split_once("\n<SYSTEM_MESSAGE>\n")?.1,
+        None => content,
+    };
+    let (head, message) = body.strip_prefix("[Message] ")?.split_once("content=")?;
+    let sender = head
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("sender="))?;
+    Some((sender, message))
+}
+
+fn system_message_text(step: &Value) -> &str {
+    step["systemMessage"]["agentMessage"]["content"]
+        .as_str()
+        .or_else(|| step["systemMessage"]["message"].as_str())
+        .or_else(|| step["systemMessage"]["content"].as_str())
+        .unwrap_or("")
 }
 
 pub(crate) fn collect_spawned_subagent_ids(value: &Value, out: &mut BTreeSet<String>) {
@@ -238,6 +292,141 @@ pub(crate) fn collect_spawned_subagent_ids(value: &Value, out: &mut BTreeSet<Str
     }
 }
 
+/// Pairs a transcript's results with the calls they answer. Native rows carry
+/// no call ID, but each result's step follows its planner step in call order.
+#[derive(Default)]
+pub(crate) struct TranscriptCalls {
+    planner_step: Option<u64>,
+    /// Calls of the latest planner step; answered ones are taken out.
+    open: Vec<Option<Value>>,
+}
+
+impl TranscriptCalls {
+    /// Whether `row` is a tool result, with the call it answers if known.
+    /// Every row of the transcript has to pass through here in order.
+    pub(crate) fn answered_by(&mut self, row: &Value) -> Option<Option<Value>> {
+        match row["type"].as_str().unwrap_or("") {
+            "PLANNER_RESPONSE" => {
+                self.planner_step = row["step_index"].as_u64();
+                self.open = row["tool_calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|call| inline_result(call).is_none().then(|| open_call(call)))
+                    .collect();
+                None
+            }
+            "ERROR_MESSAGE" => {
+                self.open.clear();
+                None
+            }
+            "USER_INPUT" | "SYSTEM_MESSAGE" | "FINISH" | "CHECKPOINT" | "EPHEMERAL_MESSAGE"
+            | "" => None,
+            _ => {
+                let at = match row["tool_call_id"].as_str() {
+                    Some(id) => self
+                        .open
+                        .iter()
+                        .position(|call| call.as_ref().is_some_and(|call| call["id"] == id)),
+                    // An invalid call is answered ahead of the calls before
+                    // it, so the step index is the better guide.
+                    None => row["step_index"]
+                        .as_u64()
+                        .zip(self.planner_step)
+                        .and_then(|(step, planner)| step.checked_sub(planner)?.checked_sub(1))
+                        .and_then(|at| usize::try_from(at).ok())
+                        .filter(|&at| self.open.get(at).is_some_and(Option::is_some))
+                        .or_else(|| self.open.iter().position(Option::is_some)),
+                };
+                Some(at.and_then(|at| self.open[at].take()))
+            }
+        }
+    }
+}
+
+pub(crate) fn transcript_call_name(call: &Value) -> &str {
+    let name = call["name"]
+        .as_str()
+        .or_else(|| call["tool_name"].as_str())
+        .unwrap_or("");
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+/// What is worth keeping of a call until its result arrives.
+fn open_call(call: &Value) -> Value {
+    match transcript_call_name(call) {
+        "run_command" | "manage_task" => call.clone(),
+        name => serde_json::json!({"id": call["id"], "name": name}),
+    }
+}
+
+/// A transcript call's arguments. Native rows encode every value as JSON text
+/// of its own.
+pub(crate) fn transcript_call_args(call: &Value) -> Value {
+    let mut args = call
+        .get("arguments")
+        .or_else(|| call.get("args"))
+        .map_or(Value::Null, parse_json_or_value);
+    for value in args
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|map| map.values_mut())
+    {
+        if let Some(decoded) = value.as_str().and_then(|s| serde_json::from_str(s).ok()) {
+            *value = decoded;
+        }
+    }
+    args
+}
+
+pub(crate) fn inline_result(call: &Value) -> Option<&Value> {
+    call.get("output")
+        .or_else(|| call.get("result"))
+        .filter(|value| !value.is_null() && value.as_str().is_none_or(|s| !s.trim().is_empty()))
+}
+
+/// Tells the conversations an `invoke_subagent` call created from the ones a
+/// tool merely printed.
+#[derive(Default)]
+pub(crate) struct SpawnedByCall(TranscriptCalls);
+
+impl SpawnedByCall {
+    pub(crate) fn named_by_row(&mut self, row: &Value) -> BTreeSet<String> {
+        let mut spawned = BTreeSet::new();
+        let spawns = |call: &Value| transcript_call_name(call) == "invoke_subagent";
+        if row["type"] == "PLANNER_RESPONSE" {
+            for call in row["tool_calls"].as_array().into_iter().flatten() {
+                if let Some(inline) = inline_result(call).filter(|_| spawns(call)) {
+                    collect_spawned_subagent_ids(inline, &mut spawned);
+                }
+            }
+        }
+        if let Some(call) = self.0.answered_by(row) {
+            // Older transcripts hold results without their calls; only the
+            // tool's own wording identifies those.
+            if call.map_or_else(|| reports_created_subagent(row), |call| spawns(&call)) {
+                collect_spawned_subagent_ids(row, &mut spawned);
+            }
+        }
+        spawned
+    }
+}
+
+fn reports_created_subagent(row: &Value) -> bool {
+    row["type"] == "INVOKE_SUBAGENT"
+        || row["content"].as_str().is_some_and(|content| {
+            content
+                .lines()
+                .map(str::trim)
+                .find(|line| {
+                    !line.is_empty()
+                        && !line.starts_with("Created At:")
+                        && !line.starts_with("Completed At:")
+                })
+                .is_some_and(|line| line.starts_with("Created ") && line.contains("subagent"))
+        })
+}
+
 fn cascade_status_is_active(status: Option<&str>) -> bool {
     matches!(
         status,
@@ -250,8 +439,8 @@ fn cascade_status_is_active(status: Option<&str>) -> bool {
     )
 }
 
+/// How long work that just ended may take to wake its conversation.
 pub const BACKGROUND_HANDOFF_GRACE_MS: i64 = 15_000;
-pub const UNTRACKED_TASK_QUIESCENCE_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct SubagentLiveness {
@@ -273,21 +462,38 @@ pub struct TrajectoryLivenessContext {
     pub now_ms: Option<i64>,
     pub subagents: BTreeMap<String, SubagentLiveness>,
     pub tasks: BTreeMap<String, TaskLiveness>,
+    /// Steps of commands that were started before the loaded ones and still run.
+    pub earlier_tasks: Vec<Value>,
 }
 
+/// A background command to look for among the app's child processes. It started
+/// between its step's creation and the moment it moved to the background.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UntrackedCommandSpec {
-    pub spawn_ms: i64,
+    pub created_ms: i64,
+    pub moved_ms: i64,
     pub command_line: String,
 }
 
 #[derive(Debug, Clone, Default)]
 struct PendingTaskRecord {
-    spawn_ms: Option<i64>,
+    created_ms: Option<i64>,
+    moved_ms: Option<i64>,
     expected_deadline_ms: Option<i64>,
+    ended_ms: Option<i64>,
     log_uri: Option<String>,
     command_line: Option<String>,
     step_running: bool,
+}
+
+/// What the commands a conversation moved to the background are doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskWork {
+    /// None were started, or each has reported its end.
+    Settled,
+    Running,
+    /// All have ended, the last one at this time as far as the records tell.
+    Ended(Option<i64>),
 }
 
 fn step_activity_timestamp_ms(step: &Value) -> Option<i64> {
@@ -306,6 +512,7 @@ fn step_is_foreign(id: &str, summary_trajectory_id: &str, step: &Value) -> bool 
             .is_some_and(|orig| !orig.is_empty() && orig != id)
 }
 
+#[derive(Debug, Default, Clone)]
 pub struct TurnPendingWork {
     last_root_step_ms: Option<i64>,
     pending_tasks: BTreeMap<String, PendingTaskRecord>,
@@ -319,9 +526,11 @@ fn system_message_sender(step: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// `earlier_tasks` are the steps of commands started before the loaded `steps`.
 pub fn collect_turn_pending_work(
     id: &str,
     summary_trajectory_id: &str,
+    earlier_tasks: &[Value],
     steps: &[Value],
 ) -> TurnPendingWork {
     let last_user_input_idx = steps
@@ -369,79 +578,36 @@ pub fn collect_turn_pending_work(
         0
     };
 
-    let mut last_root_step_ms: Option<i64> = None;
-    let mut pending_tasks: BTreeMap<String, PendingTaskRecord> = BTreeMap::new();
-    let mut pending_subagents: BTreeMap<String, Option<i64>> = BTreeMap::new();
-
-    for step in &steps[turn_start..] {
+    let mut work = TurnPendingWork::default();
+    for step in earlier_tasks {
+        work.note_task_step(step);
+    }
+    for (index, step) in steps.iter().enumerate() {
         if step_is_foreign(id, summary_trajectory_id, step) {
             continue;
         }
-        let step_ms = step_activity_timestamp_ms(step);
-        if let Some(ms) = step_ms {
-            last_root_step_ms = Some(last_root_step_ms.map_or(ms, |prev| prev.max(ms)));
+        // Commands outlive the turn that started them; subagents are awaited
+        // only by the turn that delegated to them.
+        work.note_task_step(step);
+        if index < turn_start {
+            continue;
         }
+        let TurnPendingWork {
+            last_root_step_ms,
+            pending_subagents,
+            ..
+        } = &mut work;
+        let step_ms = step_activity_timestamp_ms(step);
+        *last_root_step_ms = (*last_root_step_ms).max(step_ms);
         if step["type"] == "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" {
             if let Some(sender) = system_message_sender(step) {
-                pending_tasks.remove(sender);
                 pending_subagents.remove(sender);
             }
             continue;
         }
         let tool_name = step_tool_name(step);
         let args = step_tool_args(step);
-        if let Some(task_id) = step["taskDetails"]["id"].as_str().filter(|s| !s.is_empty()) {
-            if !step_is_daemon_task(step, &args) {
-                let duration_secs = args["DurationSeconds"]
-                    .as_i64()
-                    .or_else(|| args["durationSeconds"].as_i64())
-                    .or_else(|| step["schedule"]["durationSeconds"].as_i64())
-                    .filter(|&d| d > 0);
-                let spawn_ms = native_probe::timestamp(&step["taskDetails"]["movedToBackgroundAt"])
-                    .or(step_ms);
-                let expected_deadline_ms = match (spawn_ms, duration_secs) {
-                    (Some(start), Some(secs)) => {
-                        Some(start.saturating_add(secs.saturating_mul(1000)))
-                    }
-                    _ => None,
-                };
-                let log_uri = step["taskDetails"]["logUri"]
-                    .as_str()
-                    .or_else(|| step["taskDetails"]["logAbsoluteUri"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let command_line = args["CommandLine"]
-                    .as_str()
-                    .or_else(|| args["commandLine"].as_str())
-                    .or_else(|| step["runCommand"]["commandLine"].as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                pending_tasks.insert(
-                    task_id.to_owned(),
-                    PendingTaskRecord {
-                        spawn_ms,
-                        expected_deadline_ms,
-                        log_uri,
-                        command_line,
-                        step_running: !settled(step),
-                    },
-                );
-            }
-        }
-        if tool_name == "manage_task" && settled(step) {
-            let action = args["Action"]
-                .as_str()
-                .or_else(|| args["action"].as_str())
-                .unwrap_or("");
-            if action == "kill" {
-                if let Some(tid) = args["TaskId"].as_str().or_else(|| args["taskId"].as_str()) {
-                    pending_tasks.remove(tid);
-                }
-            }
-        } else if (tool_name == "invoke_subagent" || !step["invokeSubagent"].is_null())
-            && settled(step)
-        {
+        if (tool_name == "invoke_subagent" || !step["invokeSubagent"].is_null()) && settled(step) {
             let mut spawned = BTreeSet::new();
             collect_spawned_subagent_ids(&step["generic"]["result"], &mut spawned);
             collect_spawned_subagent_ids(&step["generic"]["output"], &mut spawned);
@@ -480,62 +646,7 @@ pub fn collect_turn_pending_work(
         }
     }
 
-    TurnPendingWork {
-        last_root_step_ms,
-        pending_tasks,
-        pending_subagents,
-    }
-}
-
-pub fn collect_pending_subagent_ids(
-    id: &str,
-    summary_trajectory_id: &str,
-    steps: &[Value],
-) -> BTreeSet<String> {
-    collect_turn_pending_work(id, summary_trajectory_id, steps)
-        .pending_subagents
-        .into_keys()
-        .collect()
-}
-
-pub fn collect_pending_task_logs(
-    id: &str,
-    summary_trajectory_id: &str,
-    steps: &[Value],
-) -> BTreeMap<String, String> {
-    let work = collect_turn_pending_work(id, summary_trajectory_id, steps);
-    work.pending_tasks
-        .into_iter()
-        .filter_map(|(task_id, rec)| rec.log_uri.map(|uri| (task_id, uri)))
-        .collect()
-}
-
-pub fn collect_untracked_task_commands(
-    id: &str,
-    summary_trajectory_id: &str,
-    steps: &[Value],
-    tracked_tasks: &BTreeMap<String, TaskLiveness>,
-) -> Vec<UntrackedCommandSpec> {
-    let work = collect_turn_pending_work(id, summary_trajectory_id, steps);
-    let mut specs = Vec::new();
-    for (task_id, rec) in &work.pending_tasks {
-        if tracked_tasks.get(task_id).is_some_and(|t| t.active)
-            || rec.expected_deadline_ms.is_some()
-        {
-            continue;
-        }
-        let Some(spawn_ms) = rec.spawn_ms.or(work.last_root_step_ms).filter(|&ms| ms > 0) else {
-            continue;
-        };
-        let Some(command_line) = rec.command_line.as_ref().filter(|cmd| !cmd.is_empty()) else {
-            continue;
-        };
-        specs.push(UntrackedCommandSpec {
-            spawn_ms,
-            command_line: command_line.clone(),
-        });
-    }
-    specs
+    work
 }
 
 pub(crate) fn step_requests_artifact_feedback(step: &Value) -> bool {
@@ -557,57 +668,193 @@ fn step_artifact_feedback_summary(step: &Value) -> Option<&str> {
         .filter(|s| !s.trim().is_empty())
 }
 
-pub fn has_unsettled_background_work(
-    id: &str,
-    summary_trajectory_id: &str,
-    steps: &[Value],
-    ctx: &TrajectoryLivenessContext,
-) -> bool {
-    collect_turn_pending_work(id, summary_trajectory_id, steps).is_unsettled(
-        id,
-        &ctx.subagents,
-        &ctx.tasks,
-        ctx.has_active_child_processes,
-        ctx.now_ms,
-    )
-}
-
 impl TurnPendingWork {
-    /// Evaluate after discovering descendants, without retaining their raw steps.
-    pub fn is_unsettled(
+    pub fn subagent_ids(&self) -> impl Iterator<Item = &str> {
+        self.pending_subagents.keys().map(String::as_str)
+    }
+
+    /// Log files of unfinished commands by task ID.
+    pub fn task_logs(&self) -> BTreeMap<String, String> {
+        self.pending_tasks
+            .iter()
+            .filter_map(|(task_id, rec)| Some((task_id.clone(), rec.log_uri.clone()?)))
+            .collect()
+    }
+
+    /// Commands whose log says nothing about whether they still run.
+    pub fn untracked_commands(
+        &self,
+        tracked_tasks: &BTreeMap<String, TaskLiveness>,
+    ) -> Vec<UntrackedCommandSpec> {
+        self.pending_tasks
+            .iter()
+            .filter(|(task_id, rec)| {
+                !tracked_tasks.get(*task_id).is_some_and(|t| t.active)
+                    && rec.expected_deadline_ms.is_none()
+            })
+            .filter_map(|(_, rec)| {
+                let moved_ms = rec.moved_ms.or(rec.created_ms).filter(|&ms| ms > 0)?;
+                Some(UntrackedCommandSpec {
+                    created_ms: rec.created_ms.unwrap_or(moved_ms),
+                    moved_ms,
+                    command_line: rec.command_line.clone()?,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn has_tasks(&self) -> bool {
+        !self.pending_tasks.is_empty()
+    }
+
+    pub(crate) fn weight(&self) -> u64 {
+        self.pending_tasks.len() as u64 * 512
+    }
+
+    pub(crate) fn has_task(&self, task_id: &str) -> bool {
+        self.pending_tasks.contains_key(task_id)
+    }
+
+    /// Follows commands through a transcript, whose rows never change: a
+    /// command starts with its result still running and ends with a message.
+    pub(crate) fn note_transcript_row(&mut self, calls: &mut TranscriptCalls, row: &Value) {
+        let content = row["content"].as_str().unwrap_or("");
+        if row["type"] == "SYSTEM_MESSAGE" {
+            if let Some((sender, message)) = transcript_message(content) {
+                self.note_message(sender, message);
+            }
+        }
+        let Some(call) = calls.answered_by(row) else {
+            return;
+        };
+        let call = call.unwrap_or(Value::Null);
+        let name = transcript_call_name(&call);
+        if !matches!(name, "" | "run_command" | "manage_task") {
+            return;
+        }
+        let running = row["status"] == "RUNNING";
+        let task_id = running
+            .then(|| content.split_once("background task with task id: "))
+            .flatten()
+            .and_then(|(_, rest)| rest.split_whitespace().next());
+        self.note_task_step(&serde_json::json!({
+            "status": if running { "CORTEX_STEP_STATUS_RUNNING" } else { "CORTEX_STEP_STATUS_DONE" },
+            "taskDetails": {"id": task_id},
+            "generic": {"name": name, "arguments": transcript_call_args(&call)},
+            "metadata": {"createdAt": row["created_at"]},
+        }));
+    }
+
+    fn note_message(&mut self, sender: &str, message: &str) {
+        if reports_all_tasks_stopped(message) {
+            self.pending_tasks.clear();
+        } else if reports_task_end(sender, message) {
+            self.pending_tasks.remove(sender);
+        }
+    }
+
+    /// A kill may name the task without its conversation.
+    fn forget_killed(&mut self, killed: &str) {
+        self.pending_tasks.retain(|id, _| {
+            id != killed
+                && id
+                    .strip_suffix(killed)
+                    .is_none_or(|rest| !rest.ends_with('/'))
+        });
+    }
+
+    fn note_task_step(&mut self, step: &Value) {
+        if step["type"] == "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" {
+            self.note_message(
+                system_message_sender(step).unwrap_or(""),
+                system_message_text(step),
+            );
+            return;
+        }
+        let args = step_tool_args(step);
+        if step_tool_name(step) == "manage_task" && settled(step) {
+            let action = args["Action"].as_str().or_else(|| args["action"].as_str());
+            if action == Some("kill") {
+                if let Some(tid) = args["TaskId"].as_str().or_else(|| args["taskId"].as_str()) {
+                    self.forget_killed(tid);
+                }
+            }
+        }
+        let details = &step["taskDetails"];
+        let Some(task_id) = details["id"].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let moved_ms = native_probe::timestamp(&details["movedToBackgroundAt"]);
+        let step_running = !settled(step);
+        if step_is_daemon_task(step, &args) {
+            self.pending_tasks.remove(task_id);
+            return;
+        }
+        if moved_ms.is_none() && !step_running {
+            return;
+        }
+        let created_ms = native_probe::timestamp(&step["metadata"]["createdAt"])
+            .or_else(|| step_activity_timestamp_ms(step));
+        let duration_ms = args["DurationSeconds"]
+            .as_i64()
+            .or_else(|| args["durationSeconds"].as_i64())
+            .or_else(|| step["schedule"]["durationSeconds"].as_i64())
+            .filter(|&secs| secs > 0)
+            .map(|secs| secs.saturating_mul(1000));
+        self.pending_tasks.insert(
+            task_id.to_owned(),
+            PendingTaskRecord {
+                created_ms,
+                moved_ms,
+                expected_deadline_ms: moved_ms
+                    .or(created_ms)
+                    .zip(duration_ms)
+                    .map(|(start, duration)| start.saturating_add(duration)),
+                ended_ms: (!step_running)
+                    .then(|| native_probe::timestamp(&step["metadata"]["completedAt"]))
+                    .flatten(),
+                log_uri: details["logUri"]
+                    .as_str()
+                    .or_else(|| details["logAbsoluteUri"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                command_line: args["CommandLine"]
+                    .as_str()
+                    .or_else(|| args["commandLine"].as_str())
+                    .or_else(|| step["runCommand"]["commandLine"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                step_running,
+            },
+        );
+    }
+
+    /// Subagents this turn delegated to that have not reported back.
+    pub(crate) fn awaits_subagents(
         &self,
         id: &str,
         subagents: &BTreeMap<String, SubagentLiveness>,
-        tasks: &BTreeMap<String, TaskLiveness>,
-        has_active_child_processes: bool,
         now_ms: Option<i64>,
     ) -> bool {
-        let Self {
-            last_root_step_ms,
-            pending_tasks,
-            pending_subagents,
-        } = self;
-
-        if pending_tasks.is_empty() && pending_subagents.is_empty() {
+        if self.pending_subagents.is_empty() {
             return false;
         }
         let Some(now_ms) = now_ms else {
             return true;
         };
-
         let max_subagent_modified_ms = subagents
             .iter()
             .filter(|(k, _)| k.as_str() != id)
             .filter_map(|(_, s)| s.last_modified_ms)
             .max();
-
-        for (cid, spawn_ms) in pending_subagents {
+        self.pending_subagents.iter().any(|(cid, spawn_ms)| {
             let sub = subagents.get(cid);
             if sub.is_some_and(|s| s.active || s.unsettled_background) {
                 return true;
             }
             let anchor_ms = [
-                *last_root_step_ms,
+                self.last_root_step_ms,
                 *spawn_ms,
                 sub.and_then(|s| s.last_modified_ms),
                 max_subagent_modified_ms,
@@ -616,38 +863,84 @@ impl TurnPendingWork {
             .flatten()
             .max()
             .unwrap_or(now_ms);
-            if now_ms.saturating_sub(anchor_ms) < BACKGROUND_HANDOFF_GRACE_MS {
-                return true;
-            }
-        }
+            now_ms.saturating_sub(anchor_ms) < BACKGROUND_HANDOFF_GRACE_MS
+        })
+    }
 
-        for (task_id, rec) in pending_tasks {
-            let task = tasks.get(task_id);
-            let anchor_ms = [
-                *last_root_step_ms,
-                rec.spawn_ms,
-                rec.expected_deadline_ms,
-                task.and_then(|t| t.last_activity_ms),
-            ]
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(now_ms);
-            let grace = if rec.step_running || task.is_some_and(|t| t.active) {
-                native_probe::BACKGROUND_HOLD_CAP_MS
-            } else if (task.is_some() || rec.expected_deadline_ms.is_some())
-                && !has_active_child_processes
+    pub(crate) fn task_work(
+        &self,
+        tasks: &BTreeMap<String, TaskLiveness>,
+        has_active_child_processes: bool,
+        now_ms: Option<i64>,
+    ) -> TaskWork {
+        if self.pending_tasks.is_empty() {
+            return TaskWork::Settled;
+        }
+        let Some(now_ms) = now_ms else {
+            return TaskWork::Running;
+        };
+        if has_active_child_processes {
+            return TaskWork::Running;
+        }
+        let mut last_end_ms = None;
+        for (task_id, rec) in &self.pending_tasks {
+            let log = tasks.get(task_id);
+            let log_ms = log.and_then(|t| t.last_activity_ms);
+            // A step the app never got to close stays open for good, so on its
+            // own it counts for a limited time only.
+            let started_ms = rec.moved_ms.max(rec.created_ms).max(log_ms);
+            let open_step = rec.step_running
+                && started_ms.is_none_or(|ms| {
+                    now_ms.saturating_sub(ms) < native_probe::BACKGROUND_HOLD_CAP_MS
+                });
+            if open_step
+                || log.is_some_and(|t| t.active)
+                || rec.expected_deadline_ms.is_some_and(|ms| now_ms < ms)
             {
-                BACKGROUND_HANDOFF_GRACE_MS
-            } else {
-                UNTRACKED_TASK_QUIESCENCE_MS
-            };
-            if now_ms.saturating_sub(anchor_ms) < grace {
-                return true;
+                return TaskWork::Running;
             }
+            last_end_ms = last_end_ms
+                .max(rec.ended_ms.or(log_ms))
+                .max(rec.expected_deadline_ms);
         }
+        TaskWork::Ended(last_end_ms.or(self.last_root_step_ms))
+    }
 
-        false
+    /// Whether a subagent's own turn still waits for work it started.
+    pub fn is_unsettled(
+        &self,
+        id: &str,
+        subagents: &BTreeMap<String, SubagentLiveness>,
+        tasks: &BTreeMap<String, TaskLiveness>,
+        has_active_child_processes: bool,
+        now_ms: Option<i64>,
+    ) -> bool {
+        self.awaits_subagents(id, subagents, now_ms)
+            || self
+                .task_work(tasks, has_active_child_processes, now_ms)
+                .may_wake(now_ms)
+    }
+}
+
+impl TaskWork {
+    /// Still running, or ended so recently that its notice may be on the way.
+    pub(crate) fn may_wake(self, now_ms: Option<i64>) -> bool {
+        match self {
+            Self::Settled => false,
+            Self::Running => true,
+            Self::Ended(end_ms) => end_ms
+                .zip(now_ms)
+                .is_some_and(|(end, now)| now.saturating_sub(end) < BACKGROUND_HANDOFF_GRACE_MS),
+        }
+    }
+
+    /// Whether it was still running at `at_ms`, when a later turn replaced it.
+    pub(crate) fn outlived(self, at_ms: i64) -> bool {
+        match self {
+            Self::Settled => false,
+            Self::Running => true,
+            Self::Ended(end_ms) => end_ms.is_some_and(|end| end > at_ms),
+        }
     }
 }
 
@@ -662,6 +955,59 @@ pub fn snapshot_with_context(
     ctx: &TrajectoryLivenessContext,
 ) -> Result<NativeStreamSnapshot> {
     Ok(evaluate_trajectory(id, summary, response, ctx, None, false)?.0)
+}
+
+/// What the running app says about the turn behind a held completion.
+pub fn background_work(
+    id: &str,
+    summary: &Value,
+    response: &Value,
+    ctx: &TrajectoryLivenessContext,
+    held: &NativeTurnEvent,
+) -> Result<BackgroundWork> {
+    let snapshot = snapshot_with_context(id, summary, response, ctx)?;
+    let trajectory_id = summary["trajectoryId"].as_str().unwrap_or("");
+    let steps = response["trajectory"]["steps"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let loaded_after = held
+        .position
+        .saturating_sub(response["stepOffset"].as_u64().unwrap_or(0));
+    let moved_on = steps
+        .iter()
+        .skip(usize::try_from(loaded_after)?)
+        .filter(|step| !step_is_foreign(id, trajectory_id, step))
+        .any(|step| {
+            matches!(
+                step["type"].as_str(),
+                Some("CORTEX_STEP_TYPE_USER_INPUT" | "CORTEX_STEP_TYPE_SYSTEM_MESSAGE")
+            ) || (!execution(step).is_empty() && execution(step) != held.turn_id)
+        });
+    if moved_on {
+        return Ok(BackgroundWork::Superseded);
+    }
+    let work = collect_turn_pending_work(id, trajectory_id, &ctx.earlier_tasks, steps).task_work(
+        &ctx.tasks,
+        ctx.has_active_child_processes,
+        ctx.now_ms,
+    );
+    // An event withheld for now means the turn is busy again without a new step.
+    if work == TaskWork::Running
+        || summary["notFullyIdle"] == true
+        || !snapshot
+            .events
+            .iter()
+            .any(|event| native_probe::same_event(event, held))
+    {
+        return Ok(BackgroundWork::Running);
+    }
+    let ended_ms = match work {
+        TaskWork::Ended(end_ms) => end_ms,
+        _ => native_probe::timestamp(&summary["lastModifiedTime"]),
+    };
+    Ok(BackgroundWork::Finished {
+        at_ms: ended_ms.unwrap_or(held.timestamp_ms),
+    })
 }
 
 pub fn diagnose_trajectory(

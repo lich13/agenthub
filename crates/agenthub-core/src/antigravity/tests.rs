@@ -124,7 +124,10 @@ fn background_tasks_and_subagents_delay_completion_until_reactive_wakeup_finishe
         .push(json!({
             "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
             "status": "CORTEX_STEP_STATUS_DONE",
-            "systemMessage": { "agentMessage": { "sender": task_id } },
+            "systemMessage": { "agentMessage": {
+                "sender": task_id,
+                "content": format!("Task id \"{task_id}\" finished with result:\nDuration: 9s")
+            } },
             "metadata": { "executionId": "exec-2", "createdAt": "2026-01-01T00:00:10Z" }
         }));
     response["trajectory"]["steps"]
@@ -348,8 +351,6 @@ fn silent_subagents_and_background_tasks_without_system_message_eventually_deliv
 
     // 1. While subagent or task is still active (even 2 minutes later), never fire prematurely
     let mut ctx = TrajectoryLivenessContext {
-        has_active_subagents: false,
-        has_active_child_processes: false,
         now_ms: Some(base_ms + 120_000),
         subagents: BTreeMap::from([(
             sub_id.into(),
@@ -366,6 +367,7 @@ fn silent_subagents_and_background_tasks_without_system_message_eventually_deliv
                 last_activity_ms: Some(base_ms + 4_000),
             },
         )]),
+        ..Default::default()
     };
     assert!(snapshot_with_context(ID, &summary, &response, &ctx)
         .unwrap()
@@ -511,108 +513,266 @@ fn multi_executor_gap_and_non_terminal_tool_steps_never_fire_early() {
     assert_eq!(done.settled_count, 2505);
 }
 
+const COMMAND_TASK: &str = "11111111-1111-4111-8111-111111111111/task-1";
+
+/// A turn that ended while the command of its second step ran on.
+fn turn_leaving_a_command() -> (Value, Value) {
+    let (summary, mut response) = fixture();
+    response["numTotalSteps"] = json!(3);
+    response["trajectory"]["executorMetadatas"][0]["lastStepIdx"] = json!(2);
+    response["trajectory"]["steps"].as_array_mut().unwrap().insert(
+        1,
+        json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "taskDetails": { "id": COMMAND_TASK, "movedToBackgroundAt": "2026-01-01T00:00:01.500Z" },
+            "generic": {
+                "name": "run_command",
+                "arguments": "{\"CommandLine\":\"cargo build --release\",\"IsDaemon\":false}"
+            },
+            "metadata": { "executionId": "execution-1", "createdAt": "2026-01-01T00:00:01Z" }
+        }),
+    );
+    (summary, response)
+}
+
+fn at(rfc3339: &str) -> i64 {
+    native_probe::timestamp(&json!(rfc3339)).unwrap()
+}
+
+/// The only event of a snapshot read well after the turn.
+fn only_event(
+    summary: &Value,
+    response: &Value,
+    ctx: TrajectoryLivenessContext,
+) -> NativeTurnEvent {
+    let now_ms = ctx.now_ms.or(Some(at("2026-01-01T01:00:00Z")));
+    let ctx = TrajectoryLivenessContext { now_ms, ..ctx };
+    let snapshot = snapshot_with_context(ID, summary, response, &ctx).unwrap();
+    assert_eq!(snapshot.settled_count, snapshot.record_count);
+    let [event] = &snapshot.events[..] else {
+        panic!("expected one event, got {:?}", snapshot.events);
+    };
+    event.clone()
+}
+
 #[test]
-fn untracked_background_task_releases_completion_at_60s_quiescence_cap() {
-    let task_id = format!("{ID}/task-long-build");
-    let summary = json!({
-        "trajectoryId": "fixture-trajectory",
-        "createdTime": "2026-01-01T00:00:00Z",
-        "summary": "Silent cargo build",
-        "status": "CASCADE_RUN_STATUS_IDLE",
-        "trajectoryMetadata": { "rootConversationId": ID }
-    });
-    let base_ms = native_probe::timestamp(&json!("2026-01-01T00:00:10Z")).unwrap();
-    let response = json!({
-        "status": "CASCADE_RUN_STATUS_IDLE",
-        "numTotalSteps": 3,
-        "trajectory": {
-            "cascadeId": ID,
-            "trajectoryId": "fixture-trajectory",
-            "steps": [
-                {
-                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": { "executionId": "exec-1", "createdAt": "2026-01-01T00:00:00Z" }
-                },
-                {
-                    "type": "CORTEX_STEP_TYPE_GENERIC",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "taskDetails": { "id": task_id, "movedToBackgroundAt": "2026-01-01T00:00:05Z" },
-                    "generic": { "name": "run_command", "arguments": "{\"CommandLine\":\"cargo build --release\",\"IsDaemon\":false}" },
-                    "metadata": { "executionId": "exec-1", "createdAt": "2026-01-01T00:00:05Z" }
-                },
-                {
-                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {
-                        "executionId": "exec-1",
-                        "createdAt": "2026-01-01T00:00:09Z",
-                        "completedAt": "2026-01-01T00:00:10Z"
-                    },
-                    "plannerResponse": { "response": "Build started in background." }
-                }
-            ],
-            "executorMetadatas": [
-                {
-                    "executionId": "exec-1",
-                    "lastStepIdx": 2,
-                    "terminationReason": "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL"
-                }
-            ]
-        }
-    });
-    let steps = response["trajectory"]["steps"].as_array().unwrap();
-    let specs = collect_untracked_task_commands(ID, "fixture-trajectory", steps, &BTreeMap::new());
+fn a_completion_says_whether_a_command_still_runs_behind_it() {
+    let (summary, running) = turn_leaving_a_command();
+    let ctx = TrajectoryLivenessContext::default;
+    let event = only_event(&summary, &running, ctx());
     assert_eq!(
-        specs,
-        vec![UntrackedCommandSpec {
-            spawn_ms: base_ms - 5_000,
+        (event.kind.as_str(), event.background),
+        ("completion", true)
+    );
+
+    // Its step closed long ago and nothing else speaks for it.
+    let mut ended = running.clone();
+    ended["trajectory"]["steps"][1]["status"] = json!("CORTEX_STEP_STATUS_DONE");
+    ended["trajectory"]["steps"][1]["metadata"]["completedAt"] = json!("2026-01-01T00:01:00Z");
+    let after = only_event(&summary, &ended, ctx());
+    assert!(!after.background);
+    assert!(native_probe::same_event(&after, &event));
+
+    // The wake-up may still be on its way right after the end.
+    let just_ended = TrajectoryLivenessContext {
+        now_ms: Some(at("2026-01-01T00:01:05Z")),
+        ..ctx()
+    };
+    assert!(only_event(&summary, &ended, just_ended).background);
+
+    // The app's own busy flag, a live process and an open log each count on
+    // their own, however long the command has been silent.
+    let mut busy = summary.clone();
+    busy["notFullyIdle"] = json!(true);
+    assert!(only_event(&busy, &ended, ctx()).background);
+    let process = TrajectoryLivenessContext {
+        has_active_child_processes: true,
+        ..ctx()
+    };
+    assert!(only_event(&summary, &ended, process).background);
+    let log = TrajectoryLivenessContext {
+        tasks: BTreeMap::from([(
+            COMMAND_TASK.to_owned(),
+            TaskLiveness {
+                active: true,
+                last_activity_ms: Some(at("2026-01-01T00:00:02Z")),
+            },
+        )]),
+        ..ctx()
+    };
+    assert!(only_event(&summary, &ended, log).background);
+
+    // A step an earlier crash left open does not hold every later completion.
+    let next_day = TrajectoryLivenessContext {
+        now_ms: Some(at("2026-01-02T00:00:00Z")),
+        ..ctx()
+    };
+    assert!(!only_event(&summary, &running, next_day).background);
+
+    let mut daemon = running.clone();
+    daemon["trajectory"]["steps"][1]["generic"]["arguments"] =
+        json!("{\"CommandLine\":\"pnpm dev\",\"IsDaemon\":\"true\"}");
+    assert!(!only_event(&summary, &daemon, ctx()).background);
+}
+
+#[test]
+fn questions_and_failures_are_reported_while_a_command_still_runs() {
+    let (mut summary, running) = turn_leaving_a_command();
+    summary["notFullyIdle"] = json!(true);
+    let mut question = running.clone();
+    question["trajectory"]["steps"][2]["plannerResponse"]["response"] =
+        json!("构建已在后台启动。你希望完成后直接部署吗？");
+    let event = only_event(&summary, &question, TrajectoryLivenessContext::default());
+    assert_eq!(
+        (event.kind.as_str(), event.background),
+        ("reply_needed", false)
+    );
+    let mut failure = running;
+    failure["trajectory"]["executorMetadatas"][0]["terminationReason"] =
+        json!("EXECUTOR_TERMINATION_REASON_ERROR");
+    let event = only_event(&summary, &failure, TrajectoryLivenessContext::default());
+    assert_eq!((event.kind.as_str(), event.background), ("failure", false));
+}
+
+#[test]
+fn only_an_end_notice_ends_a_command_and_earlier_turns_count() {
+    let (summary, mut response) = turn_leaving_a_command();
+    let mut next_turn = |notice: &str| {
+        let steps = response["trajectory"]["steps"].as_array_mut().unwrap();
+        steps.truncate(3);
+        steps.extend([
+            json!({"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE","metadata":{"createdAt":"2026-01-01T00:10:00Z"}}),
+            json!({"type":"CORTEX_STEP_TYPE_SYSTEM_MESSAGE","status":"CORTEX_STEP_STATUS_DONE","systemMessage":{"agentMessage":{"sender":COMMAND_TASK,"content":notice}},"metadata":{"executionId":"execution-2","createdAt":"2026-01-01T00:10:01Z"}}),
+            json!({"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE","plannerResponse":{"response":"Second reply"},"metadata":{"executionId":"execution-2","createdAt":"2026-01-01T00:10:02Z","completedAt":"2026-01-01T00:10:03Z"}}),
+        ]);
+        response["numTotalSteps"] = json!(6);
+        response["trajectory"]["executorMetadatas"] = json!([
+            {"executionId":"execution-1","lastStepIdx":2,"terminationReason":"EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL"},
+            {"executionId":"execution-2","lastStepIdx":5,"terminationReason":"EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL"}
+        ]);
+        response.clone()
+    };
+    let still_running = next_turn(&format!(
+        "Background command is still running after 60s: {COMMAND_TASK}"
+    ));
+    // The first completion lapsed with the second input; the second waits.
+    let event = only_event(
+        &summary,
+        &still_running,
+        TrajectoryLivenessContext::default(),
+    );
+    assert_eq!((event.position, event.background), (6, true));
+
+    for verb in ["finished", "was canceled"] {
+        let ended = next_turn(&format!(
+            "Task id \"{COMMAND_TASK}\" {verb} with result:\nDuration: 9s"
+        ));
+        let event = only_event(&summary, &ended, TrajectoryLivenessContext::default());
+        assert_eq!((event.position, event.background), (6, false));
+    }
+
+    // Steps before the loaded window reach it through the context.
+    let command = still_running["trajectory"]["steps"][1].clone();
+    let mut windowed = still_running.clone();
+    windowed["stepOffset"] = json!(3);
+    windowed["trajectory"]["steps"]
+        .as_array_mut()
+        .unwrap()
+        .drain(..3);
+    let ctx = TrajectoryLivenessContext {
+        earlier_tasks: vec![command],
+        ..Default::default()
+    };
+    assert!(only_event(&summary, &windowed, ctx).background);
+    assert!(!only_event(&summary, &windowed, Default::default()).background);
+}
+
+#[test]
+fn a_held_completion_follows_its_command_until_the_conversation_moves_on() {
+    let (summary, running) = turn_leaving_a_command();
+    let held = only_event(&summary, &running, Default::default());
+    let ctx = TrajectoryLivenessContext {
+        now_ms: Some(at("2026-01-01T01:00:00Z")),
+        ..Default::default()
+    };
+    let work = |summary: &Value, response: &Value| {
+        background_work(ID, summary, response, &ctx, &held).unwrap()
+    };
+    assert_eq!(work(&summary, &running), BackgroundWork::Running);
+
+    let mut ended = running.clone();
+    ended["trajectory"]["steps"][1]["status"] = json!("CORTEX_STEP_STATUS_CANCELED");
+    ended["trajectory"]["steps"][1]["metadata"]["completedAt"] = json!("2026-01-01T00:30:00Z");
+    assert_eq!(
+        work(&summary, &ended),
+        BackgroundWork::Finished {
+            at_ms: at("2026-01-01T00:30:00Z")
+        }
+    );
+    // Busy again, though no step of the next turn is recorded yet.
+    let mut busy = summary.clone();
+    busy["status"] = json!("CASCADE_RUN_STATUS_RUNNING");
+    assert_eq!(work(&busy, &ended), BackgroundWork::Running);
+
+    for next in [
+        json!({"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE"}),
+        json!({"type":"CORTEX_STEP_TYPE_SYSTEM_MESSAGE","status":"CORTEX_STEP_STATUS_DONE","systemMessage":{"agentMessage":{"sender":COMMAND_TASK}}}),
+        json!({"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_GENERATING","metadata":{"executionId":"execution-2"}}),
+    ] {
+        let mut resumed = ended.clone();
+        resumed["numTotalSteps"] = json!(4);
+        resumed["trajectory"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(next);
+        assert_eq!(work(&summary, &resumed), BackgroundWork::Superseded);
+        // The same with only the new turn loaded.
+        resumed["stepOffset"] = json!(3);
+        resumed["trajectory"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .drain(..3);
+        assert_eq!(work(&summary, &resumed), BackgroundWork::Superseded);
+    }
+}
+
+#[test]
+fn commands_are_looked_for_from_their_step_to_their_move_to_the_background() {
+    let command = |id: &str, details: Value, arguments: &str| {
+        json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "taskDetails": { "id": id, "movedToBackgroundAt": details },
+            "generic": { "name": "run_command", "arguments": arguments },
+            "metadata": { "createdAt": "2026-01-01T00:00:05Z" }
+        })
+    };
+    let mut undated = command("undated", Value::Null, "{\"CommandLine\":\"cargo check\"}");
+    undated["metadata"] = json!({});
+    let steps = [
+        command(
+            "waited",
+            json!("2026-01-01T00:00:35Z"),
+            "{\"CommandLine\":\"cargo build --release\",\"IsDaemon\":false}",
+        ),
+        command(
+            "daemon",
+            json!("2026-01-01T00:00:06Z"),
+            "{\"CommandLine\":\"pnpm dev\",\"IsDaemon\":true}",
+        ),
+        command("unnamed", json!("2026-01-01T00:00:06Z"), "{}"),
+        undated,
+    ];
+    let work = collect_turn_pending_work(ID, "fixture-trajectory", &[], &steps);
+    assert_eq!(
+        work.untracked_commands(&BTreeMap::new()),
+        [UntrackedCommandSpec {
+            created_ms: at("2026-01-01T00:00:05Z"),
+            moved_ms: at("2026-01-01T00:00:35Z"),
             command_line: "cargo build --release".into(),
         }]
     );
-
-    // Tasks without CommandLine, missing timestamps, or IsDaemon=true never emit a zero-timestamp fallback.
-    let untracked_edge_steps = vec![
-        json!({
-            "type": "CORTEX_STEP_TYPE_USER_INPUT",
-            "status": "CORTEX_STEP_STATUS_DONE"
-        }),
-        json!({
-            "type": "CORTEX_STEP_TYPE_GENERIC",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "taskDetails": { "id": "daemon-1", "movedToBackgroundAt": "2026-01-01T00:00:05Z" },
-            "generic": { "name": "run_command", "arguments": "{\"CommandLine\":\"pnpm dev\",\"IsDaemon\":true}" }
-        }),
-        json!({
-            "type": "CORTEX_STEP_TYPE_GENERIC",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "taskDetails": { "id": "missing-ts" },
-            "generic": { "name": "run_command", "arguments": "{\"CommandLine\":\"cargo check\",\"IsDaemon\":false}" }
-        }),
-    ];
-    assert!(collect_untracked_task_commands(
-        ID,
-        "fixture-trajectory",
-        &untracked_edge_steps,
-        &BTreeMap::new(),
-    )
-    .is_empty());
-
-    // Within 60s cap (30s later), ps matching holds completion
-    let mut ctx = TrajectoryLivenessContext {
-        has_active_child_processes: true,
-        now_ms: Some(base_ms + 30_000),
-        ..Default::default()
-    };
-    let held = snapshot_with_context(ID, &summary, &response, &ctx).unwrap();
-    assert!(held.events.is_empty());
-    assert_eq!(held.settled_count, 0);
-
-    // At 60s cap, ps matching can no longer suppress NO_TOOL_CALL completion indefinitely
-    ctx.now_ms = Some(base_ms + UNTRACKED_TASK_QUIESCENCE_MS);
-    let released = snapshot_with_context(ID, &summary, &response, &ctx).unwrap();
-    assert_eq!(released.events.len(), 1);
-    assert_eq!(released.events[0].kind, "completion");
 }
 
 #[test]
@@ -913,7 +1073,7 @@ fn turn_ending_with_planner_response_no_tool_call_emits_completion_and_survives_
     assert_eq!(diag["settledCount"], json!(137));
     assert_eq!(diag["cursor"], json!(132));
     assert_eq!(diag["cascadeActive"]["active"], json!(false));
-    assert_eq!(diag["unsettledBackground"]["unsettled"], json!(false));
+    assert_eq!(diag["background"]["holdsCompletion"], json!(false));
     assert_eq!(
         diag["candidates"].as_array().unwrap().last().unwrap()["status"],
         json!("emitted")
@@ -946,10 +1106,9 @@ fn turn_ending_with_planner_response_no_tool_call_emits_completion_and_survives_
     assert_eq!(turn2_snap.events[0].kind, "completion");
     assert_eq!(turn2_snap.settled_count, 138);
 
-    // Phase 4: If the prior turn still had an unsettled background task when USER_INPUT arrived,
-    // settled_count is clamped to 132 (the start of exec_done, below 137) and diagnose reports
-    // skipReason = "prior_turn_has_pending_work". Once that task finishes, the held completion
-    // is emitted and staged into the database while the cursor advances to 138.
+    // Phase 4: a completion whose command outlived it was held back, so the
+    // next USER_INPUT voids it for good; one whose command had already ended
+    // was never held and is still delivered.
     let db = crate::db::PanelDb::open_with_secret_box(
         ":memory:",
         crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
@@ -968,29 +1127,11 @@ fn turn_ending_with_planner_response_no_tool_call_emits_completion_and_survives_
         true,
     )
     .unwrap();
-    // 2026-01-01T00:05:00Z in epoch milliseconds (deterministic fixture timestamp).
-    const FIXED_TASK_DONE_MS: i64 = 1_767_225_900_000;
-    const FIXED_TASK_DONE_RFC3339: &str = "2026-01-01T00:05:00Z";
-
-    let mut pending_turn2 = turn2_response.clone();
-    let pending_task_id = format!("{cascade_id}/task-134");
-    pending_turn2["trajectory"]["steps"][4]["taskDetails"] = json!({
-        "id": pending_task_id,
-        "movedToBackgroundAt": "2026-01-01T00:02:15Z"
-    });
-    pending_turn2["trajectory"]["steps"][6]["metadata"]["completedAt"] =
-        json!(FIXED_TASK_DONE_RFC3339);
-    let pending_snap = snapshot(cascade_id, &summary, &pending_turn2).unwrap();
-    assert!(pending_snap.events.is_empty());
-    assert_eq!(
-        pending_snap.settled_count, 132,
-        "prior turn with pending background work must clamp settled_count below 137"
-    );
-    assert_eq!(
+    let stage = |snapshot| {
         db.stage_native_notifications_from_config(
             NativeProvider::Antigravity,
             &crate::native_probe::NativeScan {
-                streams: vec![pending_snap],
+                streams: vec![snapshot],
                 errors: 0,
                 needs_followup: false,
             },
@@ -998,72 +1139,39 @@ fn turn_ending_with_planner_response_no_tool_call_emits_completion_and_survives_
             false,
             true,
         )
-        .unwrap(),
-        0
-    );
+        .unwrap()
+    };
+    let mut outlived_turn2 = turn2_response.clone();
+    let command = &mut outlived_turn2["trajectory"]["steps"][4];
+    command["taskDetails"] = json!({
+        "id": format!("{cascade_id}/task-134"),
+        "movedToBackgroundAt": "2026-01-01T00:02:15Z"
+    });
+    command["metadata"]["completedAt"] = json!("2026-01-01T00:04:00Z");
+    let ctx = TrajectoryLivenessContext {
+        now_ms: Some(at("2026-01-01T00:10:00Z")),
+        ..Default::default()
+    };
+    let voided = snapshot_with_context(cascade_id, &summary, &outlived_turn2, &ctx).unwrap();
+    assert!(voided.events.is_empty());
+    assert_eq!(voided.settled_count, 138);
     assert_eq!(
-        db.native_probe_stream_cursor(NativeProvider::Antigravity, cascade_id)
-            .unwrap(),
-        Some(132)
-    );
-    let pending_diag = diagnose_trajectory(
-        cascade_id,
-        &summary,
-        &pending_turn2,
-        &TrajectoryLivenessContext::default(),
-        Some(132),
-    )
-    .unwrap();
-    assert_eq!(
-        pending_diag["candidates"]
+        diagnose_trajectory(cascade_id, &summary, &outlived_turn2, &ctx, Some(132)).unwrap()
+            ["candidates"]
             .as_array()
             .unwrap()
             .last()
             .unwrap()["skipReason"],
-        json!("prior_turn_has_pending_work")
+        json!("background_work_outlived_replaced_turn")
     );
-
-    let mut released_tasks = BTreeMap::new();
-    released_tasks.insert(
-        pending_task_id,
-        TaskLiveness {
-            active: false,
-            last_activity_ms: Some(FIXED_TASK_DONE_MS),
-        },
-    );
-    let released_ctx = TrajectoryLivenessContext {
-        now_ms: Some(FIXED_TASK_DONE_MS + BACKGROUND_HANDOFF_GRACE_MS + 1_000),
-        tasks: released_tasks,
-        ..Default::default()
-    };
-    let released_snap =
-        snapshot_with_context(cascade_id, &summary, &pending_turn2, &released_ctx).unwrap();
-    assert_eq!(released_snap.events.len(), 1);
-    assert_eq!(released_snap.events[0].turn_id, exec_done);
-    assert_eq!(released_snap.events[0].kind, "completion");
-    assert_eq!(released_snap.events[0].position, 137);
-    assert_eq!(released_snap.settled_count, 138);
-    assert_eq!(
-        db.stage_native_notifications_from_config(
-            NativeProvider::Antigravity,
-            &crate::native_probe::NativeScan {
-                streams: vec![released_snap],
-                errors: 0,
-                needs_followup: false,
-            },
-            &|| Ok(probe_cfg.clone()),
-            false,
-            true,
-        )
-        .unwrap(),
-        1,
-        "held prior-turn completion must be staged once its background task finishes"
-    );
-    assert_eq!(
-        db.native_probe_stream_cursor(NativeProvider::Antigravity, cascade_id)
-            .unwrap(),
-        Some(138)
-    );
+    outlived_turn2["trajectory"]["steps"][4]["metadata"]["completedAt"] =
+        json!("2026-01-01T00:02:30Z");
+    let kept = snapshot_with_context(cascade_id, &summary, &outlived_turn2, &ctx).unwrap();
+    assert_eq!(kept.events.len(), 1);
+    assert_eq!(kept.events[0].turn_id, exec_done);
+    assert!(!kept.events[0].background);
+    assert_eq!(stage(pre_meta), 0);
+    assert_eq!(stage(kept), 1);
 }
 
 #[test]
@@ -1100,18 +1208,14 @@ fn nested_subagent_unsettled_background_and_running_task_steps_suppress_false_po
         }),
     ];
     // Verify argumentsJson is parsed and untracked command is collected when tracked task is not active
-    let untracked = collect_untracked_task_commands(
-        d2_id,
-        "traj-d2",
-        &d2_steps,
-        &BTreeMap::from([(
-            task_id.clone(),
-            TaskLiveness {
-                active: false,
-                last_activity_ms: Some(base_ms),
-            },
-        )]),
-    );
+    let work = collect_turn_pending_work(d2_id, "traj-d2", &[], &d2_steps);
+    let untracked = work.untracked_commands(&BTreeMap::from([(
+        task_id.clone(),
+        TaskLiveness {
+            active: false,
+            last_activity_ms: Some(base_ms),
+        },
+    )]));
     assert_eq!(untracked.len(), 1);
     assert_eq!(
         untracked[0].command_line,
@@ -1119,12 +1223,12 @@ fn nested_subagent_unsettled_background_and_running_task_steps_suppress_false_po
     );
 
     // Even 30 minutes later (well past 60s), CORTEX_STEP_STATUS_RUNNING holds D2 unsettled
-    let d2_ctx = TrajectoryLivenessContext {
-        now_ms: Some(base_ms + 30 * 60 * 1_000),
-        ..Default::default()
-    };
-    assert!(has_unsettled_background_work(
-        d2_id, "traj-d2", &d2_steps, &d2_ctx
+    assert!(work.is_unsettled(
+        d2_id,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        false,
+        Some(base_ms + 30 * 60 * 1_000),
     ));
 
     // D1 steps: invoked D2 with prefixed text result ("Created the following subagent:\n{...}")
@@ -1149,8 +1253,10 @@ fn nested_subagent_unsettled_background_and_running_task_steps_suppress_false_po
         }),
     ];
     assert_eq!(
-        collect_pending_subagent_ids(d1_id, "traj-d1", &d1_steps),
-        BTreeSet::from([d2_id.to_owned()])
+        collect_turn_pending_work(d1_id, "traj-d1", &[], &d1_steps)
+            .subagent_ids()
+            .collect::<Vec<_>>(),
+        [d2_id]
     );
 
     // Root conversation waiting on D1 while D1 -> D2 has unsettled_background = true
@@ -1237,26 +1343,29 @@ fn nested_subagent_unsettled_background_and_running_task_steps_suppress_false_po
     let released = snapshot_with_context(ID, &summary, &root_response, &root_ctx).unwrap();
     assert_eq!(released.events.len(), 1);
 
-    // Settled step with inactive log file but active child process in ps holds for 60s (not 15s)
+    // A closed step and a silent log do not outweigh the command's live process
     let mut done_task_steps = d2_steps.clone();
     done_task_steps[1]["status"] = json!("CORTEX_STEP_STATUS_DONE");
-    let task_start_ms = native_probe::timestamp(&json!("2026-01-01T06:34:12Z")).unwrap();
-    let ps_active_ctx = TrajectoryLivenessContext {
-        has_active_child_processes: true,
-        now_ms: Some(task_start_ms + 30_000),
-        tasks: BTreeMap::from([(
-            task_id,
-            TaskLiveness {
-                active: false,
-                last_activity_ms: Some(task_start_ms),
-            },
-        )]),
-        ..Default::default()
-    };
-    assert!(
-        has_unsettled_background_work(d2_id, "traj-d2", &done_task_steps, &ps_active_ctx),
-        "active child process in ps must keep settled task unsettled up to 60s even when log fd is closed"
-    );
+    let done_work = collect_turn_pending_work(d2_id, "traj-d2", &[], &done_task_steps);
+    let quiet_log = BTreeMap::from([(
+        task_id,
+        TaskLiveness {
+            active: false,
+            last_activity_ms: Some(at("2026-01-01T06:34:12Z")),
+        },
+    )]);
+    for (process_alive, unsettled) in [(true, true), (false, false)] {
+        assert_eq!(
+            done_work.is_unsettled(
+                d2_id,
+                &BTreeMap::new(),
+                &quiet_log,
+                process_alive,
+                Some(at("2026-01-01T07:30:00Z")),
+            ),
+            unsettled
+        );
+    }
 
     // Subagent starting with SYSTEM_MESSAGE from parent and calling send_message(Recipient = parent)
     // must not treat parent as a pending child subagent
@@ -1278,7 +1387,10 @@ fn nested_subagent_unsettled_background_and_running_task_steps_suppress_false_po
         }),
     ];
     assert!(
-        collect_pending_subagent_ids(d2_id, "traj-d2", &sub_reply_steps).is_empty(),
+        collect_turn_pending_work(d2_id, "traj-d2", &[], &sub_reply_steps)
+            .subagent_ids()
+            .next()
+            .is_none(),
         "subagent send_message back to its parent must not register parent as a pending child subagent"
     );
 }
