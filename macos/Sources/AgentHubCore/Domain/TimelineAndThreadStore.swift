@@ -60,28 +60,6 @@ enum HistoryAndResumeHelpers {
 
 // MARK: - User Timeline Rail ViewModel
 
-struct TimelineSourceItem: Equatable, Sendable {
-    var id: String
-    var role: String?
-    var kind: String?
-    var text: String?
-    var userMessage: UserMessageContent?
-
-    init(
-        id: String,
-        role: String? = nil,
-        kind: String? = nil,
-        text: String? = nil,
-        userMessage: UserMessageContent? = nil
-    ) {
-        self.id = id
-        self.role = role
-        self.kind = kind
-        self.text = text
-        self.userMessage = userMessage
-    }
-}
-
 enum TimelineViewModel {
     private static let disallowedBareStems: Set<String> = [
         "turn", "process", "event", "group", "claude-process", "claude-metadata",
@@ -129,52 +107,6 @@ enum TimelineViewModel {
             }
         }
         return false
-    }
-
-    static func userTimelineEntries(
-        provider: SessionProvider,
-        sources: [TimelineSourceItem]
-    ) -> [TimelineEntry] {
-        var seen = Set<String>()
-        var entries: [TimelineEntry] = []
-
-        for source in sources {
-            let isUser: Bool = if provider == .codex {
-                source.role?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "user"
-            } else if provider == .grok {
-                source.kind == "user_message_chunk"
-            } else {
-                source.kind == "user_message"
-            }
-            if !isUser { continue }
-
-            let identity = source.userMessage?.id ?? source.id
-            if seen.contains(identity) { continue }
-            seen.insert(identity)
-
-            let rawText = source.userMessage?.text ?? source.text ?? ""
-            let segments = UserContextEngine.userMessageSegments(rawText)
-            let extracted = segments.compactMap { seg -> String? in
-                switch seg {
-                case let .text(_, t): t
-                case let .reply(_, _, a): a
-                }
-            }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-
-            let attachments = source.userMessage?.attachments ?? []
-            if extracted.isEmpty && attachments.isEmpty { continue }
-
-            let compact = extracted.replacing(MarkdownPatterns.whitespace, with: " ")
-            let ns = compact as NSString
-            let title = ns.length > 0 ? ns.substring(to: min(80, ns.length)) : "附件"
-            let preview: String? = if ns.length > 80 {
-                ns.substring(with: NSRange(location: 80, length: min(180, ns.length - 80)))
-            } else {
-                nil
-            }
-            entries.append(TimelineEntry(id: source.id, title: title, preview: preview))
-        }
-        return entries
     }
 }
 

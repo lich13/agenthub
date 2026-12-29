@@ -428,7 +428,12 @@ pub(crate) fn parse_gfm_markdown(source: &str) -> GfmDocument {
             Event::HardBreak => push_inline(&mut stack, GfmInline::HardBreak),
             Event::Rule => push_block(&mut stack, GfmBlock::ThematicBreak),
             Event::TaskListMarker(done) => {
-                if let Some(Frame::Item { checked, .. }) = stack.last_mut() {
+                // In a loose list the marker sits inside the item's paragraph.
+                let item = stack.iter_mut().rev().find_map(|frame| match frame {
+                    Frame::Item { checked, .. } => Some(checked),
+                    _ => None,
+                });
+                if let Some(checked) = item {
                     *checked = Some(done);
                 }
             }
@@ -690,6 +695,14 @@ mod tests {
         assert!(!ordered);
         assert_eq!(items[0].checked, Some(true));
         assert_eq!(items[1].checked, Some(false));
+        let loose = parse_gfm_markdown("- [x] done\n\n- [ ] pending\n\n- plain\n");
+        let GfmBlock::List { items, .. } = &loose.blocks[0] else {
+            panic!("expected list");
+        };
+        assert_eq!(
+            items.iter().map(|item| item.checked).collect::<Vec<_>>(),
+            [Some(true), Some(false), None]
+        );
 
         let GfmBlock::Table {
             alignments,

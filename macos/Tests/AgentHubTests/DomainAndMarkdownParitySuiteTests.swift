@@ -137,29 +137,7 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
 
     // MARK: - 6. timelineViewModel.test.ts (8 cases)
 
-    func testPorted_timelineViewModel() throws {
-        let longPrompt = "Second user prompt with detailed architectural context exceeding eighty characters so preview slice is populated cleanly"
-        let sources = [
-            TimelineSourceItem(id: "u1", role: "user", kind: "message", text: "# Heading\nFirst prompt detail"),
-            TimelineSourceItem(id: "a1", role: "assistant", kind: "message", text: "Reply 1"),
-            TimelineSourceItem(
-                id: "u2",
-                role: "user",
-                kind: "message",
-                text: "<environment_context>\ncwd\n</environment_context>",
-                userMessage: UserMessageContent(
-                    id: "u2",
-                    text: "",
-                    contextBlocks: [UserContextBlock(kind: "environment", text: "<environment_context>\ncwd\n</environment_context>")]
-                )
-            ),
-            TimelineSourceItem(id: "u3", role: "user", kind: "message", text: longPrompt),
-        ]
-        let entries = TimelineViewModel.userTimelineEntries(provider: .codex, sources: sources)
-        XCTAssertEqual(entries.map(\.id), ["u1", "u3"])
-        XCTAssertEqual(entries[0].title, "# Heading First prompt detail")
-        XCTAssertNotNil(entries[1].preview)
-
+    func testPorted_timelineViewModel() {
         XCTAssertTrue(TimelineViewModel.matchesTimelinePosition("u1", id: "u1"))
         XCTAssertTrue(TimelineViewModel.matchesTimelinePosition("u1", id: "turn:u1"))
         XCTAssertTrue(TimelineViewModel.matchesTimelinePosition("cmd-2", id: "grp-1", aliases: ["cmd-1", "cmd-2"]))

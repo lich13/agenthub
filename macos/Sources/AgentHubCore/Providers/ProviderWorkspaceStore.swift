@@ -708,10 +708,7 @@ final class ProviderWorkspaceStore: ObservableObject {
                     subagentsSupported: subagentsSupportedForCurrentProvider,
                     revealedBlockId: revealedPositionKey
                 )
-                let nextTimeline = slot.timeline ?? TimelineViewModel.userTimelineEntries(
-                    provider: .codex,
-                    sources: slot.blocks.map { TimelineSourceItem(id: $0.id, role: $0.role, kind: $0.kind, text: $0.text, userMessage: $0.userMessage) }
-                )
+                let nextTimeline = slot.timeline ?? []
                 applyRenderedDetailSnapshot(
                     tailId: slot.blocks.last?.id,
                     nextSubagents: subagentsSupportedForCurrentProvider ? slot.subagents : nil,
@@ -754,10 +751,7 @@ final class ProviderWorkspaceStore: ObservableObject {
                     subagents: detail.subagents
                 )
                 let nextRows = ConversationRowBuilder.buildClaudeRows(events: slot.events)
-                let nextTimeline = slot.timeline ?? TimelineViewModel.userTimelineEntries(
-                    provider: .claudeCode,
-                    sources: slot.events.map { TimelineSourceItem(id: $0.id, role: $0.role, kind: $0.kind, text: $0.text, userMessage: $0.userMessage) }
-                )
+                let nextTimeline = slot.timeline ?? []
                 applyRenderedDetailSnapshot(
                     tailId: slot.events.last?.id,
                     nextSubagents: subagentsSupportedForCurrentProvider ? slot.subagents : nil,
@@ -802,12 +796,7 @@ final class ProviderWorkspaceStore: ObservableObject {
                     fallbackTitle: mappedGrok.title,
                     sessionRunning: mappedGrok.running
                 )
-                let nextTimeline = slot.timeline ?? TimelineViewModel.userTimelineEntries(
-                    provider: .grok,
-                    sources: slot.events.enumerated().map { idx, ev in
-                        TimelineSourceItem(id: ev.id ?? ev.userMessage?.id ?? "grok-\(idx)", role: nil, kind: ev.kind, text: ev.text, userMessage: ev.userMessage)
-                    }
-                )
+                let nextTimeline = slot.timeline ?? []
                 applyRenderedDetailSnapshot(
                     tailId: slot.events.last.flatMap { $0.id ?? $0.userMessage?.id },
                     nextSubagents: nil,
@@ -860,10 +849,7 @@ final class ProviderWorkspaceStore: ObservableObject {
                     sessionRunning: mappedSummary.running,
                     subagentsSupported: subagentsSupportedForCurrentProvider
                 )
-                let nextTimeline = slot.timeline ?? TimelineViewModel.userTimelineEntries(
-                    provider: provider,
-                    sources: slot.events.map { TimelineSourceItem(id: $0.id, role: $0.role, kind: $0.kind, text: $0.text, userMessage: $0.userMessage) }
-                )
+                let nextTimeline = slot.timeline ?? []
                 applyRenderedDetailSnapshot(
                     tailId: slot.events.last?.id,
                     nextSubagents: subagentsSupportedForCurrentProvider ? slot.subagents : nil,
