@@ -81,7 +81,6 @@ pub fn evict_idle_detail_caches(max_idle: std::time::Duration) {
     claude::evict_idle_detail_cache(max_idle);
     grok::evict_idle_detail_cache(max_idle);
     grokbot::evict_idle_cache(max_idle);
-    native_probe::evict_idle_cache(max_idle);
     dsh::notifications::evict_idle_cache(max_idle);
     dsh::sessions::evict_idle_fold_cache(max_idle);
     pi::evict_idle_caches(max_idle);

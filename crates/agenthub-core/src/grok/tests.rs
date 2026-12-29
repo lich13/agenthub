@@ -337,64 +337,16 @@ fn grok_delete_ignores_changed_content_and_does_not_touch_workspace() {
 }
 
 #[test]
-fn grok_delete_preview_accepts_unterminated_activity_tail_without_modifying_native_files() {
+fn grok_delete_preview_ignores_activity_and_leaves_native_files_alone() {
     let (paths, id, path) = fixture();
     let events = path.join("events.jsonl");
-    let complete_turn = [
-        serde_json::json!({
-            "type": "turn_started",
-            "session_id": id.clone(),
-            "session_relationship": "primary",
-            "schema_version": "1.0"
-        }),
-        serde_json::json!({"type": "turn_ended", "outcome": "completed"}),
-    ]
-    .iter()
-    .map(Value::to_string)
-    .collect::<Vec<_>>()
-    .join("\n");
-    let original = format!("{complete_turn}\n{{\"type\":\"turn_started\"");
-    fs::write(&events, &original).unwrap();
-
-    // Activity display and deletion are independent.
-    let listed = list_grok_sessions(&paths, 10, None).unwrap();
-    assert_eq!(listed[0].status, "recent");
-    let eligibility = listed[0].deletion_eligibility.as_ref().unwrap();
-    assert!(eligibility.allowed);
-    assert!(eligibility.reason.is_none());
-    let before = directory_snapshot(&path).unwrap();
-    assert!(preview_grok_delete(&paths, &id).is_ok());
-    assert_eq!(fs::read(&events).unwrap(), original.as_bytes());
-    assert_eq!(directory_snapshot(&path).unwrap(), before);
-
-    fs::remove_dir_all(paths.home).unwrap();
-}
-
-#[test]
-fn grok_delete_preview_allows_unowned_running_activity_and_preserves_native_files() {
-    let (paths, id, path) = fixture();
-    let events = path.join("events.jsonl");
-    let running = serde_json::json!({
+    let started = serde_json::json!({
         "type": "turn_started",
-        "session_id": id.clone(),
+        "session_id": id,
         "session_relationship": "primary",
         "schema_version": "1.0"
-    })
-    .to_string()
-        + "\n";
-    fs::write(&events, &running).unwrap();
-
-    let listed = list_grok_sessions(&paths, 10, None).unwrap();
-    assert_eq!(listed[0].status, "unknown");
-    assert_eq!(
-        listed[0].deletion_eligibility,
-        Some(GrokDeletionEligibility {
-            allowed: true,
-            reason: None,
-        })
-    );
-    let before = directory_snapshot(&path).unwrap();
-    let preview = preview_grok_delete(&paths, &id).unwrap();
+    });
+    let ended = |outcome: &str| serde_json::json!({"type": "turn_ended", "outcome": outcome});
     let sessions = crate::services::sessions::SessionUseCases {
         codex: crate::codex::CodexPaths {
             home: paths.home.join("unused-codex"),
@@ -413,79 +365,50 @@ fn grok_delete_preview_allows_unowned_running_activity_and_preserves_native_file
         pi: crate::pi::PiPaths::at(paths.home.join("unused-pi")),
         platform: crate::platform::PlatformPaths::macos("/fixture/home"),
     };
-    let batch = sessions
-        .bulk_preview(crate::services::sessions::SessionBatchRequest {
-            include_descendants: false,
-            provider: crate::services::sessions::SessionProvider::Grok,
-            operation: crate::services::sessions::SessionOperation::Delete,
-            session_keys: vec![id.clone()],
-        })
-        .unwrap();
-    assert!(batch.items[0].allowed);
-    assert_eq!(
-        batch.items[0].fingerprint.as_deref(),
-        Some(preview.fingerprint.as_str())
-    );
-    assert_eq!(preview.id, id);
-    assert_eq!(fs::read(&events).unwrap(), running.as_bytes());
-    assert_eq!(directory_snapshot(&path).unwrap(), before);
-
-    fs::remove_dir_all(paths.home).unwrap();
-}
-
-#[test]
-fn grok_delete_preview_allows_a_valid_abnormal_terminal_turn() {
-    let (paths, id, path) = fixture();
-    let events = path.join("events.jsonl");
-    let records = [
-        serde_json::json!({
-            "type": "turn_started",
-            "session_id": id.clone(),
-            "session_relationship": "primary",
-            "schema_version": "1.0"
-        }),
-        serde_json::json!({"type": "turn_ended", "outcome": "failed"}),
-    ];
-    let native = records
-        .iter()
-        .map(Value::to_string)
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    fs::write(&events, &native).unwrap();
-
-    let listed = list_grok_sessions(&paths, 10, None).unwrap();
-    assert_eq!(listed[0].status, "recent");
-    assert_eq!(
-        listed[0].deletion_eligibility,
-        Some(GrokDeletionEligibility {
-            allowed: true,
-            reason: None,
-        })
-    );
-    let before = directory_snapshot(&path).unwrap();
-    assert!(preview_grok_delete(&paths, &id).is_ok());
-    assert_eq!(fs::read(&events).unwrap(), native.as_bytes());
-    assert_eq!(directory_snapshot(&path).unwrap(), before);
-
-    fs::remove_dir_all(paths.home).unwrap();
-}
-
-#[test]
-fn grok_delete_preview_accepts_corrupt_activity_records() {
-    let (paths, id, path) = fixture();
-    let events = path.join("events.jsonl");
-    let corrupt = b"not-json\n";
-    fs::write(&events, corrupt).unwrap();
-
-    let listed = list_grok_sessions(&paths, 10, None).unwrap();
-    assert_eq!(listed[0].status, "unknown");
-    let eligibility = listed[0].deletion_eligibility.as_ref().unwrap();
-    assert!(eligibility.allowed);
-    assert!(eligibility.reason.is_none());
-    assert!(preview_grok_delete(&paths, &id).is_ok());
-    assert_eq!(fs::read(&events).unwrap(), corrupt);
-
+    for (native, status) in [
+        // The final line is still being written.
+        (
+            format!(
+                "{started}\n{}\n{{\"type\":\"turn_started\"",
+                ended("completed")
+            ),
+            "recent",
+        ),
+        // Running, but no process owns it.
+        (format!("{started}\n"), "unknown"),
+        (format!("{started}\n{}\n", ended("failed")), "recent"),
+        ("not-json\n".to_owned(), "unknown"),
+    ] {
+        fs::write(&events, &native).unwrap();
+        let listed = list_grok_sessions(&paths, 10, None).unwrap();
+        assert_eq!(listed[0].status, status, "{native}");
+        assert_eq!(
+            listed[0].deletion_eligibility,
+            Some(GrokDeletionEligibility {
+                allowed: true,
+                reason: None,
+            }),
+            "{native}"
+        );
+        let before = directory_snapshot(&path).unwrap();
+        let preview = preview_grok_delete(&paths, &id).unwrap();
+        assert_eq!(preview.id, id);
+        let batch = sessions
+            .bulk_preview(crate::services::sessions::SessionBatchRequest {
+                include_descendants: false,
+                provider: crate::services::sessions::SessionProvider::Grok,
+                operation: crate::services::sessions::SessionOperation::Delete,
+                session_keys: vec![id.clone()],
+            })
+            .unwrap();
+        assert!(batch.items[0].allowed, "{native}");
+        assert_eq!(
+            batch.items[0].fingerprint.as_deref(),
+            Some(preview.fingerprint.as_str())
+        );
+        assert_eq!(fs::read(&events).unwrap(), native.as_bytes());
+        assert_eq!(directory_snapshot(&path).unwrap(), before, "{native}");
+    }
     fs::remove_dir_all(paths.home).unwrap();
 }
 
@@ -939,86 +862,6 @@ fn execute_grok_delete_keeps_cleanup_activity_check_and_stops_on_partial_failure
 }
 
 #[test]
-fn notification_snapshots_and_list_sessions_avoid_detail_cache_thrashing_and_rereads() {
-    let (paths, id, path) = fixture();
-    let events_path = path.join("events.jsonl");
-    let updates_path = path.join("updates.jsonl");
-    fs::write(
-        &events_path,
-        format!(
-            "{{\"type\":\"turn_started\",\"session_id\":\"{id}\",\"session_relationship\":\"primary\",\"ts\":\"2026-10-30T01:00:00Z\"}}\n{{\"type\":\"turn_ended\",\"outcome\":\"completed\",\"ts\":\"2026-10-30T01:00:02Z\"}}\n"
-        ),
-    )
-    .unwrap();
-    fs::write(
-        &updates_path,
-        format!(
-            "{{\"timestamp\":\"2026-10-30T01:00:01Z\",\"params\":{{\"sessionId\":\"{id}\",\"_meta\":{{\"promptId\":\"p1\"}},\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"Completed without detail cache.\"}}}}}}}}\n{{\"timestamp\":\"2026-10-30T01:00:02Z\",\"params\":{{\"sessionId\":\"{id}\",\"update\":{{\"sessionUpdate\":\"turn_completed\",\"prompt_id\":\"p1\",\"stop_reason\":\"end_turn\"}}}}}}\n"
-        ),
-    )
-    .unwrap();
-
-    // 1. list_grok_sessions extracts conversation updated_at WITHOUT populating GROK_DETAIL_CACHE (`HISTORY_READS` stays 0).
-    HISTORY_READS.with(|c| c.set(0));
-    let listed = list_grok_sessions(&paths, 10, None).unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(
-        listed[0].updated_at.as_deref(),
-        Some("2026-10-30T01:00:01Z")
-    );
-    assert_eq!(HISTORY_READS.with(|c| c.get()), 0);
-
-    // 2. notification_snapshots reads JSONL once on first scan and 0 times on unchanged repeat scan.
-    PROBE_READS.with(|c| c.set(0));
-    let s1 = notification_snapshots(&paths).unwrap();
-    assert_eq!(s1.errors, 0);
-    assert_eq!(s1.streams.len(), 1);
-    assert_eq!(s1.streams[0].events.len(), 1);
-    assert_eq!(PROBE_READS.with(|c| c.get()), 1);
-
-    let s2 = notification_snapshots(&paths).unwrap();
-    assert_eq!(PROBE_READS.with(|c| c.get()), 1);
-    assert_eq!(s2.streams[0].events, s1.streams[0].events);
-
-    let (probe_items, candidate_scan) = probe_sessions(&paths, 1, |_| true).unwrap();
-    assert!(probe_items[0].storage_size.is_none());
-    assert_eq!(candidate_scan.streams[0].events, s1.streams[0].events);
-    assert_eq!(
-        notification_for_event(&paths, &id, &s1.streams[0].events[0])
-            .unwrap()
-            .streams
-            .len(),
-        1
-    );
-    let shared_a = crate::native_probe::read_jsonl(&events_path).unwrap();
-    let shared_b = crate::native_probe::read_jsonl(&events_path).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&shared_a, &shared_b));
-
-    // 3. Modifying events.jsonl invalidates GROK_PROBE_CACHE and picks up the new in-progress turn.
-    use std::io::Write;
-    writeln!(
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&events_path)
-            .unwrap(),
-        "{{\"type\":\"turn_started\",\"session_id\":\"{id}\",\"session_relationship\":\"primary\",\"ts\":\"2026-10-30T01:01:00Z\"}}"
-    )
-    .unwrap();
-    assert!(
-        notification_for_event(&paths, &id, &s1.streams[0].events[0])
-            .unwrap()
-            .streams
-            .is_empty()
-    );
-    let s3 = notification_snapshots(&paths).unwrap();
-    assert_eq!(PROBE_READS.with(|c| c.get()), 2);
-    assert_eq!(s3.streams[0].record_count, 3);
-    assert_eq!(s3.streams[0].settled_count, 3);
-
-    fs::remove_dir_all(paths.home).unwrap();
-}
-
-#[test]
 fn ordinary_grok_delete_allows_running_session_and_corrupt_history() {
     let (paths, id, path) = fixture();
     let summary = resolve_session(&paths, &id).unwrap();
@@ -1278,135 +1121,96 @@ fn empty_cleanup_batch_reverifies_ownership_per_item_while_direct_delete_stays_i
     fs::remove_dir_all(paths.home).unwrap();
 }
 
-fn write_turn(path: &Path, id: &str, ended: bool, completed: bool) {
-    let mut events = format!(
-        "{{\"type\":\"turn_started\",\"session_id\":\"{id}\",\"session_relationship\":\"primary\",\"ts\":\"2026-10-30T01:00:00Z\"}}\n"
-    );
-    if ended {
-        events.push_str(
-            "{\"type\":\"turn_ended\",\"outcome\":\"completed\",\"ts\":\"2026-10-30T01:00:02Z\"}\n",
-        );
-    }
-    let mut updates = format!(
-        "{{\"timestamp\":\"2026-10-30T01:00:01Z\",\"params\":{{\"sessionId\":\"{id}\",\"_meta\":{{\"promptId\":\"p1\"}},\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"Fixture answer.\"}}}}}}}}\n"
-    );
-    if completed {
-        updates.push_str(&format!(
-            "{{\"timestamp\":\"2026-10-30T01:00:02Z\",\"params\":{{\"sessionId\":\"{id}\",\"update\":{{\"sessionUpdate\":\"turn_completed\",\"prompt_id\":\"p1\",\"stop_reason\":\"end_turn\"}}}}}}\n"
-        ));
-    }
-    fs::write(path.join("events.jsonl"), events).unwrap();
-    fs::write(path.join("updates.jsonl"), updates).unwrap();
-}
-
+/// Grok writes `timestamp` as whole epoch seconds with the exact time in
+/// `_meta.agentTimestampMs`; only older records and hand-made fixtures carry
+/// a string.
 #[test]
-fn hook_session_read_skips_other_sessions_and_waits_for_terminal_records() {
-    let (paths, id, path) = fixture();
-    let other_id = uuid::Uuid::new_v4().to_string();
-    let other = path.parent().unwrap().join(&other_id);
-    fs::create_dir_all(&other).unwrap();
+fn numeric_native_timestamps_order_sessions_and_date_their_events() {
+    let (paths, first_id, first) = fixture();
+    let second_id = uuid::Uuid::new_v4().to_string();
+    let second = first.parent().unwrap().join(&second_id);
+    fs::create_dir_all(&second).unwrap();
+    let row = |seconds: i64, millis: Option<i64>, update: Value| {
+        let mut row = serde_json::json!({"timestamp":seconds,"method":"session/update","params":{"update":update}});
+        if let Some(millis) = millis {
+            row["params"]["_meta"] = serde_json::json!({"agentTimestampMs": millis});
+        }
+        format!("{row}\n")
+    };
+    let user = serde_json::json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Fixture request"}});
+    let answer = serde_json::json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fixture answer"}});
     fs::write(
-        other.join("summary.json"),
-        serde_json::json!({"info": {"id": other_id, "cwd": "/work"}, "generated_title": "Other"})
-            .to_string(),
+        first.join("updates.jsonl"),
+        row(1_790_000_000, Some(1_790_000_000_250), user.clone())
+            + &row(1_790_000_009, None, answer),
     )
     .unwrap();
-    write_turn(&other, &other_id, true, true);
+    fs::write(
+        second.join("updates.jsonl"),
+        row(1_790_000_005, Some(1_790_000_005_000), user),
+    )
+    .unwrap();
 
-    // Running, then ended without its terminal update: read again.
-    for (ended, completed) in [(false, false), (true, false), (false, true)] {
-        write_turn(&path, &id, ended, completed);
-        PROBE_READS.with(|c| c.set(0));
-        let (scan, settled) = notification_for_session(&paths, &id).unwrap();
-        assert!(!settled, "ended={ended} completed={completed}");
-        assert_eq!(scan.errors, 0);
-        assert_eq!(scan.streams.len(), 1);
-        assert!(scan.streams[0].events.is_empty());
-        assert_eq!(PROBE_READS.with(|c| c.get()), 1, "only the named session");
-    }
-    write_turn(&path, &id, true, true);
-    let (scan, settled) = notification_for_session(&paths, &id).unwrap();
-    assert!(settled);
-    assert_eq!(scan.streams.len(), 1);
-    assert_eq!(scan.streams[0].id, id);
-    assert_eq!(scan.streams[0].events.len(), 1);
-
-    // A session not written yet is read again too; a bad id is refused.
-    let missing = uuid::Uuid::new_v4().to_string();
-    let (scan, settled) = notification_for_session(&paths, &missing).unwrap();
-    assert!(!settled && scan.streams.is_empty() && scan.errors == 0);
-    assert!(notification_for_session(&paths, "../work").is_err());
-    fs::remove_dir_all(paths.home).unwrap();
-}
-
-#[test]
-fn hook_session_settles_only_on_the_records_its_snapshot_was_built_from() {
-    let (paths, id, path) = fixture();
-    write_turn(&path, &id, true, true);
-    let events_path = path.join("events.jsonl");
-    let ended = fs::read_to_string(&events_path).unwrap();
-    let (started, ending) = ended.split_at(ended.find('\n').unwrap() + 1);
-    // The running turn, with another record of the ending's size after it.
-    let filler = ending.len() - "{\"type\":\"pad\",\"x\":\"\"}\n".len();
-    let running = format!(
-        "{started}{{\"type\":\"pad\",\"x\":\"{}\"}}\n",
-        "x".repeat(filler)
+    let listed = list_grok_sessions(&paths, 10, None).unwrap();
+    assert_eq!(
+        listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        [first_id.as_str(), second_id.as_str()]
     );
-    assert_eq!(running.len(), ended.len());
-    fs::write(&events_path, &running).unwrap();
-    let (scan, settled) = notification_for_session(&paths, &id).unwrap();
-    assert!(!settled);
-    assert!(scan.streams[0].events.is_empty());
-
-    // The ending lands while the snapshot's size and modification time stay
-    // the same, so the snapshot is reused while a fresh read of the events
-    // would see the ending: the flag must describe the snapshot it comes with.
-    let modified = fs::metadata(&events_path).unwrap().modified().unwrap();
-    let touch = |at: std::time::SystemTime| {
-        fs::File::options()
-            .write(true)
-            .open(&events_path)
-            .unwrap()
-            .set_modified(at)
-            .unwrap()
-    };
-    fs::write(&events_path, &ended).unwrap();
-    touch(modified);
-    let (scan, settled) = notification_for_session(&paths, &id).unwrap();
-    assert!(scan.streams[0].events.is_empty());
-    assert!(!settled, "settled on a snapshot without the ended turn");
-
-    // Read afresh, the snapshot carries the ended turn and settles.
-    touch(modified + std::time::Duration::from_secs(1));
-    let (scan, settled) = notification_for_session(&paths, &id).unwrap();
-    assert!(settled);
-    assert_eq!(scan.streams[0].events.len(), 1);
-    assert_eq!(scan.streams[0].events[0].kind, "completion");
-    assert_eq!(scan.streams[0].events[0].position, 2);
+    assert_eq!(
+        listed[0].updated_at.as_deref(),
+        Some("2026-09-21T14:13:29Z")
+    );
+    let page = grok_session_page(&paths, &first_id, None, None, None, None).unwrap();
+    assert_eq!(page.summary.updated_at, listed[0].updated_at);
+    assert_eq!(
+        page.events
+            .iter()
+            .map(|event| event.timestamp.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            Some("2026-09-21T14:13:20.250Z"),
+            Some("2026-09-21T14:13:29Z")
+        ]
+    );
     fs::remove_dir_all(paths.home).unwrap();
 }
 
 #[test]
-fn unsettled_ending_asks_for_a_follow_up_scan_but_a_running_turn_does_not() {
+fn list_time_follows_a_user_message_written_chunk_by_chunk() {
+    use std::io::Write;
     let (paths, id, path) = fixture();
-    write_turn(&path, &id, false, false);
-    assert!(!notification_snapshots(&paths).unwrap().needs_followup);
-    write_turn(&path, &id, true, false);
-    assert!(notification_snapshots(&paths).unwrap().needs_followup);
-    // An ending whose records never arrive stops asking once it went quiet.
-    let quiet = std::time::SystemTime::now() - UNSETTLED_FOLLOWUP;
-    for name in ["events.jsonl", "updates.jsonl"] {
-        fs::File::options()
-            .write(true)
-            .open(path.join(name))
-            .unwrap()
-            .set_modified(quiet)
-            .unwrap();
+    let mut updates = fs::File::create(path.join("updates.jsonl")).unwrap();
+    let mut listed_after = |second: u32, kind: &str, text: &str| {
+        let row = serde_json::json!({"timestamp":format!("2026-10-01T00:00:0{second}Z"),"params":{"update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}}});
+        writeln!(updates, "{row}").unwrap();
+        list_grok_sessions(&paths, 1, None).unwrap()[0]
+            .updated_at
+            .as_deref()
+            .unwrap()[17..19]
+            .to_owned()
+    };
+    for (second, kind, text, expected) in [
+        (1, "agent_message_chunk", "Hello", "01"),
+        // Context alone is no message, which shows only once it is complete.
+        (2, "user_message_chunk", "<environment_context>\n", "02"),
+        (
+            3,
+            "user_message_chunk",
+            "<cwd>/work</cwd>\n</environment_context>",
+            "01",
+        ),
+        (4, "tool_call", "Read", "01"),
+        (5, "user_message_chunk", "Fix it", "05"),
+        (6, "user_message_chunk", " today", "06"),
+        (7, "hook_execution", "", "06"),
+        (8, "thinking", " ", "06"),
+    ] {
+        assert_eq!(listed_after(second, kind, text), expected, "{kind} {text}");
     }
-    assert!(!notification_snapshots(&paths).unwrap().needs_followup);
-    write_turn(&path, &id, true, true);
-    let scan = notification_snapshots(&paths).unwrap();
-    assert!(!scan.needs_followup);
-    assert_eq!(scan.streams[0].events.len(), 1);
+    let detail = grok_session_page(&paths, &id, None, None, None, None).unwrap();
+    assert_eq!(
+        detail.summary.updated_at.as_deref(),
+        Some("2026-10-01T00:00:06Z")
+    );
     fs::remove_dir_all(paths.home).unwrap();
 }

@@ -93,6 +93,30 @@ pub(super) fn test_owner_sequence(seq: Vec<Option<(String, String)>>) {
     });
 }
 
+/// One live native process that registered the given session, or none.
+#[cfg(test)]
+fn test_snapshot(owner: Option<(String, String)>) -> Snapshot {
+    let process = Process {
+        started_at: Some(100),
+        zombie: false,
+        native: Some(true),
+    };
+    Snapshot {
+        processes: Some(owner.iter().map(|_| (42, process.clone())).collect()),
+        registrations: Some(
+            owner
+                .into_iter()
+                .map(|(id, cwd)| Registration {
+                    id,
+                    pid: Some(42),
+                    opened_at: Some(200),
+                    cwd: Some(cwd),
+                })
+                .collect(),
+        ),
+    }
+}
+
 impl Snapshot {
     pub(super) fn capture_readonly(paths: &GrokPaths) -> Self {
         let reg_path = paths.home.join("active_sessions.json");
@@ -116,54 +140,11 @@ impl Snapshot {
 
     pub(super) fn capture(paths: &GrokPaths) -> Self {
         #[cfg(test)]
-        if let Some(queued) = TEST_SNAPSHOT_QUEUE.with(|q| q.borrow_mut().pop_front()) {
-            return match queued {
-                Some((id, cwd)) => {
-                    let mut processes = HashMap::new();
-                    processes.insert(
-                        42,
-                        Process {
-                            started_at: Some(100),
-                            zombie: false,
-                            native: Some(true),
-                        },
-                    );
-                    Self {
-                        registrations: Some(vec![Registration {
-                            id,
-                            pid: Some(42),
-                            opened_at: Some(200),
-                            cwd: Some(cwd),
-                        }]),
-                        processes: Some(processes),
-                    }
-                }
-                None => Self {
-                    registrations: Some(Vec::new()),
-                    processes: Some(HashMap::new()),
-                },
-            };
-        }
-        #[cfg(test)]
-        if let Some((id, cwd)) = TEST_SNAPSHOT.with(|slot| slot.borrow().clone()) {
-            let mut processes = HashMap::new();
-            processes.insert(
-                42,
-                Process {
-                    started_at: Some(100),
-                    zombie: false,
-                    native: Some(true),
-                },
-            );
-            return Self {
-                registrations: Some(vec![Registration {
-                    id,
-                    pid: Some(42),
-                    opened_at: Some(200),
-                    cwd: Some(cwd),
-                }]),
-                processes: Some(processes),
-            };
+        if let Some(owner) = TEST_SNAPSHOT_QUEUE
+            .with(|q| q.borrow_mut().pop_front())
+            .or_else(|| TEST_SNAPSHOT.with(|slot| slot.borrow().clone()).map(Some))
+        {
+            return test_snapshot(owner);
         }
         let registrations = read_registrations(&paths.home.join("active_sessions.json"));
         let pids: HashSet<_> = registrations
@@ -230,7 +211,7 @@ impl Snapshot {
 
     #[cfg(test)]
     pub(super) fn status(&self, session: &GrokSessionSummary) -> &'static str {
-        Self::display_status(self.ownership(session), lifecycle(session).0)
+        Self::display_status(self.ownership(session), lifecycle(session))
     }
 
     fn display_status(owner: Ownership, phase: Phase) -> &'static str {
@@ -244,12 +225,55 @@ impl Snapshot {
 
     pub(super) fn update_summary(&self, session: &mut GrokSessionSummary) {
         let owner = self.ownership(session);
-        let (phase, _) = lifecycle(session);
+        let phase = lifecycle(session);
         session.status = Self::display_status(owner, phase).into();
         session.deletion_eligibility = Some(GrokDeletionEligibility {
             allowed: true,
             reason: None,
         });
+    }
+}
+
+/// Whether a process that runs the session, and with it the session's
+/// background tasks, is still there. In leader mode the registration is the
+/// TUI's and goes with it while the leader keeps the session; a leader writes
+/// its pid into the `leader*.lock` it holds.
+pub(super) fn host(paths: &GrokPaths, session: &GrokSessionSummary) -> Ownership {
+    let owner = Snapshot::capture_readonly(paths).ownership(session);
+    if owner != Ownership::Inactive {
+        return owner;
+    }
+    let Ok(entries) = fs::read_dir(&paths.home) else {
+        return Ownership::Unknown;
+    };
+    let mut leaders = HashSet::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Ownership::Unknown;
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("leader") || !name.ends_with(".lock") {
+            continue;
+        }
+        let pid = fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok());
+        let Some(pid) = pid else {
+            return Ownership::Unknown;
+        };
+        leaders.insert(pid);
+    }
+    match collect_processes(paths, &leaders) {
+        None => Ownership::Unknown,
+        Some(processes)
+            if processes
+                .values()
+                .any(|process| !process.zombie && process.native != Some(false)) =>
+        {
+            Ownership::Open
+        }
+        Some(_) => Ownership::Inactive,
     }
 }
 
@@ -673,21 +697,16 @@ static TURN_CACHE: TurnCache = TurnCache(crate::lru::ByteBoundedLru::new(256, u6
 const READ_BUDGET: u64 = 8 * 1024 * 1024;
 const LINE_LIMIT: u64 = 256 * 1024;
 
-fn lifecycle(session: &GrokSessionSummary) -> (Phase, bool) {
-    match TURN_CACHE.read_state(&session.path.join("events.jsonl"), &session.id) {
+fn lifecycle(session: &GrokSessionSummary) -> Phase {
+    match TURN_CACHE.read(&session.path.join("events.jsonl"), &session.id) {
         Ok(phase) => phase,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Phase::Empty, true),
-        Err(_) => (Phase::Unknown, false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Phase::Empty,
+        Err(_) => Phase::Unknown,
     }
 }
 
 impl TurnCache {
-    #[cfg(test)]
     fn read(&self, path: &Path, id: &str) -> std::io::Result<Phase> {
-        self.read_state(path, id).map(|state| state.0)
-    }
-
-    fn read_state(&self, path: &Path, id: &str) -> std::io::Result<(Phase, bool)> {
         let mut file = File::open(path)?;
         let stamp = FileStamp::from_open_file(&file)
             .ok_or_else(|| std::io::Error::other("invalid activity file"))?;
@@ -697,9 +716,9 @@ impl TurnCache {
         let mut cursor = match old {
             Some(mut cursor) if cursor.stamp == stamp && cursor.caught_up => {
                 cursor.last_accessed = std::time::Instant::now();
-                let state = (cursor.turns.phase(), cursor.offset == stamp.len);
+                let phase = cursor.turns.phase();
                 self.publish(cursor);
-                return Ok(state);
+                return Ok(phase);
             }
             Some(cursor)
                 if cursor.stamp.same_inode(&stamp)
@@ -726,18 +745,17 @@ impl TurnCache {
                 try_reconstruct_from_tail_window(&mut file, stamp.len, id)?
             {
                 if FileStamp::from_open_file(&file).as_ref() != Some(&stamp) {
-                    return Ok((Phase::Unknown, false));
+                    return Ok(Phase::Unknown);
                 }
                 cursor.turns = turns;
                 cursor.offset = tail_offset;
                 cursor.caught_up = true;
                 cursor.anchor = crate::jsonl_cache::file_anchor(&mut file, cursor.offset)?;
                 let phase = cursor.turns.phase();
-                let complete = cursor.offset == stamp.len;
                 cursor.stamp = stamp;
                 cursor.last_accessed = std::time::Instant::now();
                 self.publish(cursor);
-                return Ok((phase, complete));
+                return Ok(phase);
             }
         }
         file.seek(SeekFrom::Start(cursor.offset))?;
@@ -774,15 +792,15 @@ impl TurnCache {
             Phase::Unknown
         };
         if FileStamp::from_open_file(&file).as_ref() != Some(&stamp) {
-            return Ok((Phase::Unknown, false));
+            return Ok(Phase::Unknown);
         }
         cursor.anchor = crate::jsonl_cache::file_anchor(&mut file, cursor.offset)?;
-        let complete = cursor.caught_up && cursor.offset == stamp.len;
         cursor.stamp = stamp;
         cursor.last_accessed = std::time::Instant::now();
         self.publish(cursor);
-        Ok((phase, complete))
+        Ok(phase)
     }
+
     fn publish(&self, cursor: Cursor) {
         let target_path = cursor.path.clone();
         self.0
