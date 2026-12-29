@@ -45,6 +45,24 @@ final class CleanupInteractionTests: XCTestCase {
         XCTAssertEqual(updates.last?.remainingFiles, 0)
     }
 
+    func testCleanupSummaryCountsOnlyWhatTheConfirmationWouldDelete() throws {
+        func scope(_ name: String, supported: Bool = true, scanned: Bool = true, deletable: Int, bytes: Int64) -> UnifiedCleanupScopePlan {
+            UnifiedCleanupScopePlan(scope: name, supported: supported, scanned: scanned, candidateCount: deletable,
+                                    deletableCount: deletable, estimatedBytes: bytes, candidates: [], issues: [])
+        }
+        let plan = UnifiedCleanupPlan(totalCandidates: 9, totalDeletable: 9, totalEstimatedBytes: 0, scopes: [
+            scope("claude_empty", deletable: 2, bytes: 1024),
+            scope("grok_empty", deletable: 3, bytes: 2048),
+            scope("codex_hidden", scanned: false, deletable: 4, bytes: 4096),
+            scope("pi_empty", supported: false, deletable: 0, bytes: 0),
+        ])
+        XCTAssertEqual(
+            plan.selectionSummary(for: ["claude_empty", "codex_hidden", "pi_empty"]),
+            "已选 1 / 3 个范围 · 可清理 2 / 9 项 · 预计释放 \(CleanupFormatting.formatBytes(1024))"
+        )
+        XCTAssertEqual(plan.eligibleScopes(for: ["claude_empty", "codex_hidden", "pi_empty"]).map(\.scope), ["claude_empty"])
+    }
+
     func testDirectProbeStatusWithAvailabilityKeepsAllActiveProviders() throws {
         let data = Data(#"{"available":true,"hook_status":"managed","active_sessions":[{"provider":"grok","id":"shared","session_key":"g","bucket":"running"},{"provider":"claude_code","id":"shared","session_key":"c","bucket":"reply_needed"}]}"#.utf8)
         let status = try JSONDecoder().decode(ProbeStatus.self, from: data)

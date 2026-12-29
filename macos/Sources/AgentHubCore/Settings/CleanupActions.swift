@@ -7,8 +7,20 @@ extension UnifiedCleanupPlan {
         totalEstimatedBytes = scopes.filter(\.scanned).reduce(0) { $0 + $1.estimatedBytes }
     }
 
+    /// The selected scopes a confirmation would act on.
+    func eligibleScopes(for selected: Set<String>) -> [UnifiedCleanupScopePlan] {
+        scopes.filter { selected.contains($0.scope) && $0.canClean }
+    }
+
+    func selectionSummary(for selected: Set<String>) -> String {
+        let eligible = eligibleScopes(for: selected)
+        let count = eligible.reduce(0) { $0 + $1.deletableCount }
+        let bytes = eligible.reduce(Int64(0)) { $0 + $1.estimatedBytes }
+        return "已选 \(eligible.count) / \(scopes.filter(\.supported).count) 个范围 · 可清理 \(count) / \(totalDeletable) 项 · 预计释放 \(CleanupFormatting.formatBytes(bytes))"
+    }
+
     func executionRequest(for selected: Set<String>) -> UnifiedCleanupExecuteRequest {
-        let eligible = scopes.filter { selected.contains($0.scope) && $0.supported && $0.scanned && $0.deletableCount > 0 }
+        let eligible = eligibleScopes(for: selected)
         let targets = eligible.flatMap { scope in
             scope.candidates.filter { $0.blockedReason == nil }.map {
                 UnifiedCleanupTargetSelection(scope: scope.scope, id: $0.id, fingerprint: $0.fingerprint)
@@ -46,6 +58,10 @@ extension UnifiedCleanupPlan {
         }
         updateTotals()
     }
+}
+
+extension UnifiedCleanupScopePlan {
+    var canClean: Bool { supported && scanned && deletableCount > 0 }
 }
 
 struct HiddenScanRequest: Encodable {
@@ -93,6 +109,18 @@ final class HiddenCleanupScan {
     private var cursor = 0
 
     init(send: @escaping Send) { self.send = send }
+
+    /// Only the cancellation may still go out while the store switches machines: it releases the scan on the old one.
+    convenience init(store: RuntimeConnectionStore, at revision: UInt64) {
+        self.init { request in
+            try await store.rpc(
+                "cleanup.hiddenDryRun",
+                args: RPCRequestEnvelope(request: request),
+                allowWhileSwitching: request.mode == "cancel",
+                at: revision
+            )
+        }
+    }
 
     /// A stop during start still needs the server-assigned ID to release that scan.
     @discardableResult

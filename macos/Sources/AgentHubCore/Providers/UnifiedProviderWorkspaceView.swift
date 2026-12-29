@@ -93,11 +93,8 @@ struct UnifiedProviderWorkspaceView: View {
     @ObservedObject var store: RuntimeConnectionStore
     let workspace: WorkspaceId
     let scheme: ColorSchemeKind
-    var hideSidebar: Bool
-    var externalSeedItem: UnifiedSessionSummaryItem?
-    var onExternalMutation: (() -> Void)?
-    var onExternalSelectSession: ((String?) -> Void)?
-    var onExternalSummaryUpdated: ((UnifiedSessionSummaryItem, UInt64) -> Void)?
+    let hideSidebar: Bool
+    let externalSeedItem: UnifiedSessionSummaryItem?
 
     @StateObject private var model: ProviderWorkspaceStore
     @StateObject private var timelineTracker = TimelineActiveTracker()
@@ -115,94 +112,33 @@ struct UnifiedProviderWorkspaceView: View {
         onExternalSelectSession: ((String?) -> Void)? = nil,
         onExternalSummaryUpdated: ((UnifiedSessionSummaryItem, UInt64) -> Void)? = nil
     ) {
+        // An embedding page keeps its callbacks for this view's whole identity, so they are wired once here.
         _model = StateObject(wrappedValue: {
-            let initialStore = ProviderWorkspaceStore(store: store, workspace: workspace)
-            initialStore.skipSidebarListFetch = hideSidebar
+            let model = ProviderWorkspaceStore(store: store, workspace: workspace)
+            model.skipSidebarListFetch = hideSidebar
             if let externalSeedItem {
-                initialStore.externalSeedItem = externalSeedItem
-                initialStore.selectedKey = externalSeedItem.sessionKey
+                model.externalSeedItem = externalSeedItem
+                model.selectedKey = externalSeedItem.sessionKey
             }
-            initialStore.onExternalMutation = onExternalMutation
-            initialStore.onExternalSelectSession = onExternalSelectSession
-            initialStore.onExternalSummaryUpdated = onExternalSummaryUpdated
-            return initialStore
+            model.onExternalMutation = onExternalMutation
+            model.onExternalSelectSession = onExternalSelectSession
+            model.onExternalSummaryUpdated = onExternalSummaryUpdated
+            return model
         }())
         self.store = store
         self.workspace = workspace
         self.scheme = scheme
         self.hideSidebar = hideSidebar
         self.externalSeedItem = externalSeedItem
-        self.onExternalMutation = onExternalMutation
-        self.onExternalSelectSession = onExternalSelectSession
-        self.onExternalSummaryUpdated = onExternalSummaryUpdated
     }
 
-    init(
-        model: ProviderWorkspaceStore,
-        scheme: ColorSchemeKind,
-        hideSidebar: Bool = false,
-        externalSeedItem: UnifiedSessionSummaryItem? = nil,
-        onExternalMutation: (() -> Void)? = nil,
-        onExternalSelectSession: ((String?) -> Void)? = nil,
-        onExternalSummaryUpdated: ((UnifiedSessionSummaryItem, UInt64) -> Void)? = nil
-    ) {
-        _model = StateObject(wrappedValue: {
-            model.skipSidebarListFetch = hideSidebar
-            if let externalSeedItem {
-                model.externalSeedItem = externalSeedItem
-                model.selectedKey = externalSeedItem.sessionKey
-            }
-            if let onExternalMutation {
-                model.onExternalMutation = onExternalMutation
-            }
-            if let onExternalSelectSession {
-                model.onExternalSelectSession = onExternalSelectSession
-            }
-            if let onExternalSummaryUpdated {
-                model.onExternalSummaryUpdated = onExternalSummaryUpdated
-            }
-            return model
-        }())
+    init(model: ProviderWorkspaceStore, scheme: ColorSchemeKind) {
+        _model = StateObject(wrappedValue: model)
         self.store = model.store
         self.workspace = model.workspace
         self.scheme = scheme
-        self.hideSidebar = hideSidebar
-        self.externalSeedItem = externalSeedItem ?? model.externalSeedItem
-        self.onExternalMutation = onExternalMutation ?? model.onExternalMutation
-        self.onExternalSelectSession = onExternalSelectSession ?? model.onExternalSelectSession
-        self.onExternalSummaryUpdated = onExternalSummaryUpdated ?? model.onExternalSummaryUpdated
-    }
-
-    private func syncExternalBindings() {
-        model.skipSidebarListFetch = hideSidebar
-        model.onExternalMutation = onExternalMutation
-        model.onExternalSelectSession = onExternalSelectSession
-        model.onExternalSummaryUpdated = onExternalSummaryUpdated
-    }
-
-    private struct ExternalBindingsSyncView: NSViewRepresentable {
-        let model: ProviderWorkspaceStore
-        let hideSidebar: Bool
-        let onExternalMutation: (() -> Void)?
-        let onExternalSelectSession: ((String?) -> Void)?
-        let onExternalSummaryUpdated: ((UnifiedSessionSummaryItem, UInt64) -> Void)?
-
-        func makeNSView(context: Context) -> NSView {
-            sync()
-            return NSView(frame: .zero)
-        }
-
-        func updateNSView(_ nsView: NSView, context: Context) {
-            sync()
-        }
-
-        @MainActor
-        private func sync() {
-            model.skipSidebarListFetch = hideSidebar
-            model.onExternalMutation = onExternalMutation
-            model.onExternalSelectSession = onExternalSelectSession
-            model.onExternalSummaryUpdated = onExternalSummaryUpdated
-        }
+        self.hideSidebar = model.skipSidebarListFetch
+        self.externalSeedItem = model.externalSeedItem
     }
 
     var body: some View {
@@ -280,38 +216,24 @@ struct UnifiedProviderWorkspaceView: View {
                             guard model.provider != .grokbot, !model.batchBusy, sel.selecting, !sel.keys.isEmpty else { return false }
                             Task { await model.prepareBatch(operation: .delete, keys: sel.keys, partition: part) }
                             return true
+                        },
+                        menuTarget: {
+                            guard !model.batchBusy else { return nil }
+                            let part = model.activeSelectionPartition
+                            let sel = model.partitionedSelection.state(for: part)
+                            if sel.selecting {
+                                return sel.keys.last.map { ($0, buildBatchMenuActions(partition: part)) }
+                            }
+                            return model.selectedItem.map {
+                                ($0.sessionKey, buildMenuActionsForItem($0, isHeaderMenu: false))
+                            }
                         }
                     )
                 }
             }
             .frame(width: 0, height: 0)
         )
-        .background(
-            ExternalBindingsSyncView(
-                model: model,
-                hideSidebar: hideSidebar,
-                onExternalMutation: onExternalMutation,
-                onExternalSelectSession: onExternalSelectSession,
-                onExternalSummaryUpdated: onExternalSummaryUpdated
-            )
-            .frame(width: 0, height: 0)
-        )
-        .onAppear {
-            syncExternalBindings()
-            if let externalSeedItem {
-                model.externalSeedItem = externalSeedItem
-                if model.selectedKey == nil {
-                    model.selectedKey = externalSeedItem.sessionKey
-                }
-            }
-            wireCoordinatorCallbacks()
-        }
-        // Note: 1-parameter .onChange fires async and may capture pre-update `self`;
-        // use `nextHideSidebar`/`nextSeed` parameters here while ExternalBindingsSyncView
-        // updates `onExternalMutation`/`onExternalSelectSession` from fresh `body` values.
-        .onChange(of: hideSidebar) { nextHideSidebar in
-            model.skipSidebarListFetch = nextHideSidebar
-        }
+        .onAppear { wireCoordinatorCallbacks() }
         .onChange(of: externalSeedItem) { nextSeed in
             guard let nextSeed else { return }
             model.externalSeedItem = nextSeed
@@ -338,10 +260,7 @@ struct UnifiedProviderWorkspaceView: View {
         .onChange(of: model.archivedOpen) { isOpen in
             model.partitionedSelection.setArchivedOpen(isOpen)
             if !isOpen && model.batchTargetPartition == .archived {
-                model.batchPreview = nil
-                model.batchResult = nil
-                model.batchPrepareError = nil
-                model.batchExecuteError = nil
+                model.clearBatchFeedback()
             }
         }
         .onChange(of: model.selectedItem?.sessionKey) { _ in
@@ -355,7 +274,6 @@ struct UnifiedProviderWorkspaceView: View {
         }
         // 5s Session List Polling Clock (paused when window hidden or sidebar hidden)
         .task(id: "\(store.revision):\(store.capabilities.isReady):\(workspace.rawValue):\(model.query):\(model.archivedOpen):\(hideSidebar)") {
-            syncExternalBindings()
             guard !hideSidebar else { return }
             model.syncPartitionedSelection()
             while !Task.isCancelled {
@@ -428,7 +346,7 @@ struct UnifiedProviderWorkspaceView: View {
             HStack(spacing: 4) {
                 HStack(spacing: 5) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                             .fill(palette.accentSoft.color)
                             .frame(width: 22, height: 22)
                         AgentBrandIcon(brandId, size: 14)
@@ -464,7 +382,7 @@ struct UnifiedProviderWorkspaceView: View {
                                 .foregroundStyle((model.groupingMode == .byWorkspace ? palette.accent : palette.textMuted).color)
                                 .frame(width: 25, height: 25)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                                         .fill(model.groupingMode == .byWorkspace ? palette.accentSoft.color : Color.clear)
                                 )
                                 .contentShape(Rectangle())
@@ -512,7 +430,11 @@ struct UnifiedProviderWorkspaceView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    if filtActive.isEmpty
+                    if !model.listLoaded && filtActive.isEmpty {
+                        DelayedLoadingIndicator("正在读取会话…")
+                            .padding(.vertical, 12)
+                            .padding(.horizontal, 10)
+                    } else if filtActive.isEmpty
                         && model.errorMessage == nil
                         && (!model.query.isEmpty || model.workspaceFilter != .all)
                     {
@@ -612,10 +534,7 @@ struct UnifiedProviderWorkspaceView: View {
                     onSelectAll: model.selectAllVisible,
                     onClear: {
                         model.partitionedSelection.clear(partition: activePart)
-                        model.batchPreview = nil
-                        model.batchResult = nil
-                        model.batchPrepareError = nil
-                        model.batchExecuteError = nil
+                        model.clearBatchFeedback()
                     },
                     onPrepareOperation: { op in
                         Task { await model.prepareBatch(operation: op, keys: activeSel.keys, partition: activePart) }
@@ -631,7 +550,7 @@ struct UnifiedProviderWorkspaceView: View {
     private func copyWorkspacePath(_ path: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
-        model.feedbackMessage = "已复制工作区路径"
+        model.feedback = .success("已复制工作区路径")
     }
 
     private func sessionRowView(
@@ -652,7 +571,6 @@ struct UnifiedProviderWorkspaceView: View {
             idLine: (model.provider == .claudeCode && item.title != item.nativeId) ? item.nativeId : nil,
             subtitle: resolvedSubtitle,
             inlinePreview: item.previewText,
-            isCodexCompactRow: model.provider == .codex,
             statusText: item.statusText,
             running: item.running,
             storageSize: item.storageSize,
@@ -663,29 +581,9 @@ struct UnifiedProviderWorkspaceView: View {
             canRename: item.canRename,
             renameBlockReason: item.renameBlockReason,
             externalRenameRequestId: model.renameRequestSeqByKey[item.sessionKey, default: 0],
-            hasRowMenu: true,
             batchSelectedCount: partState.keys.count,
-            makeRowMenuActions: {
-                buildMenuActionsForItem(item, isHeaderMenu: false)
-            },
-            makeBatchMenuActions: {
-                let currentState = model.partitionedSelection.state(for: partition)
-                return ProviderMenuMatrixBuilder.buildBatchContextMenuActions(
-                    selectedCount: currentState.keys.count,
-                    operations: model.batchOperations(for: partition),
-                    busy: model.batchBusy,
-                    onPrepare: { op in
-                        Task { await model.prepareBatch(operation: op, keys: currentState.keys, partition: partition) }
-                    },
-                    onClear: {
-                        model.partitionedSelection.clear(partition: partition)
-                        model.batchPreview = nil
-                        model.batchResult = nil
-                        model.batchPrepareError = nil
-                        model.batchExecuteError = nil
-                    }
-                )
-            },
+            rowMenuActions: buildMenuActionsForItem(item, isHeaderMenu: false),
+            batchMenuActions: buildBatchMenuActions(partition: partition),
             onRowClick: { click in
                 if model.provider == .grokbot {
                     if !(click.ctrlKey && click.detail != 0) {
@@ -705,10 +603,7 @@ struct UnifiedProviderWorkspaceView: View {
                     activeKey: model.selectedItem?.sessionKey
                 )
                 if !(click.ctrlKey && click.detail != 0) {
-                    model.batchPreview = nil
-                    model.batchResult = nil
-                    model.batchPrepareError = nil
-                    model.batchExecuteError = nil
+                    model.clearBatchFeedback()
                 }
                 if shouldOpen {
                     model.selectedKey = item.sessionKey
@@ -757,10 +652,10 @@ struct UnifiedProviderWorkspaceView: View {
                             },
                             onCancelInlineRename: { model.headerInlineRename = false }
                         ) {
-                            TaskMenuTriggerButton(
-                                rightAligned: true,
+                            AnchoredMenuButton(
+                                alignRight: true,
                                 accessibilityLabel: "会话菜单",
-                                makeActions: { buildMenuActionsForItem(item, isHeaderMenu: true) }
+                                actions: { buildMenuActionsForItem(item, isHeaderMenu: true) }
                             ) {
                                 LucideIcon(.moreHorizontal, size: 18)
                                     .foregroundStyle(palette.textMuted.color)
@@ -769,7 +664,7 @@ struct UnifiedProviderWorkspaceView: View {
                             }
                         }
 
-                        // Subagent summary bar directly below glass header (DESIGN.md:113)
+                        // Subagent summary bar directly below glass header
                         if showSubagentSummaryBar {
                             SubagentSummaryBarView(
                                 provider: model.provider,
@@ -783,10 +678,8 @@ struct UnifiedProviderWorkspaceView: View {
                             }
                         }
 
-                        if let fb = model.feedbackMessage, !fb.isEmpty {
-                            Text(fb)
-                                .font(DesignFonts.body(12))
-                                .foregroundStyle(palette.okFg.color)
+                        if model.feedback != nil {
+                            FeedbackNoticeText(notice: $model.feedback)
                                 .padding(.vertical, 4)
                         }
 
@@ -868,11 +761,11 @@ struct UnifiedProviderWorkspaceView: View {
                                                 .padding(.horizontal, 8)
                                                 .frame(height: 24)
                                                 .background(
-                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                    RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                                                         .fill(palette.elevated.color)
                                                 )
                                                 .overlay(
-                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                    RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                                                         .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                                                 )
                                                 .contentShape(Rectangle())
@@ -944,14 +837,17 @@ struct UnifiedProviderWorkspaceView: View {
                                         isLoadOlderBlockedByError: model.loadOlderError != nil || (model.timelineWindow.isActive && model.timelineWindow.error != nil)
                                     )
 
-                                    if !model.detailLoading && model.detailLoadedForKey == item.sessionKey && currentRows.isEmpty {
-                                        VStack {
-                                            Spacer()
-                                            Text("暂无对话")
-                                                .font(DesignFonts.body(13))
-                                                .foregroundStyle(palette.textMuted.color)
-                                            Spacer()
+                                    if currentRows.isEmpty {
+                                        Group {
+                                            if model.detailLoading {
+                                                DelayedLoadingIndicator("正在读取对话…")
+                                            } else if model.detailLoadedForKey == item.sessionKey {
+                                                Text("暂无对话")
+                                                    .font(DesignFonts.body(13))
+                                                    .foregroundStyle(palette.textMuted.color)
+                                            }
                                         }
+                                        .id(item.sessionKey)
                                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                                         .allowsHitTesting(false)
                                     }
@@ -975,7 +871,7 @@ struct UnifiedProviderWorkspaceView: View {
                                     }
                                 }
 
-                                // Top History Loading / Error Retry Bar (halts <200pt auto-trigger on error, DESIGN.md:141)
+                                // Top History Loading / Error Retry Bar (halts <200pt auto-trigger on error)
                                 HistoryLoadingBarView(
                                     loading: model.loadingOlder,
                                     error: model.loadOlderError,
@@ -1071,19 +967,20 @@ struct UnifiedProviderWorkspaceView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.background.color)
-        } else {
-            VStack(spacing: 10) {
-                Spacer()
+        } else if model.listLoaded {
+            StagePlaceholderView(title: emptyStageTitle) {
                 AgentBrandIcon(brandId, size: 32)
-                    .foregroundStyle(palette.textMuted.color)
-                Text("选择一个 \(workspace.label) 会话")
-                    .font(DesignFonts.body(14, weight: .semibold))
-                    .foregroundStyle(palette.textPrimary.color)
-                Spacer()
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(palette.background.color)
+        } else {
+            DelayedLoadingIndicator("正在读取 \(workspace.label) 会话…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(palette.background.color)
         }
+    }
+
+    private var emptyStageTitle: String {
+        if !model.query.isEmpty || model.workspaceFilter != .all { return "无匹配会话" }
+        return model.errorMessage == nil ? "暂无 \(workspace.label) 会话" : "会话列表读取失败"
     }
 
     // MARK: - Coordinator & RPC Actions
@@ -1110,6 +1007,20 @@ struct UnifiedProviderWorkspaceView: View {
                 }
             }
         }
+    }
+
+    private func buildBatchMenuActions(partition: SessionSelectionPartition) -> [SessionMenuAction] {
+        let keys = model.partitionedSelection.state(for: partition).keys
+        return ProviderMenuMatrixBuilder.buildBatchContextMenuActions(
+            selectedCount: keys.count,
+            operations: model.batchOperations(for: partition),
+            busy: model.batchBusy,
+            onPrepare: { op in Task { await model.prepareBatch(operation: op, keys: keys, partition: partition) } },
+            onClear: {
+                model.partitionedSelection.clear(partition: partition)
+                model.clearBatchFeedback()
+            }
+        )
     }
 
     private func buildMenuActionsForItem(_ item: UnifiedSessionSummaryItem, isHeaderMenu: Bool) -> [SessionMenuAction] {
@@ -1154,14 +1065,14 @@ struct UnifiedProviderWorkspaceView: View {
             onCopy: { text, msg in
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
-                model.feedbackMessage = msg
+                model.feedback = .success(msg)
             },
             onRevealInFinder: { path in
                 Task {
                     do {
                         try await FileOpenerService.revealPaths([path])
                     } catch {
-                        model.feedbackMessage = "无法在 Finder 中显示，请检查文件是否仍存在"
+                        model.feedback = .failure("无法在 Finder 中显示，请检查文件是否仍存在")
                     }
                 }
             },

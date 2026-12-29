@@ -5,14 +5,13 @@ struct GithubCiCardView: View {
     @Environment(\.agentHubPalette) private var palette
     @ObservedObject var store: RuntimeConnectionStore
     @Binding var draft: ProbeSettingsDraft?
-    private var externalRules: Binding<ProbeDisclosureRules>?
+    @Binding var disclosureRules: ProbeDisclosureRules
     var isNarrow: Bool
     var saving: Bool
     var savingCurrentScope: Bool
     var saveMessage: (tone: StatusChipTone, text: String)?
     let onSave: () -> Void
 
-    @State private var localRules = ProbeDisclosureRules()
     @State private var snapshot: GithubCiSnapshot?
     @State private var loading: Bool = false
     @State private var refreshing: Bool = false
@@ -24,7 +23,7 @@ struct GithubCiCardView: View {
     init(
         store: RuntimeConnectionStore,
         draft: Binding<ProbeSettingsDraft?>,
-        disclosureRules: Binding<ProbeDisclosureRules>? = nil,
+        disclosureRules: Binding<ProbeDisclosureRules>,
         isNarrow: Bool = false,
         saving: Bool,
         savingCurrentScope: Bool? = nil,
@@ -33,7 +32,7 @@ struct GithubCiCardView: View {
     ) {
         self.store = store
         self._draft = draft
-        self.externalRules = disclosureRules
+        self._disclosureRules = disclosureRules
         self.isNarrow = isNarrow
         self.saving = saving
         self.savingCurrentScope = savingCurrentScope ?? saving
@@ -41,31 +40,10 @@ struct GithubCiCardView: View {
         self.onSave = onSave
     }
 
-    private var rulesBinding: Binding<ProbeDisclosureRules> {
-        externalRules ?? $localRules
-    }
-
-    private var expandedBinding: Binding<Bool> {
+    private func sectionBinding(_ section: ProbeDisclosureSection) -> Binding<Bool> {
         Binding(
-            get: { rulesBinding.wrappedValue.isExpanded(.ci) },
-            set: { next in
-                var updated = rulesBinding.wrappedValue
-                updated.resetIfMachineChanged(store.machineScope)
-                updated.setExpanded(.ci, next)
-                rulesBinding.wrappedValue = updated
-            }
-        )
-    }
-
-    private var reposExpandedBinding: Binding<Bool> {
-        Binding(
-            get: { rulesBinding.wrappedValue.isExpanded(.ciRepos) },
-            set: { next in
-                var updated = rulesBinding.wrappedValue
-                updated.resetIfMachineChanged(store.machineScope)
-                updated.setExpanded(.ciRepos, next)
-                rulesBinding.wrappedValue = updated
-            }
+            get: { disclosureRules.isExpanded(section) },
+            set: { disclosureRules.setExpanded(section, $0) }
         )
     }
 
@@ -136,6 +114,20 @@ struct GithubCiCardView: View {
         return "已选 \(configured.count) 个仓库（\(preview)）"
     }
 
+    static func summary(
+        runs: [GithubCiRun], login: String?, monitoring: Bool, busy: Bool, error: String?
+    ) -> StatusSummaryView.Content {
+        let failed = runs.filter { GithubCiDomain.runStatus($0).tone == .danger }.count
+        let hasError = error?.isEmpty == false
+        let account = login.map { "@\($0)" }
+            ?? (busy ? "读取账号中" : !monitoring && !hasError ? "待启用扫描" : "未登录")
+        return .init(
+            chip: hasError ? "异常" : failed > 0 ? "失败 \(failed)" : nil,
+            tone: .danger,
+            details: [account] + (runs.isEmpty ? [] : ["\(runs.count) 次运行"])
+        )
+    }
+
     @ViewBuilder
     private var ciTogglePair: some View {
         HStack(spacing: 8) {
@@ -164,7 +156,7 @@ struct GithubCiCardView: View {
     @ViewBuilder
     private func repoSelectorButton(summary: String) -> some View {
         Button {
-            reposExpandedBinding.wrappedValue.toggle()
+            disclosureRules.setExpanded(.ciRepos, !disclosureRules.isExpanded(.ciRepos))
         } label: {
             HStack(spacing: 8) {
                 LucideIcon(.folderGit2, size: 15)
@@ -174,14 +166,14 @@ struct GithubCiCardView: View {
                     .foregroundStyle(palette.textPrimary.color)
                     .lineLimit(1)
                 Spacer(minLength: 6)
-                LucideIcon(reposExpandedBinding.wrappedValue ? .chevronDown : .chevronRight, size: 15)
+                LucideIcon(disclosureRules.isExpanded(.ciRepos) ? .chevronDown : .chevronRight, size: 15)
                     .foregroundStyle(palette.textMuted.color)
             }
             .padding(.horizontal, 10)
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: LayoutMetrics.formControlHeight, maxHeight: LayoutMetrics.formControlHeight, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.elevated.color))
+            .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.elevated.color))
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                     .strokeBorder(palette.borderStrong.color, lineWidth: 1)
             )
             .contentShape(Rectangle())
@@ -202,34 +194,20 @@ struct GithubCiCardView: View {
             configured: configured,
             filterBots: draft?.githubCiFilterBots ?? true
         )
-        let failedCount = runs.reduce(into: 0) { count, run in
-            if GithubCiDomain.runStatus(run).tone == .danger { count += 1 }
-        }
         let selectorSummary = Self.formatRepoSelectorSummary(configured)
-
-        let accountText: String = if let login = snapshot?.account?.login {
-            "@\(login)"
-        } else if busy {
-            "读取账号中"
-        } else if !(draft?.notifyGithubCi ?? false) && errorMessage == nil && snapshot?.error == nil {
-            "待启用扫描"
-        } else {
-            "未登录"
-        }
 
         CollapsiblePanelCard(
             title: "GitHub CI",
             icon: .github,
-            isExpanded: expandedBinding,
+            isExpanded: sectionBinding(.ci),
             summaryBadges: {
-                StatusChip(accountText, tone: snapshot?.account != nil ? .info : .neutral)
-                    .help(snapshot?.account?.login ?? accountText)
-                StatusChip("\(runs.count) 次运行", tone: .neutral)
-                if let err = errorMessage ?? snapshot?.error, !err.isEmpty {
-                    StatusChip("异常", tone: .danger)
-                } else if failedCount > 0 {
-                    StatusChip("失败 \(failedCount)", tone: .danger)
-                }
+                StatusSummaryView(Self.summary(
+                    runs: runs,
+                    login: snapshot?.account?.login,
+                    monitoring: draft?.notifyGithubCi ?? false,
+                    busy: busy,
+                    error: errorMessage ?? snapshot?.error
+                ))
             },
             headerTrailing: {
                 HStack(spacing: 6) {
@@ -271,7 +249,7 @@ struct GithubCiCardView: View {
                     .frame(height: LayoutMetrics.formControlHeight)
                 }
 
-                if reposExpandedBinding.wrappedValue {
+                if disclosureRules.isExpanded(.ciRepos) {
                     let queryTrimmed = repoQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     let filtered = queryTrimmed.isEmpty
                         ? currentCatalog
@@ -290,9 +268,9 @@ struct GithubCiCardView: View {
                         }
                         .padding(.horizontal, 10)
                         .frame(maxWidth: .infinity, minHeight: LayoutMetrics.formControlHeight, maxHeight: LayoutMetrics.formControlHeight)
-                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.surface.color))
+                        .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.surface.color))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                 .strokeBorder(repoSearchFocused ? palette.accent.color : palette.borderStrong.color, lineWidth: repoSearchFocused ? 1.5 : 1)
                         )
                         .contentShape(Rectangle())
@@ -351,9 +329,9 @@ struct GithubCiCardView: View {
                         }
                     }
                     .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.elevated.color))
+                    .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.elevated.color))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                             .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
                     )
                 }
@@ -389,32 +367,23 @@ struct GithubCiCardView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.elevated.color))
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.elevated.color))
+                    .clipShape(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                             .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
                     )
                 }
             }
         }
-        .task(id: store.machineScope) {
-            fetchEpoch &+= 1
-            loading = false
-            refreshing = false
-            snapshot = nil
-            errorMessage = nil
-            repoQuery = ""
-            if externalRules == nil {
-                localRules.reset(machineScope: store.machineScope)
-            }
+        .task {
             await fetchStatus(forceRefresh: false)
             while !Task.isCancelled {
                 let intervalNs: UInt64 = (snapshot?.refreshing == true) ? 2_000_000_000 : 15_000_000_000
                 try? await Task.sleep(nanoseconds: intervalNs)
                 guard !Task.isCancelled else { break }
                 let shouldPoll = store.isWindowVisible && (
-                    expandedBinding.wrappedValue
+                    disclosureRules.isExpanded(.ci)
                         || snapshot == nil
                         || snapshot?.refreshing == true
                         || (draft?.notifyGithubCi ?? false)
@@ -439,11 +408,6 @@ struct GithubCiCardView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .top, spacing: 10) {
                 HStack(alignment: .top, spacing: 8) {
-                    Circle()
-                        .fill(statusDotColor(for: runState.tone))
-                        .frame(width: 8, height: 8)
-                        .padding(.top, 5)
-
                     if let url = URL(string: run.htmlUrl), !run.htmlUrl.isEmpty {
                         Button {
                             NSWorkspace.shared.open(url)
@@ -470,7 +434,9 @@ struct GithubCiCardView: View {
                     }
 
                     if run.isBot {
-                        StatusChip("Bot", tone: .neutral)
+                        Text("Bot")
+                            .font(DesignFonts.body(12))
+                            .foregroundStyle(palette.textMuted.color)
                     }
                 }
                 Spacer(minLength: 8)
@@ -494,8 +460,8 @@ struct GithubCiCardView: View {
                 }
                 .padding(.horizontal, 7)
                 .padding(.vertical, 1)
-                .background(RoundedRectangle(cornerRadius: 6).fill(palette.surface.color))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: CornerRadius.small).fill(palette.surface.color))
+                .overlay(RoundedRectangle(cornerRadius: CornerRadius.small).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
                 .help(run.headBranch ?? "")
 
                 if !shortSha.isEmpty {
@@ -504,8 +470,8 @@ struct GithubCiCardView: View {
                         .foregroundStyle(palette.textSecondary.color)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(palette.codeBg.color))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: CornerRadius.small).fill(palette.codeBg.color))
+                        .overlay(RoundedRectangle(cornerRadius: CornerRadius.small).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
                         .help(run.headSha)
                 }
 
@@ -521,15 +487,6 @@ struct GithubCiCardView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
-    }
-
-    private func statusDotColor(for tone: StatusChipTone) -> Color {
-        switch tone {
-        case .success: palette.okFg.color
-        case .danger: palette.errFg.color
-        case .warning: palette.warnFg.color
-        default: palette.textMuted.color
-        }
     }
 
     private func addQueryRepo(catalog: [GithubCiRepoOption], configured: [String]) {
@@ -587,8 +544,6 @@ struct GithubCiCardView: View {
             snapshotError: snapshot?.error,
             visibleRuns: runs
         )
-        var updated = rulesBinding.wrappedValue
-        updated.observeIssue(machineScope: machineScope, section: .ci, issueSignature: sig)
-        rulesBinding.wrappedValue = updated
+        disclosureRules.observeIssue(machineScope: machineScope, section: .ci, issueSignature: sig)
     }
 }

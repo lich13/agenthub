@@ -16,35 +16,26 @@ struct MachineButtonView: View {
         self.onConfigure = onConfigure
     }
 
-    private var menuEntries: [NativeMenuEntry] {
-        var entries: [NativeMenuEntry] = [
-            NativeMenuEntry(id: "local", title: "本机", selected: store.target == .local) {
-                selectTarget(id: "local")
-            },
+    private var menuActions: [SessionMenuAction] {
+        var actions = [
+            SessionMenuAction(id: "local", label: "本机", selected: store.target == .local) { selectTarget(id: "local") },
         ]
-        if !store.machines.isEmpty {
-            entries.append(.separator("sep-machines"))
-            for machine in store.machines {
-                entries.append(
-                    NativeMenuEntry(
-                        id: machine.id,
-                        title: machine.name,
-                        selected: store.target == .remote && store.activeMachineId == machine.id
-                    ) {
-                        selectTarget(id: machine.id)
-                    }
-                )
-            }
+        for (index, machine) in store.machines.enumerated() {
+            actions.append(SessionMenuAction(
+                id: machine.id,
+                label: machine.name,
+                selected: store.target == .remote && store.activeMachineId == machine.id,
+                startsSection: index == 0
+            ) { selectTarget(id: machine.id) })
         }
-        entries.append(.separator("sep-config"))
-        entries.append(NativeMenuEntry(id: "config", title: "管理远程机器…") { onConfigure() })
-        return entries
+        actions.append(SessionMenuAction(id: "config", label: "管理远程机器…", startsSection: true, run: onConfigure))
+        return actions
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
-                AnchoredMenuButton(entries: menuEntries, accessibilityLabel: "当前机器") {
+                AnchoredMenuButton(accessibilityLabel: "当前机器", actions: { menuActions }) {
                     HStack(spacing: 8) {
                         LucideIcon(store.target == .local ? .monitor : .cloud, size: 15)
                             .foregroundStyle(palette.accent.color)
@@ -68,11 +59,11 @@ struct MachineButtonView: View {
                         maxHeight: 34
                     )
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                             .fill((hovered ? palette.hover : palette.elevated).color)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                             .strokeBorder((hovered ? palette.accentBorder : palette.borderStrong).color, lineWidth: 1)
                     )
                     .contentShape(Rectangle())
@@ -156,34 +147,19 @@ struct RemoteConnectionSettingsView: View {
         return result
     }
 
-    private var sshHostMenuEntries: [NativeMenuEntry] {
-        var entries: [NativeMenuEntry] = [
-            NativeMenuEntry(
-                id: "empty",
-                title: "选择已保存的连接",
-                selected: sshHost.isEmpty
+    private var sshHostMenuActions: [SessionMenuAction] {
+        ([""] + mergedHostOptions).map { host in
+            SessionMenuAction(
+                id: host.isEmpty ? "empty" : host,
+                label: host.isEmpty ? "选择已保存的连接" : host,
+                selected: sshHost == host
             ) {
-                sshHost = ""
+                sshHost = host
                 userSelectedHost = true
                 errorMessage = nil
                 noticeMessage = nil
-            },
-        ]
-        for host in mergedHostOptions {
-            entries.append(
-                NativeMenuEntry(
-                    id: host,
-                    title: host,
-                    selected: sshHost == host
-                ) {
-                    sshHost = host
-                    userSelectedHost = true
-                    errorMessage = nil
-                    noticeMessage = nil
-                }
-            )
+            }
         }
-        return entries
     }
 
     var body: some View {
@@ -251,11 +227,11 @@ struct RemoteConnectionSettingsView: View {
                                 }
                                 .padding(12)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                         .fill(palette.elevated.color)
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                         .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                                 )
                             }
@@ -270,10 +246,7 @@ struct RemoteConnectionSettingsView: View {
                                 Text("SSH 连接")
                                     .font(DesignFonts.body(12))
                                     .foregroundStyle(palette.textMuted.color)
-                                AnchoredMenuButton(
-                                    entries: sshHostMenuEntries,
-                                    accessibilityLabel: "SSH 连接"
-                                ) {
+                                AnchoredMenuButton(accessibilityLabel: "SSH 连接", actions: { sshHostMenuActions }) {
                                     HStack {
                                         Text(sshHost.isEmpty ? "选择已保存的连接" : sshHost)
                                             .font(DesignFonts.body(13))
@@ -288,11 +261,11 @@ struct RemoteConnectionSettingsView: View {
                                     .padding(.horizontal, 10)
                                     .frame(height: LayoutMetrics.formControlHeight)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                             .fill(palette.elevated.color)
                                     )
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                             .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                                     )
                                     .contentShape(Rectangle())
@@ -313,11 +286,11 @@ struct RemoteConnectionSettingsView: View {
                                     .padding(.horizontal, 10)
                                     .frame(maxWidth: .infinity, minHeight: LayoutMetrics.formControlHeight, maxHeight: LayoutMetrics.formControlHeight)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                             .fill(palette.elevated.color)
                                     )
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                             .strokeBorder(nameFieldFocused ? palette.accent.color : palette.borderStrong.color, lineWidth: nameFieldFocused ? 1.5 : 1)
                                     )
                                     .contentShape(Rectangle())
