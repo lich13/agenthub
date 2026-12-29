@@ -23,22 +23,21 @@ test('CVSS base scores cover low, medium, high, critical and changed scope', () 
 });
 
 test('cargo active high and unscored advisories block, maintenance is informational', () => {
-  const result = assessReport('cargo', cargo([advisory(high), advisory(null), advisory(low), advisory(medium)], { unmaintained: [{}], unsound: [{}] }), 1);
+  const result = assessReport(cargo([advisory(high), advisory(null), advisory(low), advisory(medium)], { unmaintained: [{}], unsound: [{}] }), 1);
   assert.equal(result.blocking.length, 2);
   assert.equal(result.notices.length, 2);
   assert.equal(result.maintenance, 2);
-  assert.equal(assessReport('cargo', cargo([advisory(null, { withdrawn: '2099-01-01' })]), 0).blocking.length, 0);
+  assert.equal(assessReport(cargo([advisory(null, { withdrawn: '2099-01-01' })]), 0).blocking.length, 0);
 });
 
-test('missing/invalid reports, unsupported kinds, inconsistent counts and tool failures cannot pass', () => {
-  assert.throws(() => assessReport('unsupported', cargo(), 0));
-  for (const value of [null, {}, [], { error: 'fixture' }]) assert.throws(() => assessReport('cargo', value, 0));
+test('missing/invalid reports, inconsistent counts and tool failures cannot pass', () => {
+  for (const value of [null, {}, [], { error: 'fixture' }]) assert.throws(() => assessReport(value, 0));
   const report = cargo();
-  for (const status of [null, 1, 2, 127]) assert.throws(() => assessReport('cargo', report, status));
+  for (const status of [null, 1, 2, 127]) assert.throws(() => assessReport(report, status));
   const ignored = cargo(); ignored.settings.ignore = ['RUSTSEC-2099-0001'];
-  assert.throws(() => assessReport('cargo', ignored, 0));
+  assert.throws(() => assessReport(ignored, 0));
   const incomplete = cargo(); incomplete.database['advisory-count'] = 0;
-  assert.throws(() => assessReport('cargo', incomplete, 0));
+  assert.throws(() => assessReport(incomplete, 0));
 });
 
 test('scanner errors are blocking and raw diagnostic text never reaches logs or artifacts', () => {
@@ -48,12 +47,12 @@ test('scanner errors are blocking and raw diagnostic text never reaches logs or 
     const report = join(root, 'result.json');
     const summary = join(root, 'summary.txt');
     writeFileSync(executable, `#!${process.execPath}\nconsole.log('untrusted diagnostic marker'); console.error('untrusted diagnostic marker'); process.exit(2);\n`, { mode: 0o755 });
-    const result = spawnSync(process.execPath, [resolve('scripts/security-audit.mjs'), 'cargo', report], { encoding: 'utf8', env: { ...process.env, PATH: root, GITHUB_STEP_SUMMARY: summary } });
+    const result = spawnSync(process.execPath, [resolve('scripts/security-audit.mjs'), report], { encoding: 'utf8', env: { ...process.env, PATH: root, GITHUB_STEP_SUMMARY: summary } });
     assert.equal(result.status, 1);
     for (const output of [result.stdout, result.stderr, readFileSync(report, 'utf8'), readFileSync(summary, 'utf8')]) assert.ok(!output.includes('untrusted diagnostic marker'));
     assert.deepEqual(JSON.parse(readFileSync(report, 'utf8')), { scanFailed: true });
     writeFileSync(executable, `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(cargo()))});\n`, { mode: 0o755 });
-    const success = spawnSync(process.execPath, [resolve('scripts/security-audit.mjs'), 'cargo', report], { encoding: 'utf8', env: { ...process.env, PATH: root, GITHUB_STEP_SUMMARY: summary } });
+    const success = spawnSync(process.execPath, [resolve('scripts/security-audit.mjs'), report], { encoding: 'utf8', env: { ...process.env, PATH: root, GITHUB_STEP_SUMMARY: summary } });
     assert.equal(success.status, 0);
     assert.deepEqual(JSON.parse(readFileSync(report, 'utf8')), cargo());
   } finally { rmSync(root, { recursive: true }); }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Non-interactive Minisign archive signer compatible with Tauri updater & install-safety.py."""
+"""Non-interactive Minisign signer whose Base64 .sig both the App updater and install-safety.py read."""
 
 from __future__ import annotations
 

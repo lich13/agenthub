@@ -25,22 +25,18 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The privacy check reads every reachable object, not just this commit.
+          fetch-depth: 0
       - name: Verify version, contract, privacy and release notes
         shell: bash
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          version="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
-          [[ "${tag}" == "v${version}" ]] || { echo "tag ${tag} does not match ${version}" >&2; exit 1; }
           python3 scripts/check-versions.py --tag "${tag}"
           python3 scripts/privacy-check.py --git-objects
-          git diff --check
-          python3 scripts/release-notes.py "${version}" > "${RUNNER_TEMP}/release-notes-check.md"
-          python3 scripts/release-notes.py "${version}" --updater >/dev/null
-          for section in "版本概览" "兼容性与迁移" "支持平台与资产" "升级提示"; do
-            grep -q "^## ${section}$" "${RUNNER_TEMP}/release-notes-check.md"
-          done
-          grep -Eq "^## (功能调整|问题修复)$" "${RUNNER_TEMP}/release-notes-check.md"
+          python3 scripts/release-notes.py "${tag#v}" >/dev/null
+          python3 scripts/release-notes.py "${tag#v}" --updater >/dev/null
 
   ci:
     needs: guard

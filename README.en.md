@@ -66,6 +66,7 @@ Bark notifications follow a unified `Provider｜Status｜Thread Title` format (`
   - **Antigravity**: Manages the `"agenthub"` namespaced `Stop` hook in `~/.gemini/config/hooks.json` (returning `{"decision":"allow"}` immediately without blocking the IDE) for sub-second turn-end delivery deduplicated with every-round Language Server polling;
   - **Pi**: Manages the extension `~/.pi/agent/extensions/agenthub-status.ts` (fixed content and path; installable and removable from Probe on both local and remote Linux machines), which registers running state and unresolved question/authorization dialogs. Completion and failure bind to pi's final-idle event `agent_settled`, so an intermediate end before an automatic retry is not treated as terminal. On local and remote machines alike, the extension wakes one scan of that session on that event and when a dialog opens; pi processes running an outdated extension or not yet `/reload`ed are discovered by polling, so a dialog opened and closed between two polls is not notified; a dialog shown in a new session before its first message is sent is not notified either;
   - **DeepSeek Harness**: Monitors native `session.lock` and `.zstd`/v4 JSONL incremental streams plus `turn/end` settlement directly without external hook files.
+- **Completions Wait for Background Commands**: When a turn ends while the session still has background commands running, its completion notification is held. It is sent once after every command has finished; a new turn or a new user message replaces it with that turn's own notification; it is held for at most 4 hours after the turn ended. Failures, reply requests and authorization requests are sent as usual. Pi and Grok Bot are not covered.
 - **Transport Safety & Bounded Retries**: Bark accepts only HTTPS endpoints or HTTP loopback addresses; transient network failures retry with bounded backoff, preserving queued items and unconfirmed chunks across upgrades and restarts. Initial enablement or re-enablement establishes a fresh baseline without replaying historical events.
 - **Encrypted Payloads & Deduplication Retention**: Pending notification bodies are encrypted at rest and scrubbed upon terminal delivery, while retention pruning preserves deduplication identities needed by active cursors.
 
@@ -106,21 +107,12 @@ MACOSX_DEPLOYMENT_TARGET=12.0 cargo build -p agenthub-ffi --target aarch64-apple
 swift build --package-path macos -c debug
 swift build --package-path macos -c release -Xswiftc -O -Xswiftc -whole-module-optimization
 AGENTHUB_RENDER_TESTS=1 swift test --package-path macos
-node scripts/check-wire-types.mjs
-node --test scripts/test-wire-types.mjs
-node scripts/check-parity-vectors.mjs
 bash scripts/test-install-script.sh
-python3 scripts/check-versions.py
-python3 scripts/check-workspaces.py
-python3 scripts/test-install-safety.py
-python3 scripts/test-install-signatures.py
-python3 scripts/test-privacy-check.py
-python3 scripts/test-check-versions.py
-python3 scripts/test-check-workspaces.py
-node --test scripts/test-security-audit.mjs
 python3 scripts/privacy-check.py --git-objects
 git diff --check
 ```
+
+`test-install-script.sh` needs `shellcheck`, `minisign` and Node. It runs every contract, parity-vector, version, dependency, install-safety, signature, write-path and privacy script test under `scripts/`; run a single script directly when investigating a failure.
 
 All unit, integration, and offscreen view-rendering tests run inside isolated temporary sandboxes (`TempDir`) and never touch real user sessions on the host. GitHub Actions CI covers Linux backend & contract checks, Cargo advisory audits, and macOS Swift 6 builds and offscreen render suites.
 
@@ -131,4 +123,4 @@ All unit, integration, and offscreen view-rendering tests run inside isolated te
 - [DESIGN.md](DESIGN.md): Three-tier surface, component, and interaction design specification.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Module boundaries, cache budgets, and wire contract.
 - [docs/cloud-deploy-runbook.md](docs/cloud-deploy-runbook.md): Linux SSH service deployment, upgrade, and rollback runbook.
-- [docs/progress/MASTER.md](docs/progress/MASTER.md): Maintainer release history and verification records.
+- [docs/progress/MASTER.md](docs/progress/MASTER.md): Current status, latest release and pending acceptance.

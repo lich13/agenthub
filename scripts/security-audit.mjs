@@ -31,8 +31,7 @@ export function baseScore(vector) {
   return Math.ceil(Math.round(score * 100000) / 10000) / 10;
 }
 
-export function assessReport(kind, report, status) {
-  if (kind !== 'cargo') throw new Error('Unsupported audit kind');
+export function assessReport(report, status) {
   requireReport([0, 1].includes(status) && report && typeof report === 'object' && !report.error);
   const result = { blocking: [], notices: [], maintenance: 0 };
   const v = report.vulnerabilities;
@@ -57,19 +56,18 @@ export function assessReport(kind, report, status) {
   return result;
 }
 
-export function runAudit(kind, output, lockfile) {
-  if (kind !== 'cargo') throw new Error('Unsupported audit kind');
+export function runAudit(output, lockfile) {
   const scan = spawnSync('cargo', ['audit', '--json', '--file', lockfile], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 300000 });
   try {
     requireReport(!scan.error && !scan.signal);
     const report = JSON.parse(scan.stdout);
-    const result = assessReport(kind, report, scan.status);
+    const result = assessReport(report, scan.status);
     writeFileSync(output, scan.stdout);
     const maintenance = Object.entries(report.warnings).flatMap(([category, items]) => items.map((item) => {
       const id = item.advisory?.id;
       return /^RUSTSEC-\d{4}-\d+$/.test(id ?? '') && ['unmaintained', 'unsound', 'notice'].includes(category) ? `${id}: ${category}` : 'Maintenance warning (see JSON artifact)';
     }));
-    const summary = `Security audit (${kind}): ${result.blocking.length} blocking, ${result.notices.length} low/medium, ${result.maintenance} maintenance warnings.\n${[...result.blocking, ...result.notices, ...maintenance].map((x) => `- ${x}\n`).join('')}`;
+    const summary = `Security audit (cargo): ${result.blocking.length} blocking, ${result.notices.length} low/medium, ${result.maintenance} maintenance warnings.\n${[...result.blocking, ...result.notices, ...maintenance].map((x) => `- ${x}\n`).join('')}`;
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
     console.log(summary.trim());
     return result.blocking.length > 0 ? 1 : 0;
@@ -84,7 +82,7 @@ export function runAudit(kind, output, lockfile) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [kind, output, lockfile = 'Cargo.lock'] = process.argv.slice(2);
-  if (kind !== 'cargo' || !output) throw new Error('Usage: security-audit.mjs cargo output.json [Cargo.lock]');
-  process.exitCode = runAudit(kind, output, lockfile);
+  const [output, lockfile = 'Cargo.lock'] = process.argv.slice(2);
+  if (!output) throw new Error('Usage: security-audit.mjs output.json [Cargo.lock]');
+  process.exitCode = runAudit(output, lockfile);
 }

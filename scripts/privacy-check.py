@@ -49,7 +49,7 @@ def allowed_host(host):
     return host in PUBLIC_HOSTS or any(host == suffix or host.endswith("." + suffix) for suffix in EXAMPLE_HOSTS)
 
 
-def problems(data, private_values, scan_endpoint_literals=True):
+def problems(data, private_values):
     native_binary = data[:4] in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe")
     text = data.decode("utf-8", errors="replace").replace(r"\.", ".")
     found = set()
@@ -76,7 +76,7 @@ def problems(data, private_values, scan_endpoint_literals=True):
             continue
         if host != "users.noreply.github.com" and not any(host == h or host.endswith("." + h) for h in EXAMPLE_HOSTS):
             found.add("private_email")
-    for match in (() if native_binary or not scan_endpoint_literals else RULES["url"].finditer(text)):
+    for match in (() if native_binary else RULES["url"].finditer(text)):
         host = match.group(1)
         try:
             if ipaddress.ip_address(host).is_loopback:
@@ -117,10 +117,10 @@ def scan():
     failures = []
     count = 0
 
-    def check(label, data, scan_endpoint_literals=True):
+    def check(label, data):
         nonlocal count
         count += 1
-        for rule in problems(data, private, scan_endpoint_literals):
+        for rule in problems(data, private):
             failures.append({"source": label, "rule": rule})
 
     names = set(git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").decode().split("\0"))
@@ -155,10 +155,9 @@ def scan():
                 size = int(parts[2])
                 data = batch_out[nl + 1 : nl + 1 + size]
                 pos = nl + 1 + size + 1
-                if kind == "blob":
+                if kind in ("blob", "commit", "tag"):
                     check("git:" + oid, data)
-                elif kind in ("commit", "tag"):
-                    check("git:" + oid, data)
+                if kind in ("commit", "tag"):
                     for email in re.findall(rb"^(?:author|committer|tagger) .* <([^>]+)>", data, re.M):
                         if not email.endswith(b"@users.noreply.github.com") and email != b"noreply@github.com":
                             failures.append({"source": "git:" + oid, "rule": "commit_identity"})
@@ -167,12 +166,7 @@ def scan():
             raise ValueError("invalid payload directory")
         for path in sorted(directory.resolve().rglob("*")):
             if path.is_file() and not path.is_symlink():
-                generated_frontend = path.suffix.lower() in {".js", ".css"}
-                check(
-                    "payload:" + str(path.relative_to(directory.resolve())),
-                    path.read_bytes(),
-                    scan_endpoint_literals=not generated_frontend,
-                )
+                check("payload:" + str(path.relative_to(directory.resolve())), path.read_bytes())
     print(json.dumps({"checked": count, "failures": failures}, ensure_ascii=False))
     return bool(failures)
 

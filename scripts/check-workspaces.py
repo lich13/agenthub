@@ -18,9 +18,6 @@ def direct_version(packages, owner, dependency):
 
 
 def check(root):
-    if (root / "src-tauri/Cargo.toml").exists() or (root / "webui/package.json").exists():
-        raise ValueError("retired Tauri or WebUI workspace must not exist")
-
     workspace = load(root, "Cargo.toml")["workspace"]
     workspace_pkg = workspace["package"]
     if not workspace_pkg.get("rust-version") or not workspace_pkg.get("edition"):

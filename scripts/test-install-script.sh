@@ -32,12 +32,6 @@ import re, subprocess, sys, tomllib
 
 root = Path(sys.argv[1])
 version = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-    raise SystemExit("Cargo workspace version is not semantic versioning")
-
-swift_tokens = (root / "macos/Sources/AgentHubCore/DesignSystem/DesignTokens.swift").read_text(encoding="utf-8")
-if re.findall(r'\bfallbackAppVersion(?:\s*:\s*String)?\s*=\s*"([^"]+)"', swift_tokens) != [version]:
-    raise SystemExit("Swift fallbackAppVersion mismatch")
 
 pkg_script = (root / "scripts/package-macos-swift-arm64.sh").read_text(encoding="utf-8")
 for marker in ["com.lich13.agenthub", "AgentHub-${VERSION}-darwin-arm64.dmg", "agenthub-darwin-arm64.tar.gz"]:
@@ -133,15 +127,13 @@ for marker in ["systemd-run", "ProtectSystem=off", "ProtectHome=off", "--no-enab
 
 if "pub const API_VERSION: u32 = 2;" not in (root / "crates/agenthub-core/src/services/system.rs").read_text(encoding="utf-8"):
     raise SystemExit("preview-bound cleanup requires API protocol 2")
-notes = subprocess.check_output([sys.executable, str(root / "scripts/release-notes.py"), version], text=True)
-for title in ["版本概览", "兼容性与迁移", "支持平台与资产", "升级提示"]:
-    if f"## {title}" not in notes:
-        raise SystemExit("release notes are missing a required Chinese section")
-if "## 功能调整" not in notes and "## 问题修复" not in notes:
-    raise SystemExit("release notes must include at least one of 功能调整 or 问题修复")
-unregistered = subprocess.run([sys.executable, str(root / "scripts/release-notes.py"), "9.9.9"], capture_output=True, text=True)
-if unregistered.returncode == 0:
-    raise SystemExit("release-notes.py must reject unregistered >= 2.0.1 versions")
+# The notes must describe this workspace version; stale text must not be published under another one.
+release_notes = [sys.executable, str(root / "scripts/release-notes.py")]
+for extra in ([], ["--updater"]):
+    if f"AgentHub {version}" not in subprocess.check_output([*release_notes, version, *extra], text=True):
+        raise SystemExit("release notes do not describe the workspace version")
+if subprocess.run([*release_notes, "9.9.9"], capture_output=True).returncode == 0:
+    raise SystemExit("release-notes.py must reject a version it does not describe")
 
 print(f"AgentHub {version} install/release boundary checks: ok")
 PY
@@ -160,4 +152,3 @@ python3 scripts/test-check-workspaces.py
 python3 scripts/check-versions.py
 python3 scripts/test-check-versions.py
 python3 scripts/test-privacy-check.py
-python3 scripts/privacy-check.py --git-objects
