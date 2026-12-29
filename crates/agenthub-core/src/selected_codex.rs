@@ -2,6 +2,7 @@
 use crate::codex::{
     rollout_file, rollout_has_confirmed_inactive_state, rollout_has_running_signal, CodexPaths,
 };
+use crate::file_stamp::FileStamp;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -270,7 +271,7 @@ fn snapshot_from_inventory(
             "线程文件超出原生会话目录"
         );
         let actual = ensure_safe_path_with_canonical_root(&paths.home, &canonical_home, file)?;
-
+        let stamp = FileStamp::of_nofollow(file).context("线程目标不是普通文件")?;
         ensure!(
             session_header_id(file)?.as_deref() == Some(id),
             "线程文件身份与选中 ID 不一致"
@@ -297,42 +298,21 @@ fn snapshot_from_inventory(
                 .is_none_or(|owners| owners.iter().all(|owner| owner.as_deref() == Some(id))),
             "文件仍被其他线程索引引用"
         );
-        let metadata = fs::metadata(file)?;
-        ensure!(metadata.is_file(), "线程目标不是普通文件");
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             ensure!(
-                metadata.nlink() == 1,
+                fs::symlink_metadata(file)?.nlink() == 1,
                 "线程文件有其他硬链接，暂不能归档或恢复"
             );
-            digest.update(metadata.ino().to_le_bytes());
-            digest.update(metadata.dev().to_le_bytes());
-            digest.update(metadata.ctime().to_le_bytes());
-            digest.update(metadata.ctime_nsec().to_le_bytes());
         }
-        digest.update(file.as_os_str().as_encoded_bytes());
-        let hash = content_hash(file)?;
-        let after = fs::metadata(file)?;
         ensure!(
-            metadata.len() == after.len() && metadata.modified()? == after.modified()?,
+            FileStamp::of_nofollow(file) == Some(stamp),
             "线程文件在扫描期间变化，请重新扫描"
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(
-                (
-                    metadata.dev(),
-                    metadata.ino(),
-                    metadata.ctime(),
-                    metadata.ctime_nsec()
-                ) == (after.dev(), after.ino(), after.ctime(), after.ctime_nsec()),
-                "线程文件在扫描期间变化，请重新扫描"
-            );
-        }
-        digest.update(hash);
-        bytes += metadata.len();
+        digest.update(file.as_os_str().as_encoded_bytes());
+        digest.update(format!("{stamp:?}"));
+        bytes += stamp.len;
     }
     Ok(SelectedCodexPreview {
         id: id.to_string(),
@@ -449,20 +429,6 @@ pub fn execute_archives(
             Ok(())
         })
         .collect()
-}
-
-fn content_hash(path: &Path) -> Result<Vec<u8>> {
-    let mut reader = fs::File::open(path)?;
-    let mut buffer = [0; 65536];
-    let mut digest = Sha256::new();
-    loop {
-        let n = reader.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        digest.update(&buffer[..n]);
-    }
-    Ok(digest.finalize().to_vec())
 }
 
 fn session_header_id(path: &Path) -> Result<Option<String>> {
