@@ -1811,223 +1811,85 @@ async fn passive_reply_needed_plan_dedupe_key_changes_with_plan_hash_and_no_ttl_
 }
 
 #[tokio::test]
-async fn passive_reply_needed_plan_does_not_resend_after_ttl_expires() {
-    let (mut config, _identity) =
-        notification_accuracy_tests::test_notification_config(&["thread-plan-ttl"]);
-    config.probe.notifications.enabled = true;
-    config.probe.notifications.notify_reply_needed = true;
-    config.probe.notifications.server_url = "http://127.0.0.1:9".to_string();
-    let dir = temp_test_dir("agenthub-plan-ttl-marker-single");
-    fs::create_dir_all(&dir).unwrap();
-    let db = PanelDb::open_with_secret_box(
-        dir.join("panel.sqlite"),
-        agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-    )
-    .unwrap();
-    db.set_secret_setting_bytes("probe_bark_device_key", b"super-secret-device")
-        .unwrap();
-    let body = agenthub_core::codex::extract_proposed_plan_text(
-        "<proposed_plan>\n# 旧计划\n- 等待确认\n</proposed_plan>",
-    )
-    .unwrap();
-    let make_event = || {
-        build_probe_event(
-            &config,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-plan-ttl"),
-                Some("turn-plan-ttl"),
-                Some("thread-plan-ttl"),
-                None,
-                Some(&body),
-                "reply-needed",
-            )
-            .with_thread_title(Some("旧计划 TTL 线程"))
-            .with_body_source(Some("proposed_plan"))
-            .with_passive_scan_source(),
-        )
-    };
-
-    let first = record_probe_event_with_bark(&|| Ok(config.clone()), &db, make_event())
-        .await
-        .unwrap();
-    Connection::open(db.path())
-        .unwrap()
-        .execute("DELETE FROM probe_dedupe", [])
-        .unwrap();
-    let after_ttl = record_probe_event_with_bark(&|| Ok(config.clone()), &db, make_event())
-        .await
-        .unwrap();
-
-    assert!(first.0.recorded);
-    assert_eq!(after_ttl.1.reason.as_deref(), Some("sent_marker"));
-    assert!(!after_ttl.0.recorded);
-    assert!(!after_ttl.1.sent);
-    assert_eq!(db.list_probe_events(10).unwrap().len(), 1);
-    fs::remove_dir_all(&dir).unwrap();
-}
-
-#[tokio::test]
-async fn passive_request_user_input_event_does_not_resend_after_ttl_expires() {
-    let (mut config, _identity) =
-        notification_accuracy_tests::test_notification_config(&["thread-question-ttl"]);
-    config.probe.notifications.enabled = true;
-    config.probe.notifications.notify_reply_needed = true;
-    config.probe.notifications.server_url = "http://127.0.0.1:9".to_string();
-    let dir = temp_test_dir("agenthub-input-ttl-marker");
-    fs::create_dir_all(&dir).unwrap();
-    let db = PanelDb::open_with_secret_box(
-        dir.join("panel.sqlite"),
-        agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-    )
-    .unwrap();
-    db.set_secret_setting_bytes("probe_bark_device_key", b"super-secret-device")
-        .unwrap();
-    let body = "等待用户选择：Plan Mode 已请求用户选择后继续。\n\nCall ID：call-question\nTurn ID：turn-question\n时间：2026-06-16 12:00:00 北京时间\n状态说明：这一轮正在等待用户选择，不是异常停止。\n\n待选择内容：\n问题 1：Continue?\n选项 1：继续";
-    let make_event = || {
-        build_probe_event(
-            &config,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-question-ttl"),
-                Some("turn-question"),
-                Some("thread-question-ttl"),
-                None,
-                Some(body),
-                "reply-needed",
-            )
-            .with_thread_title(Some("问题 TTL 线程"))
-            .with_body_source(Some("request_user_input"))
-            .with_passive_scan_source(),
-        )
-    };
-
-    let first = record_probe_event_with_bark(&|| Ok(config.clone()), &db, make_event())
-        .await
-        .unwrap();
-    Connection::open(db.path())
-        .unwrap()
-        .execute("DELETE FROM probe_dedupe", [])
-        .unwrap();
-    let after_ttl = record_probe_event_with_bark(&|| Ok(config.clone()), &db, make_event())
-        .await
-        .unwrap();
-
-    assert!(first.0.recorded);
-    assert_eq!(after_ttl.1.reason.as_deref(), Some("sent_marker"));
-    assert!(!after_ttl.0.recorded);
-    assert!(!after_ttl.1.sent);
-    assert_eq!(db.list_probe_events(10).unwrap().len(), 1);
-    fs::remove_dir_all(&dir).unwrap();
-}
-
-#[tokio::test]
-async fn pre_tool_use_request_user_input_event_does_not_resend_after_ttl_expires() {
-    let (mut config, _identity) =
-        notification_accuracy_tests::test_notification_config(&["thread-pre-tool-question"]);
-    config.probe.notifications.enabled = true;
-    config.probe.notifications.notify_reply_needed = true;
-    config.probe.notifications.server_url = "http://127.0.0.1:9".to_string();
-    let dir = temp_test_dir("agenthub-pre-tool-use-input-marker");
-    fs::create_dir_all(&dir).unwrap();
-    let db = PanelDb::open_with_secret_box(
-        dir.join("panel.sqlite"),
-        agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-    )
-    .unwrap();
-    db.set_secret_setting_bytes("probe_bark_device_key", b"super-secret-device")
-        .unwrap();
-    let body = "问题 1：Continue?\n选项 1：继续\n选项 2：停止";
-    let make_event = || {
-        build_probe_event(
-            &config,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-pre-tool-question"),
-                Some("turn-pre-tool-question"),
-                Some("thread-pre-tool-question"),
-                None,
-                Some(body),
-                "reply-needed",
-            )
-            .with_thread_title(Some("PreToolUse 问题"))
-            .with_body_source(Some("request_user_input"))
-            .with_pre_tool_use_scan_source()
-            .with_call_id(Some("call-pre-tool-question")),
-        )
-    };
-
-    let first = record_probe_event_with_bark(&|| Ok(config.clone()), &db, make_event())
-        .await
-        .unwrap();
-    Connection::open(db.path())
-        .unwrap()
-        .execute("DELETE FROM probe_dedupe", [])
-        .unwrap();
-    let after_ttl = record_probe_event_with_bark(&|| Ok(config.clone()), &db, make_event())
-        .await
-        .unwrap();
-
-    assert!(first.0.recorded);
-    assert_eq!(after_ttl.1.reason.as_deref(), Some("sent_marker"));
-    assert!(!after_ttl.0.recorded);
-    assert!(!after_ttl.1.sent);
-    assert_eq!(db.list_probe_events(10).unwrap().len(), 1);
-    fs::remove_dir_all(&dir).unwrap();
-}
-
-#[tokio::test]
-async fn passive_request_user_input_marker_ignores_scan_time_changes() {
-    let (mut config, _identity) =
-        notification_accuracy_tests::test_notification_config(&["thread-question-time"]);
-    config.probe.notifications.enabled = true;
-    config.probe.notifications.notify_reply_needed = true;
-    config.probe.notifications.server_url = "http://127.0.0.1:9".to_string();
-    let db = PanelDb::open_with_secret_box(
-        ":memory:",
-        agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-    )
-    .unwrap();
-    db.set_secret_setting_bytes("probe_bark_device_key", b"super-secret-device")
-        .unwrap();
-    let make_body = |time: &str| {
+async fn an_unanswered_action_is_recorded_once_after_its_claim_expires() {
+    let question = |time: &str| {
         format!(
-            "等待用户选择：Plan Mode 已请求用户选择后继续。\n\nCall ID：call-question\nTurn ID：turn-question\n时间：{time}\n状态说明：这一轮正在等待用户选择，不是异常停止。\n\n待选择内容：\n问题 1：Continue?\n选项 1：继续"
+            "等待用户选择：Plan Mode 已请求用户选择后继续。\n\nCall ID：call-question\nTurn ID：turn-a\n时间：{time}\n状态说明：这一轮正在等待用户选择，不是异常停止。\n\n待选择内容：\n问题 1：Continue?\n选项 1：继续"
         )
     };
-    let make_event = |body: String| {
-        build_probe_event(
-            &config,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-question-time"),
-                Some("turn-question"),
-                Some("thread-question-time"),
+    let plan = "# 旧计划\n- 等待确认".to_string();
+    let hook_question = "问题 1：Continue?\n选项 1：继续\n选项 2：停止".to_string();
+    for (name, source, from_hook, bodies) in [
+        ("plan", "proposed_plan", false, [plan.clone(), plan]),
+        (
+            "question scanned at another time",
+            "request_user_input",
+            false,
+            [
+                question("2026-06-16 12:00:00 北京时间"),
+                question("2026-06-16 12:05:00 北京时间"),
+            ],
+        ),
+        (
+            "question from the hook",
+            "request_user_input",
+            true,
+            [hook_question.clone(), hook_question],
+        ),
+    ] {
+        let (mut config, _identity) =
+            notification_accuracy_tests::test_notification_config(&["thread-a"]);
+        config.probe.notifications.enabled = true;
+        config.probe.notifications.notify_reply_needed = true;
+        config.probe.notifications.server_url = "http://127.0.0.1:9".to_string();
+        let dir = temp_test_dir("agenthub-action-marker");
+        fs::create_dir_all(&dir).unwrap();
+        let db = PanelDb::open_with_secret_box(
+            dir.join("panel.sqlite"),
+            agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        db.set_secret_setting_bytes("probe_bark_device_key", b"super-secret-device")
+            .unwrap();
+        let mut results = Vec::new();
+        for body in &bodies {
+            let input = ProbeEventInput::hook_stop_with_context(
+                Some("thread-a"),
+                Some("turn-a"),
+                Some("thread-a"),
                 None,
-                Some(&body),
+                Some(body),
                 "reply-needed",
             )
-            .with_thread_title(Some("问题时间线程"))
-            .with_body_source(Some("request_user_input"))
-            .with_passive_scan_source(),
-        )
-    };
-
-    let first = record_probe_event_with_bark(
-        &|| Ok(config.clone()),
-        &db,
-        make_event(make_body("2026-06-16 12:00:00 北京时间")),
-    )
-    .await
-    .unwrap();
-    let second = record_probe_event_with_bark(
-        &|| Ok(config.clone()),
-        &db,
-        make_event(make_body("2026-06-16 12:05:00 北京时间")),
-    )
-    .await
-    .unwrap();
-
-    assert!(first.0.recorded);
-    assert_eq!(second.1.reason.as_deref(), Some("sent_marker"));
-    assert!(!second.0.recorded);
-    assert_eq!(db.list_probe_events(10).unwrap().len(), 1);
+            .with_body_source(Some(source));
+            let input = if from_hook {
+                input
+                    .with_pre_tool_use_scan_source()
+                    .with_call_id(Some("call-question"))
+            } else {
+                input.with_passive_scan_source()
+            };
+            let event = build_probe_event(&config, input);
+            results.push(
+                record_probe_event_with_bark(&|| Ok(config.clone()), &db, event)
+                    .await
+                    .unwrap(),
+            );
+            Connection::open(db.path())
+                .unwrap()
+                .execute("DELETE FROM probe_dedupe", [])
+                .unwrap();
+        }
+        assert!(results[0].0.recorded, "{name}");
+        assert!(!results[1].0.recorded && !results[1].1.sent, "{name}");
+        assert_eq!(
+            results[1].1.reason.as_deref(),
+            Some("sent_marker"),
+            "{name}"
+        );
+        assert_eq!(db.list_probe_events(10).unwrap().len(), 1, "{name}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2271,30 +2133,57 @@ async fn passive_reply_needed_plan_dedupe_key_includes_thread_turn_item_and_plan
 }
 
 #[test]
-fn passive_reply_needed_body_suppresses_plan_after_tool_output_assistant_or_turn_completed() {
-    for (name, tail) in [
+fn passive_reply_needed_body_suppresses_a_plan_the_thread_moved_past() {
+    let plan = "<proposed_plan>\n# 旧计划\n- 等待确认\n</proposed_plan>";
+    // Without a latest message the plan can only come from the rollout itself.
+    for (name, active_turn, latest_message, tail) in [
         (
             "tool-output",
+            Some("turn-plan"),
+            Some(plan),
             vec![
                 json!({"type":"response_item","turn_id":"turn-plan","payload":{"type":"function_call_output","call_id":"call-plan","output":"完成选择"}}),
             ],
         ),
         (
             "assistant-progress",
+            Some("turn-plan"),
+            Some(plan),
             vec![
                 json!({"type":"response_item","turn_id":"turn-work","payload":{"type":"message","role":"assistant","content":[{"text":"继续执行计划。"}]}}),
             ],
         ),
         (
             "turn-completed",
+            Some("turn-plan"),
+            Some(plan),
             vec![json!({"type":"turn_completed","turn_id":"turn-plan"})],
+        ),
+        (
+            "later-completion",
+            None,
+            None,
+            vec![
+                json!({"type":"response_item","turn_id":"turn-plan","payload":{"type":"message","role":"user","content":[{"text":"继续"}]}}),
+                json!({"type":"response_item","turn_id":"turn-work","payload":{"type":"message","role":"assistant","content":[{"text":"执行完成。"}]}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-work","last_agent_message":"执行完成。"}}),
+            ],
+        ),
+        (
+            "completion-without-body",
+            Some("turn-plan"),
+            None,
+            vec![
+                json!({"type":"response_item","turn_id":"turn-plan","payload":{"type":"message","role":"user","content":[{"text":"继续"}]}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-plan","last_agent_message":null}}),
+            ],
         ),
     ] {
         let dir = temp_test_dir(&format!("agenthub-plan-suppressed-{name}"));
         fs::create_dir_all(&dir).unwrap();
         let rollout = dir.join("rollout.jsonl");
         let mut lines = vec![
-            json!({"type":"response_item","turn_id":"turn-plan","item_id":"item-plan","payload":{"type":"message","role":"assistant","content":[{"text":"<proposed_plan>\n# 旧计划\n- 等待确认\n</proposed_plan>"}]}}),
+            json!({"type":"response_item","turn_id":"turn-plan","item_id":"item-plan","payload":{"type":"message","role":"assistant","content":[{"text":plan}]}}),
         ];
         lines.extend(tail);
         fs::write(
@@ -2315,14 +2204,12 @@ fn passive_reply_needed_body_suppresses_plan_after_tool_output_assistant_or_turn
             updated_at: None,
             archived_at: None,
             message_count: 2,
-            latest_message: Some(
-                "<proposed_plan>\n# 旧计划\n- 等待确认\n</proposed_plan>".to_string(),
-            ),
+            latest_message: latest_message.map(str::to_string),
             cwd: None,
             workspace_root: None,
             model: None,
             rollout_path: Some(rollout),
-            active_turn_id: Some("turn-plan".to_string()),
+            active_turn_id: active_turn.map(str::to_string),
             active_job_id: None,
             pending_elicitation: None,
             last_event_kind: None,
@@ -2336,100 +2223,6 @@ fn passive_reply_needed_body_suppresses_plan_after_tool_output_assistant_or_turn
         assert_eq!(source, None, "{name}");
         fs::remove_dir_all(&dir).unwrap();
     }
-}
-
-#[test]
-fn passive_reply_needed_fallback_suppresses_old_plan_after_later_completion() {
-    let dir = temp_test_dir("agenthub-fallback-old-plan-completed");
-    fs::create_dir_all(&dir).unwrap();
-    let rollout = dir.join("rollout.jsonl");
-    fs::write(
-        &rollout,
-        [
-            json!({"type":"response_item","turn_id":"turn-plan","item_id":"item-plan","payload":{"type":"message","role":"assistant","content":[{"text":"<proposed_plan>\n# 旧 fallback 计划\n- 等待确认\n</proposed_plan>"}]}}).to_string(),
-            json!({"type":"response_item","turn_id":"turn-plan","payload":{"type":"message","role":"user","content":[{"text":"继续"}]}}).to_string(),
-            json!({"type":"response_item","turn_id":"turn-work","payload":{"type":"message","role":"assistant","content":[{"text":"执行完成。"}]}}).to_string(),
-            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-work","last_agent_message":"执行完成。"}}).to_string(),
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-    let thread = agenthub_core::codex::ThreadSummary {
-        activity_updated_at: None,
-        storage_size: None,
-        id: "thread-fallback-old-plan".to_string(),
-        title: "fallback 旧计划线程".to_string(),
-        status: agenthub_core::codex::ThreadStatus::ReplyNeeded,
-        updated_at: None,
-        archived_at: None,
-        message_count: 4,
-        latest_message: None,
-        cwd: None,
-        workspace_root: None,
-        model: None,
-        rollout_path: Some(rollout),
-        active_turn_id: None,
-        active_job_id: None,
-        pending_elicitation: None,
-        last_event_kind: Some("task_complete".to_string()),
-    };
-
-    let plan = probe_service::probe_passive_thread_notification_plan(&thread, "reply-needed");
-    let body = plan.body;
-    let source = plan.body_source;
-
-    assert_eq!(body, None);
-    assert_eq!(source, None);
-    fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn passive_reply_needed_fallback_suppresses_old_plan_when_completion_has_no_body() {
-    let dir = temp_test_dir("agenthub-fallback-old-plan-empty-complete");
-    fs::create_dir_all(&dir).unwrap();
-    let rollout = dir.join("rollout.jsonl");
-    fs::write(
-        &rollout,
-        [
-            json!({"type":"response_item","turn_id":"turn-plan","item_id":"item-plan","payload":{"type":"message","role":"assistant","content":[{"text":"<proposed_plan>\n# 旧 fallback 计划\n- 等待确认\n</proposed_plan>"}]}}).to_string(),
-            json!({"type":"response_item","turn_id":"turn-plan","payload":{"type":"message","role":"user","content":[{"text":"继续"}]}}).to_string(),
-            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-plan","last_agent_message":null}}).to_string(),
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-    assert_eq!(
-        agenthub_core::codex::rollout_completion_last_agent_message(&rollout, Some("turn-plan"),)
-            .unwrap(),
-        None
-    );
-    let thread = agenthub_core::codex::ThreadSummary {
-        activity_updated_at: None,
-        storage_size: None,
-        id: "thread-fallback-empty-complete".to_string(),
-        title: "fallback 空完成线程".to_string(),
-        status: agenthub_core::codex::ThreadStatus::ReplyNeeded,
-        updated_at: None,
-        archived_at: None,
-        message_count: 3,
-        latest_message: None,
-        cwd: None,
-        workspace_root: None,
-        model: None,
-        rollout_path: Some(rollout),
-        active_turn_id: Some("turn-plan".to_string()),
-        active_job_id: None,
-        pending_elicitation: None,
-        last_event_kind: Some("task_complete".to_string()),
-    };
-
-    let plan = probe_service::probe_passive_thread_notification_plan(&thread, "reply-needed");
-    let body = plan.body;
-    let source = plan.body_source;
-
-    assert_eq!(body, None);
-    assert_eq!(source, None);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
