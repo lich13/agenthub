@@ -377,8 +377,12 @@ enum ProbeFormatting {
         if bool("sent") == true || status == "sent" {
             return ("Bark 已受理", .success)
         }
+        let reason = str("reason") ?? event.reason ?? ""
         if bool("skipped") == true || status == "skipped" {
-            return ("已跳过", .muted)
+            return (reason == "superseded_by_new_turn" ? "已由新回合替代" : "已跳过", .muted)
+        }
+        if status == "held" {
+            return ("等待后台命令", .muted)
         }
         if status == "waiting_retry" {
             if let nextMs = int("next_retry_ms"), nextMs > 0 {
@@ -394,7 +398,6 @@ enum ProbeFormatting {
             return ("重试中", .warning)
         }
 
-        let reason = str("reason") ?? event.reason ?? ""
         let isUnknown = status == "unknown" || ((status == nil || status?.isEmpty == true) && unknownReasons.contains(reason))
         let base = isUnknown ? "结果未确认" : "发送失败"
         if let cat = safeBarkCategories[reason] {

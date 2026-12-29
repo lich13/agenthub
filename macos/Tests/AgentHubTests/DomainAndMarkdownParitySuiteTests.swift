@@ -545,6 +545,28 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
 
     // MARK: - 13. contractRegistry.test.ts (6 cases)
 
+    // MARK: - Bark delivery labels
+
+    func testBarkBadgeSeparatesHeldAndSupersededFromFailures() {
+        func badge(_ bark: [String: JSONValue]?, status: String? = nil) -> (label: String, tone: StatusChipTone) {
+            ProbeFormatting.barkBadge(ProbeEventItem(
+                id: "1", kind: "completion", barkStatus: status, payload: bark.map { ["bark": .object($0)] }
+            ))
+        }
+        let held = badge([
+            "status": .string("held"), "sent": .bool(false), "skipped": .bool(false), "reason": .string("background_work_running"),
+        ])
+        for item in [held, badge(nil, status: "held")] {
+            XCTAssertEqual(item.label, "等待后台命令")
+            XCTAssertEqual(item.tone, .muted)
+        }
+        for (reason, label) in [("superseded_by_new_turn", "已由新回合替代"), ("background_hold_expired", "已跳过")] {
+            let skipped = badge(["status": .string("skipped"), "skipped": .bool(true), "reason": .string(reason)])
+            XCTAssertEqual(skipped.label, label)
+            XCTAssertEqual(skipped.tone, .muted)
+        }
+    }
+
     func testPorted_contractRegistry() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
