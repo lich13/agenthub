@@ -10,7 +10,6 @@ pub(crate) const CODEX_SCAN_CACHE_BYTES: u64 = 8 * MIB;
 pub(crate) const CODEX_SCAN_ENTRIES: usize = 2000;
 pub(crate) const CODEX_INDEX_CACHE_BYTES: u64 = 16 * MIB;
 pub(crate) const CODEX_THREAD_ROWS_CACHE_BYTES: u64 = 4 * MIB;
-pub(crate) const SUBAGENT_LIFECYCLE_CACHE_BYTES: u64 = 4 * MIB;
 pub(crate) const SUBAGENT_CACHE_BYTES: u64 = MIB;
 pub(crate) const CLAUDE_DETAIL_CACHE_BYTES: u64 = 160 * MIB;
 pub(crate) const CLAUDE_FILE_BYTES: u64 = 512 * MIB;

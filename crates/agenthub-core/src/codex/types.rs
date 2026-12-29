@@ -67,7 +67,6 @@ pub struct ThreadDetail {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub subagent_updates: std::collections::BTreeMap<String, super::subagents::SubagentActivity>,
     pub summary: ThreadSummary,
-    pub messages: Vec<CodexMessage>,
     pub blocks: Vec<MessageBlock>,
     pub raw_event_count: usize,
     pub total_blocks: usize,
@@ -75,7 +74,7 @@ pub struct ThreadDetail {
     pub before_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct CodexMessage {
     pub role: String,
     pub kind: String,

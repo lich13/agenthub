@@ -153,16 +153,16 @@ pub(in crate::codex) fn merge_creation_events(blocks: &mut Vec<std::sync::Arc<Me
     });
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct CreationNames {
     names: Vec<(Option<String>, Option<String>, String)>,
 }
 
 impl CreationNames {
-    pub(super) fn from_blocks(blocks: &[MessageBlock]) -> Self {
+    pub(super) fn from_blocks<'a>(blocks: impl IntoIterator<Item = &'a MessageBlock>) -> Self {
         Self {
             names: blocks
-                .iter()
+                .into_iter()
                 .filter_map(|block| {
                     let agent = block.subagent.as_ref()?;
                     if agent.name == "子智能体" {
@@ -202,89 +202,4 @@ impl CreationNames {
             .collect();
         (matches.len() == 1).then(|| *matches.iter().next().expect("single name"))
     }
-}
-
-#[derive(Default)]
-struct CreationState {
-    names: CreationNames,
-    pending: HashMap<String, String>,
-    stopped: bool,
-}
-static CREATION_CACHE: crate::jsonl_cache::JsonlCache<CreationState> =
-    crate::jsonl_cache::JsonlCache::new(crate::resource_limits::SUBAGENT_LIFECYCLE_CACHE_BYTES);
-
-pub(super) fn evict_idle(max_idle: std::time::Duration) {
-    CREATION_CACHE.evict_idle(max_idle);
-}
-
-fn consume_creation(state: &mut CreationState, line: &[u8]) -> Result<()> {
-    state.stopped |= line.len() > 20 * 1024 * 1024;
-    if state.stopped {
-        return Ok(());
-    }
-    let Ok(value) = serde_json::from_slice::<Value>(line) else {
-        return Ok(());
-    };
-    let names = &mut state.names;
-    let pending = &mut state.pending;
-    let payload = value.get("payload").unwrap_or(&value);
-    match payload.get("type").and_then(Value::as_str) {
-        Some("function_call" | "custom_tool_call") => {
-            if let Some(agent) =
-                field(payload, &["name"]).and_then(|name| creation_activity(&name, payload))
-            {
-                if let Some(call) = field(payload, &["call_id"]) {
-                    ensure!(pending.len() < MAX_RECORDS, "子智能体创建记录过多");
-                    pending.insert(call, agent.name);
-                }
-            }
-        }
-        Some("function_call_output" | "custom_tool_call_output") => {
-            if let Some(name) = field(payload, &["call_id"]).and_then(|call| pending.remove(&call))
-            {
-                let raw = payload.get("output").unwrap_or(&Value::Null);
-                let parsed = raw
-                    .as_str()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                let output = parsed.as_ref().unwrap_or(raw);
-                ensure!(names.names.len() < MAX_RECORDS, "子智能体创建记录过多");
-                names.names.push((
-                    field(output, &["agent_id", "thread_id", "id"]),
-                    field(output, &["task_name", "agent_path"]),
-                    name,
-                ));
-            }
-        }
-        _ => {}
-    }
-
-    Ok(())
-}
-
-pub(super) fn creation_names(path: &Path) -> Result<CreationNames> {
-    crate::codex::rollout_file::read_cached(
-        &CREATION_CACHE,
-        path,
-        false,
-        |state, line, _, _| consume_creation(state, line),
-        |state, _| Ok(state.names.clone()),
-        |state| {
-            state
-                .names
-                .names
-                .iter()
-                .map(|(id, path, name)| {
-                    (id.as_ref().map_or(0, String::len)
-                        + path.as_ref().map_or(0, String::len)
-                        + name.len()
-                        + 128) as u64
-                })
-                .sum::<u64>()
-                + state
-                    .pending
-                    .iter()
-                    .map(|(id, name)| (id.len() + name.len() + 128) as u64)
-                    .sum::<u64>()
-        },
-    )
 }

@@ -260,6 +260,12 @@ fn validate_key(key: &str) -> Result<()> {
 }
 
 fn validate_rollout(paths: &CodexPaths, record: &AgentRecord) -> Result<PathBuf> {
+    let path = locate_rollout(paths, record)?;
+    verify_rollout_identity(&path, record)?;
+    Ok(path)
+}
+
+fn locate_rollout(paths: &CodexPaths, record: &AgentRecord) -> Result<PathBuf> {
     let home = fs::canonicalize(&paths.home).context("会话根目录不可用")?;
     let rollout = super::resolve_existing_rollout_path_with_home(
         paths,
@@ -282,7 +288,11 @@ fn validate_rollout(paths: &CodexPaths, record: &AgentRecord) -> Result<PathBuf>
         component = component.parent().context("子智能体路径无法验证")?;
     }
     ensure!(path.is_file(), "子智能体记录不是文件");
-    let file = super::rollout_file::open_reader(&path)?;
+    Ok(path)
+}
+
+fn verify_rollout_identity(path: &Path, record: &AgentRecord) -> Result<()> {
+    let file = super::rollout_file::open_reader(path)?;
     let mut reader = BufReader::new(file.take(512 * 1024));
     let mut line = String::new();
     while reader.read_line(&mut line)? > 0 {
@@ -308,7 +318,7 @@ fn validate_rollout(paths: &CodexPaths, record: &AgentRecord) -> Result<PathBuf>
                         "子智能体父线程身份冲突"
                     );
                 }
-                return Ok(path);
+                return Ok(());
             }
         }
         line.clear();
@@ -361,12 +371,12 @@ impl Default for NativeState {
     }
 }
 static NATIVE_CACHE: crate::jsonl_cache::JsonlCache<NativeState> =
-    crate::jsonl_cache::JsonlCache::new(crate::resource_limits::SUBAGENT_CACHE_BYTES);
+    crate::jsonl_cache::JsonlCache::new(crate::resource_limits::SUBAGENT_CACHE_BYTES)
+        .with_entry_limit(crate::resource_limits::CODEX_SCAN_ENTRIES);
 
 pub(super) fn evict_idle(max_idle: std::time::Duration) {
     GRAPH_CACHE.evict_idle(max_idle);
     NATIVE_CACHE.evict_idle(max_idle);
-    lifecycle::evict_idle(max_idle);
 }
 
 fn consume_native(state: &mut NativeState, line: &[u8]) -> Result<()> {
@@ -471,22 +481,26 @@ fn capture_rollout_prefix_guard(
     Ok((before, anchor))
 }
 
-fn verify_rollout_unchanged_or_appended(
-    before_path: &Path,
+/// Whether the file still holds what was read since `before` was taken, perhaps with more
+/// appended. The identity was read after `before`, so only a changed file needs it again.
+fn rollout_still_verified(
+    paths: &CodexPaths,
+    record: &AgentRecord,
+    path: &Path,
     before: &crate::file_stamp::FileStamp,
     before_anchor: Option<[u8; 32]>,
-    after_path: &Path,
 ) -> Result<bool> {
     if before.modified.is_none() {
         return Ok(false);
     }
-    let after =
-        crate::file_stamp::FileStamp::of_followed(after_path).context("子智能体文件不可读")?;
-    if before == &after {
+    if crate::file_stamp::FileStamp::of_followed(path).as_ref() == Some(before) {
         return Ok(true);
     }
+    let after_path = &validate_rollout(paths, record)?;
+    let after =
+        crate::file_stamp::FileStamp::of_followed(after_path).context("子智能体文件不可读")?;
     if !super::rollout_file::is_compressed(after_path)
-        && after_path == before_path
+        && after_path == path
         && after.same_inode(before)
         && after.len > before.len
     {
@@ -590,12 +604,12 @@ fn record_activity(
     agent.name = display_name(task, record);
     let verified = (|| -> Result<SubagentStatus> {
         ensure!(record.parents.len() == 1, "子智能体父线程关联不明确");
-        let path = validate_rollout(paths, record)?;
+        let path = locate_rollout(paths, record)?;
         let (before, before_anchor) = capture_rollout_prefix_guard(&path)?;
+        verify_rollout_identity(&path, record)?;
         let status = native_status(&path)?;
-        let after_path = validate_rollout(paths, record)?;
         ensure!(
-            verify_rollout_unchanged_or_appended(&path, &before, before_anchor, &after_path)?,
+            rollout_still_verified(paths, record, &path, &before, before_anchor)?,
             "子智能体身份或内容已变化"
         );
         Ok(status)
@@ -769,28 +783,40 @@ fn enrich_subagent_blocks_with_graph(
     detail.blocks.retain(|block| visible.contains(&block.id));
 }
 
-fn verified_detail(
+/// Page only after checking the full parent chain against the current machine.
+pub fn read_subagent_detail(
     paths: &CodexPaths,
     request: &SubagentDetailRequest,
-    paged: bool,
 ) -> Result<SubagentDetailResponse> {
+    if let Some(cursor) = &request.before {
+        ensure!(
+            super::rollout_events::valid_history_cursor(cursor),
+            "无效的历史游标"
+        );
+    }
     let state_db = paths.state_db();
-    let graph_stamp_before = crate::file_stamp::FileStamp::sqlite_pair(&state_db);
+    let graph_stamp_before = crate::file_stamp::FileStamp::sqlite_read_pair(&state_db);
     let graph = read_graph(paths)?;
     validate_relation(paths, &graph, &request.root_thread_id, &request.agent_id)?;
     let record = graph.get(&request.agent_id).context("子智能体记录不存在")?;
-    let path = validate_rollout(paths, record)?;
+    let path = locate_rollout(paths, record)?;
+    let (before, before_anchor) =
+        capture_rollout_prefix_guard(&path).context("子智能体记录不可读，请重试")?;
+    verify_rollout_identity(&path, record)?;
     let status = native_status(&path)?;
     let parent = record.parents.iter().next().expect("verified parent");
     let names = graph
         .get(parent)
         .and_then(|parent| validate_rollout(paths, parent).ok())
-        .and_then(|path| lifecycle::creation_names(&path).ok())
+        .and_then(|path| {
+            super::rollout_events::with_history_blocks(&path, |blocks| {
+                lifecycle::CreationNames::from_blocks(blocks.iter().map(|block| &**block))
+            })
+            .ok()
+        })
         .unwrap_or_default();
     let mut current_agent = activity(record, status, None);
     current_agent.name = display_name(names.for_record(record), record);
-    let (before, before_anchor) =
-        capture_rollout_prefix_guard(&path).context("子智能体记录不可读，请重试")?;
     let summary = ThreadSummary {
         activity_updated_at: None,
         storage_size: None,
@@ -820,17 +846,16 @@ fn verified_detail(
     let mut detail = super::rollout_events::thread_detail_page_from_summary(
         summary,
         false,
-        paged.then(|| request.limit.unwrap_or(120).clamp(1, 500)),
+        Some(request.limit.unwrap_or(120).clamp(1, 500)),
         request.before.as_deref(),
         None,
     )?;
-    let after_path = validate_rollout(paths, record)?;
     ensure!(
-        verify_rollout_unchanged_or_appended(&path, &before, before_anchor, &after_path)
+        rollout_still_verified(paths, record, &path, &before, before_anchor)
             .context("子智能体记录不可读，请重试")?,
         "子智能体记录已变化，请重试"
     );
-    let graph_stamp_after = crate::file_stamp::FileStamp::sqlite_pair(&state_db);
+    let graph_stamp_after = crate::file_stamp::FileStamp::sqlite_read_pair(&state_db);
     let reloaded_graph;
     let current_graph: &HashMap<String, AgentRecord> =
         if graph_stamp_before.is_some() && graph_stamp_before == graph_stamp_after {
@@ -866,20 +891,6 @@ fn verified_detail(
     })
 }
 
-/// Page only after checking the full parent chain against the current machine.
-pub fn read_subagent_detail(
-    paths: &CodexPaths,
-    request: &SubagentDetailRequest,
-) -> Result<SubagentDetailResponse> {
-    if let Some(cursor) = &request.before {
-        ensure!(
-            super::rollout_events::valid_history_cursor(cursor),
-            "无效的历史游标"
-        );
-    }
-    verified_detail(paths, request, true)
-}
-
 /// Attachment identity is resolved from the verified native message, never a caller path.
 pub(crate) fn read_attachment(
     paths: &CodexPaths,
@@ -889,15 +900,14 @@ pub(crate) fn read_attachment(
         .root_thread_id
         .as_ref()
         .context("缺少主线程上下文")?;
-    let response = verified_detail(
+    let response = read_subagent_detail(
         paths,
         &SubagentDetailRequest {
             root_thread_id: root.clone(),
             agent_id: request.session_key.clone(),
-            limit: None,
-            before: None,
+            limit: Some(1),
+            before: Some(format!("j:{}", request.message_id)),
         },
-        false,
     )?;
     let message = response
         .detail

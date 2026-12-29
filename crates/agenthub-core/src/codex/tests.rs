@@ -1099,7 +1099,6 @@ fn internal_roles_and_reasoning_protocol_blocks_are_filtered() {
     ]);
 
     assert_eq!(detail.blocks.len(), 2);
-    assert_eq!(detail.messages.len(), 2);
     assert_eq!(detail.blocks[0].text.as_deref(), Some("visible user"));
     assert_eq!(detail.blocks[1].text.as_deref(), Some("visible assistant"));
 }
@@ -2654,7 +2653,6 @@ fn thread_detail_page_returns_latest_window_with_cursor() {
     assert_eq!(window.total_blocks, 6);
     assert!(window.has_more_blocks);
     assert_eq!(window.before_cursor.as_deref(), Some("b:4"));
-    assert!(window.messages.is_empty());
     assert_eq!(window.blocks.len(), 2);
     assert_eq!(window.blocks[0].text.as_deref(), Some("message-4"));
     assert_eq!(window.blocks[1].text.as_deref(), Some("message-5"));
@@ -2685,7 +2683,6 @@ fn thread_detail_page_returns_empty_at_start_cursor() {
     assert_eq!(window.total_blocks, 3);
     assert!(!window.has_more_blocks);
     assert_eq!(window.before_cursor, None);
-    assert!(window.messages.is_empty());
     assert!(window.blocks.is_empty());
 }
 
@@ -4097,163 +4094,17 @@ fn writer_lock_and_codex_worker_classification_handle_truncated_comm_and_managed
 }
 
 #[test]
-fn full_detail_legacy_messages_and_tail_forward_cursor_stay_snapshot_consistent_without_panic() {
-    let home = std::env::temp_dir().join(format!(
-        "agenthub-codex-snapshot-consistency-{}",
-        uuid::Uuid::new_v4()
-    ));
-    let id = "44444444-4444-4444-8444-444444444444";
-    let sessions_dir = home.join("sessions");
-    fs::create_dir_all(&sessions_dir).unwrap();
-    let rollout = sessions_dir.join(format!("rollout-2026-11-28T00-00-00-{id}.jsonl"));
-    let initial_lines = [
-        format!(
-            r#"{{"timestamp":"2026-11-28T00:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/workspace/example.invalid","source":"cli"}}}}"#
-        ),
-        r#"{"timestamp":"2026-11-28T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user","id":"u-1","content":[{"type":"input_text","text":"First prompt"}]}}"#.to_owned(),
-        r#"{"timestamp":"2026-11-28T00:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","id":"a-1","content":[{"type":"output_text","text":"First answer"}]}}"#.to_owned(),
-    ];
-    fs::write(&rollout, initial_lines.join("\n") + "\n").unwrap();
-
-    let summary = super::ThreadSummary {
-        activity_updated_at: None,
-        storage_size: None,
-        id: id.to_owned(),
-        title: "Snapshot Consistency".to_owned(),
-        status: ThreadStatus::Recent,
-        updated_at: Some("2026-11-28T00:00:02Z".to_owned()),
-        archived_at: None,
-        message_count: 2,
-        latest_message: Some("First answer".to_owned()),
-        cwd: Some("/workspace/example.invalid".to_owned()),
-        workspace_root: None,
-        model: None,
-        rollout_path: Some(rollout.clone()),
-        active_turn_id: None,
-        active_job_id: None,
-        pending_elicitation: None,
-        last_event_kind: None,
-    };
-
-    // (a) Concurrent append right before `messages` is loaded on `limit: None` must obey snapshot end offset.
-    super::rollout_events::set_test_before_legacy_messages_hook(|path| {
-        use std::io::Write;
-        let mut f = fs::OpenOptions::new().append(true).open(path).unwrap();
-        writeln!(
-            f,
-            r#"{{"timestamp":"2026-11-28T00:00:03Z","type":"response_item","payload":{{"type":"message","role":"user","id":"u-2","content":[{{"type":"input_text","text":"Appended mid-read"}}]}}}}"#
-        )
-        .unwrap();
-    });
-    let detail_during_append =
-        super::thread_detail_page_from_summary(summary.clone(), false, None, None, None).unwrap();
-    assert_eq!(detail_during_append.blocks.len(), 2);
-    assert_eq!(
-        detail_during_append.messages.len(),
-        2,
-        "legacy messages must stop at DetailState snapshot offset without including concurrent append"
-    );
-
-    // Subsequent read sees all 3 messages and 3 blocks together.
-    let detail_after_append =
-        super::thread_detail_page_from_summary(summary.clone(), false, None, None, None).unwrap();
-    assert_eq!(detail_after_append.blocks.len(), 3);
-    assert_eq!(detail_after_append.messages.len(), 3);
-
-    // (b) Forward cursor `n:<last_block_id>` must return empty tail page without panicking.
-    let last_block_id = detail_after_append.blocks.last().unwrap().id.clone();
-    let tail_page = super::thread_detail_page_from_summary(
-        summary.clone(),
-        false,
-        Some(50),
-        Some(&format!("n:{last_block_id}")),
-        None,
-    )
-    .unwrap();
-    assert!(tail_page.blocks.is_empty());
-    assert!(!tail_page.has_more_blocks);
-    assert_eq!(tail_page.before_cursor, None);
-    assert_eq!(tail_page.after_cursor, None);
-
-    // (c) Concurrent atomic replacement right before `messages` load retries from the new inode cleanly.
-    let id_copy = id.to_owned();
-    super::rollout_events::set_test_before_legacy_messages_hook(move |path| {
-        let tmp = path.with_extension("replaced.tmp");
-        let replaced_lines = [
-            format!(
-                r#"{{"timestamp":"2026-11-28T00:01:00Z","type":"session_meta","payload":{{"id":"{id_copy}","cwd":"/workspace/example.invalid","source":"cli"}}}}"#
-            ),
-            r#"{"timestamp":"2026-11-28T00:01:01Z","type":"response_item","payload":{"type":"message","role":"user","id":"u-replaced","content":[{"type":"input_text","text":"Replaced file prompt"}]}}"#.to_owned(),
-        ];
-        fs::write(&tmp, replaced_lines.join("\n") + "\n").unwrap();
-        fs::rename(&tmp, path).unwrap();
-    });
-    let detail_after_replace =
-        super::thread_detail_page_from_summary(summary, false, None, None, None).unwrap();
-    assert_eq!(detail_after_replace.blocks.len(), 1);
-    assert_eq!(detail_after_replace.messages.len(), 1);
-    assert_eq!(
-        detail_after_replace.messages[0].text,
-        "Replaced file prompt"
-    );
-
-    // (d) Compressed `.jsonl.zst` atomic replacement mid-read retries cleanly without mixing snapshots.
-    let zst_id = "55555555-5555-4555-8555-555555555555";
-    let zst_rollout = sessions_dir.join(format!("rollout-2026-11-28T00-02-00-{zst_id}.jsonl.zst"));
-    let write_zst = |dest: &Path, lines: &[String]| {
-        let payload = lines.join("\n") + "\n";
-        let encoded = zstd::stream::encode_all(payload.as_bytes(), 1).unwrap();
-        fs::write(dest, encoded).unwrap();
-    };
-    write_zst(
-        &zst_rollout,
-        &[
-            format!(
-                r#"{{"timestamp":"2026-11-28T00:02:00Z","type":"session_meta","payload":{{"id":"{zst_id}","cwd":"/workspace/example.invalid","source":"cli"}}}}"#
-            ),
-            r#"{"timestamp":"2026-11-28T00:02:01Z","type":"response_item","payload":{"type":"message","role":"user","id":"z-u1","content":[{"type":"input_text","text":"Initial zst prompt"}]}}"#.to_owned(),
-            r#"{"timestamp":"2026-11-28T00:02:02Z","type":"response_item","payload":{"type":"message","role":"assistant","id":"z-a1","content":[{"type":"output_text","text":"Initial zst reply"}]}}"#.to_owned(),
-        ],
-    );
-    let zst_summary = super::ThreadSummary {
-        activity_updated_at: None,
-        storage_size: None,
-        id: zst_id.to_owned(),
-        title: "Compressed Snapshot Consistency".to_owned(),
-        status: ThreadStatus::Recent,
-        updated_at: Some("2026-11-28T00:02:02Z".to_owned()),
-        archived_at: None,
-        message_count: 2,
-        latest_message: Some("Initial zst reply".to_owned()),
-        cwd: Some("/workspace/example.invalid".to_owned()),
-        workspace_root: None,
-        model: None,
-        rollout_path: Some(zst_rollout.clone()),
-        active_turn_id: None,
-        active_job_id: None,
-        pending_elicitation: None,
-        last_event_kind: None,
-    };
-    super::rollout_events::set_test_before_legacy_messages_hook(move |path| {
-        let tmp = path.with_extension("zst.tmp");
-        let replaced = [
-            format!(
-                r#"{{"timestamp":"2026-11-28T00:03:00Z","type":"session_meta","payload":{{"id":"{zst_id}","cwd":"/workspace/example.invalid","source":"cli"}}}}"#
-            ),
-            r#"{"timestamp":"2026-11-28T00:03:01Z","type":"response_item","payload":{"type":"message","role":"user","id":"z-u2","content":[{"type":"input_text","text":"Replaced zst prompt"}]}}"#.to_owned(),
-        ];
-        let payload = replaced.join("\n") + "\n";
-        let encoded = zstd::stream::encode_all(payload.as_bytes(), 1).unwrap();
-        fs::write(&tmp, encoded).unwrap();
-        fs::rename(&tmp, path).unwrap();
-    });
-    let zst_detail =
-        super::thread_detail_page_from_summary(zst_summary, false, None, None, None).unwrap();
-    assert_eq!(zst_detail.blocks.len(), 1);
-    assert_eq!(zst_detail.messages.len(), 1);
-    assert_eq!(zst_detail.messages[0].text, "Replaced zst prompt");
-
-    let _ = fs::remove_dir_all(home);
+fn a_forward_cursor_at_the_last_block_returns_an_empty_page() {
+    let fixture = ThreadDetailPageFixture::new(&[
+        json!({"type":"response_item","payload":{"type":"message","role":"user","id":"u-1","content":[{"type":"input_text","text":"First prompt"}]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","id":"a-1","content":[{"type":"output_text","text":"First answer"}]}}),
+    ]);
+    let last = fixture.read(false, None, None).blocks.pop().unwrap().id;
+    let tail = fixture.read(false, Some(50), Some(&format!("n:{last}")));
+    assert!(tail.blocks.is_empty());
+    assert!(!tail.has_more_blocks);
+    assert_eq!(tail.before_cursor, None);
+    assert_eq!(tail.after_cursor, None);
 }
 
 #[cfg(unix)]

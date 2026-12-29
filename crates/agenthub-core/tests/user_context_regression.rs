@@ -489,18 +489,12 @@ fn public_codex_reader_keeps_context_only_blocks_and_summarizes_clean_user_text(
         .as_ref()
         .is_some_and(|message| !message.context_blocks.is_empty()));
 
-    let user_summaries = detail
-        .messages
-        .iter()
-        .filter(|message| message.role == "user")
-        .collect::<Vec<_>>();
-    assert_eq!(user_summaries.len(), 1);
-    assert_eq!(user_summaries[0].text, user_body);
     assert!(detail
-        .messages
+        .blocks
         .iter()
-        .all(|message| !message.text.contains("<environment_context>")
-            && !message.text.contains("<permissions instructions>")));
+        .filter_map(|block| block.text.as_deref())
+        .all(|text| !text.contains("<environment_context>")
+            && !text.contains("<permissions instructions>")));
     assert_eq!(detail.summary.title, "Synthetic context fixture");
 }
 
