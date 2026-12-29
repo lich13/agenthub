@@ -966,141 +966,132 @@ pub(super) fn read_offline_transcript_events(
         }
     }
 
-    // Secondary offline fallback: extract step_payload fields 19 (user_input), 20 (planner_response), 24 (error_message)
-    let conv_db = paths.conversations_dir().join(format!("{id}.db"));
-    if conv_db.is_file() {
-        if let Ok(conn) = Connection::open_with_flags(
-            &conv_db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT idx, step_type, step_payload FROM steps ORDER BY idx ASC")
-            {
-                if let Ok(rows) = stmt.query_map([], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                    ))
-                }) {
-                    enum DecodedDbStep {
-                        User(i64, String),
-                        Planner(i64, Option<String>, Option<String>),
-                        Error(i64, String),
-                    }
+    read_offline_db_events(&paths.conversations_dir().join(format!("{id}.db")))
+}
 
-                    let decoded_steps: Vec<DecodedDbStep> = rows
-                        .flatten()
-                        .filter_map(|(idx, step_type, blob)| match step_type {
-                            14 => super::annotations::extract_db_user_input_text(&blob)
-                                .filter(|s| !s.trim().is_empty())
-                                .map(|cleaned| DecodedDbStep::User(idx, cleaned)),
-                            15 => {
-                                let (reply, thinking) =
-                                    super::annotations::extract_db_planner_texts(&blob);
-                                Some(DecodedDbStep::Planner(idx, reply, thinking))
-                            }
-                            17 => super::annotations::extract_db_error_text(&blob)
-                                .filter(|s| !s.trim().is_empty())
-                                .map(|err| DecodedDbStep::Error(idx, err)),
-                            _ => None,
-                        })
-                        .collect();
+/// The fallback when no transcript is left: user input, replies and errors as
+/// the database records them. A database that cannot be read right now is an
+/// error, never an empty history.
+fn read_offline_db_events(db_path: &Path) -> Result<Vec<ProviderHistoryEvent>> {
+    enum DecodedDbStep {
+        User(i64, String),
+        Planner(i64, Option<String>, Option<String>),
+        Error(i64, String),
+    }
 
-                    let mut has_later_planner = vec![false; decoded_steps.len()];
-                    let mut seen_planner_in_turn = false;
-                    for (pos, step) in decoded_steps.iter().enumerate().rev() {
-                        match step {
-                            DecodedDbStep::User(_, _) => seen_planner_in_turn = false,
-                            DecodedDbStep::Planner(_, _, _) => {
-                                has_later_planner[pos] = seen_planner_in_turn;
-                                seen_planner_in_turn = true;
-                            }
-                            DecodedDbStep::Error(_, _) => {}
-                        }
-                    }
-
-                    let mut events = Vec::new();
-                    let mut turn_seq = 0usize;
-                    for (pos, step) in decoded_steps.into_iter().enumerate() {
-                        match step {
-                            DecodedDbStep::User(idx, cleaned) => {
-                                turn_seq = turn_seq.saturating_add(1);
-                                let event_id = format!("db-{idx}-user");
-                                let user_msg = crate::user_message::parse_literal_user_message(
-                                    &event_id,
-                                    &Value::String(cleaned),
-                                );
-                                let mut ev = make_history_event(
-                                    event_id,
-                                    None,
-                                    "user_message",
-                                    "user",
-                                    Some(user_msg.text.clone()),
-                                    Some(format!("turn-{turn_seq}")),
-                                    Some("completed"),
-                                );
-                                ev.user_message = Some(user_msg);
-                                events.push(ev);
-                            }
-                            DecodedDbStep::Planner(idx, reply, thinking) => {
-                                let turn_id = (turn_seq > 0).then(|| format!("turn-{turn_seq}"));
-                                if let Some(thinking_text) =
-                                    thinking.filter(|s| !s.trim().is_empty())
-                                {
-                                    events.push(make_history_event(
-                                        format!("db-{idx}-thinking"),
-                                        None,
-                                        "thinking",
-                                        "assistant",
-                                        Some(thinking_text),
-                                        turn_id.clone(),
-                                        Some("completed"),
-                                    ));
-                                }
-                                if let Some(reply_text) = reply.filter(|s| !s.trim().is_empty()) {
-                                    let is_intermediate = has_later_planner[pos];
-                                    events.push(make_history_event(
-                                        if is_intermediate {
-                                            format!("db-{idx}-commentary")
-                                        } else {
-                                            format!("db-{idx}-assistant")
-                                        },
-                                        None,
-                                        if is_intermediate {
-                                            "thinking"
-                                        } else {
-                                            "assistant_message"
-                                        },
-                                        "assistant",
-                                        Some(reply_text),
-                                        turn_id,
-                                        Some("completed"),
-                                    ));
-                                }
-                            }
-                            DecodedDbStep::Error(idx, err_text) => {
-                                events.push(make_tool_event(
-                                    format!("db-{idx}-error"),
-                                    None,
-                                    "tool_call",
-                                    "error_message",
-                                    None,
-                                    (turn_seq > 0).then(|| format!("turn-{turn_seq}")),
-                                    Some("failed"),
-                                    None,
-                                    Some(err_text),
-                                ));
-                            }
-                        }
-                    }
-                    return Ok(events);
-                }
+    let Some(conn) = open_conv_sqlite_readonly(db_path)? else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare(
+        "SELECT idx, step_type, step_payload FROM steps
+         WHERE step_type IN (14, 15, 17) AND step_payload IS NOT NULL ORDER BY idx ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut decoded_steps = Vec::new();
+    while let Some(row) = rows.next()? {
+        let idx: i64 = row.get(0)?;
+        let step_type: i64 = row.get(1)?;
+        let blob: Vec<u8> = row.get(2)?;
+        decoded_steps.extend(match step_type {
+            14 => super::annotations::extract_db_user_input_text(&blob)
+                .filter(|s| !s.trim().is_empty())
+                .map(|cleaned| DecodedDbStep::User(idx, cleaned)),
+            15 => {
+                let (reply, thinking) = super::annotations::extract_db_planner_texts(&blob);
+                Some(DecodedDbStep::Planner(idx, reply, thinking))
             }
+            _ => super::annotations::extract_db_error_text(&blob)
+                .filter(|s| !s.trim().is_empty())
+                .map(|err| DecodedDbStep::Error(idx, err)),
+        });
+    }
+
+    let mut has_later_planner = vec![false; decoded_steps.len()];
+    let mut seen_planner_in_turn = false;
+    for (pos, step) in decoded_steps.iter().enumerate().rev() {
+        match step {
+            DecodedDbStep::User(_, _) => seen_planner_in_turn = false,
+            DecodedDbStep::Planner(_, _, _) => {
+                has_later_planner[pos] = seen_planner_in_turn;
+                seen_planner_in_turn = true;
+            }
+            DecodedDbStep::Error(_, _) => {}
         }
     }
 
-    Ok(Vec::new())
+    let mut events = Vec::new();
+    let mut turn_seq = 0usize;
+    for (pos, step) in decoded_steps.into_iter().enumerate() {
+        match step {
+            DecodedDbStep::User(idx, cleaned) => {
+                turn_seq = turn_seq.saturating_add(1);
+                let event_id = format!("db-{idx}-user");
+                let user_msg = crate::user_message::parse_literal_user_message(
+                    &event_id,
+                    &Value::String(cleaned),
+                );
+                let mut ev = make_history_event(
+                    event_id,
+                    None,
+                    "user_message",
+                    "user",
+                    Some(user_msg.text.clone()),
+                    Some(format!("turn-{turn_seq}")),
+                    Some("completed"),
+                );
+                ev.user_message = Some(user_msg);
+                events.push(ev);
+            }
+            DecodedDbStep::Planner(idx, reply, thinking) => {
+                let turn_id = (turn_seq > 0).then(|| format!("turn-{turn_seq}"));
+                if let Some(thinking_text) = thinking.filter(|s| !s.trim().is_empty()) {
+                    events.push(make_history_event(
+                        format!("db-{idx}-thinking"),
+                        None,
+                        "thinking",
+                        "assistant",
+                        Some(thinking_text),
+                        turn_id.clone(),
+                        Some("completed"),
+                    ));
+                }
+                if let Some(reply_text) = reply.filter(|s| !s.trim().is_empty()) {
+                    let is_intermediate = has_later_planner[pos];
+                    events.push(make_history_event(
+                        if is_intermediate {
+                            format!("db-{idx}-commentary")
+                        } else {
+                            format!("db-{idx}-assistant")
+                        },
+                        None,
+                        if is_intermediate {
+                            "thinking"
+                        } else {
+                            "assistant_message"
+                        },
+                        "assistant",
+                        Some(reply_text),
+                        turn_id,
+                        Some("completed"),
+                    ));
+                }
+            }
+            DecodedDbStep::Error(idx, err_text) => {
+                events.push(make_tool_event(
+                    format!("db-{idx}-error"),
+                    None,
+                    "tool_call",
+                    "error_message",
+                    None,
+                    (turn_seq > 0).then(|| format!("turn-{turn_seq}")),
+                    Some("failed"),
+                    None,
+                    Some(err_text),
+                ));
+            }
+        }
+    }
+    Ok(events)
 }
 
 pub fn load_all_events(

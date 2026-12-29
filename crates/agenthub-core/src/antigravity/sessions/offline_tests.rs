@@ -295,3 +295,46 @@ fn a_descendant_shared_by_two_branches_still_reports_its_running_state() {
     store.transcript(GRANDCHILD, &running);
     assert_eq!(store.status(PARENT), "running");
 }
+
+/// Protobuf length-delimited field.
+fn field(number: u32, payload: &[u8]) -> Vec<u8> {
+    let varint = |mut value: usize, out: &mut Vec<u8>| loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        out.push(if value == 0 { byte } else { byte | 0x80 });
+        if value == 0 {
+            break;
+        }
+    };
+    let mut out = Vec::new();
+    varint((number << 3 | 2) as usize, &mut out);
+    varint(payload.len(), &mut out);
+    out.extend(payload);
+    out
+}
+
+#[test]
+fn a_locked_database_fails_the_read_instead_of_leaving_an_empty_history_behind() {
+    let store = Store::new();
+    let conn = store.db(PARENT, None, PARENT);
+    for (idx, step_type, payload) in [
+        (0, 14, Some(field(19, &field(2, b"question")))),
+        (1, 15, Some(field(20, &field(1, b"answer")))),
+        (2, 101, None),
+    ] {
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?1, ?2, 3, ?3)",
+            params![idx, step_type, payload],
+        )
+        .unwrap();
+    }
+    let db = store.paths.conversations_dir().join(format!("{PARENT}.db"));
+    let stamp = FileStamp::sqlite_read_pair(&db);
+    conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert!(load_all_events(&store.paths, PARENT).is_err());
+    conn.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(FileStamp::sqlite_read_pair(&db), stamp);
+    let events = load_all_events(&store.paths, PARENT).unwrap();
+    let texts: Vec<_> = events.iter().filter_map(|ev| ev.text.as_deref()).collect();
+    assert_eq!(texts, ["question", "answer"]);
+}
