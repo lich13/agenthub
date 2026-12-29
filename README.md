@@ -68,6 +68,7 @@ Bark 通知统一采用 `Provider｜状态｜线程标题` 格式（状态涵盖
   - **Antigravity**：管理 `~/.gemini/config/hooks.json` 中 `"agenthub"` 命名空间的 `Stop` Hook（立即返回 `{"decision":"allow"}` 不阻塞 IDE），实现回合结束瞬间实时推送，并与每轮原生 Language Server 轮询共享去重；
   - **Pi**：管理受管扩展 `~/.pi/agent/extensions/agenthub-status.ts`（内容与路径固定，本机与远端 Linux 均可在 Probe 安装／移除），由它登记运行状态与未结束的提问／授权对话框；完成／失败绑定 pi 的最终空闲事件 `agent_settled`，不把自动重试前的中间结束当作终态。本机与远端都在该事件与对话框出现时即时唤醒一次针对该会话的扫描；扩展未更新或未 `/reload` 的 pi 按轮询发现，两次轮询之间开启又关闭的对话框不通知；新会话发出第一条消息前弹出的对话框也不通知；
   - **DeepSeek Harness**：直接通过原生 `session.lock` 与 `.zstd`／v4 JSONL 增量流及 `turn/end` 精确结算，无需外部 Hook 文件即可零侵入实时监测。
+- **后台命令未结束时暂缓完成**：回合结束而会话仍有后台命令在跑时，完成通知先不发送。命令全部结束后补推一次；期间开始新回合或发出新消息，则由新回合推送；自回合结束起最多暂缓 4 小时。失败、需要回复与需要授权照常推送，Pi 与 Grok Bot 不适用。
 - **安全校验与有限重试**：Bark 仅允许 HTTPS 服务或 HTTP 本机回环地址；临时网络故障按既有退避策略有限重试，升级和重启保留已有队列与未确认分段。首次启用或重新启用建立基线，不补发此前历史通知。
 - **正文与去重保留**：待发正文加密保存，终态清除正文副本；保留期清理仍保护当前游标需要的去重身份，避免旧完成事件重新发送。桌面端首次运行生成独立密钥，已有配置或密钥异常会明确报错并保留数据。
 
@@ -110,21 +111,12 @@ MACOSX_DEPLOYMENT_TARGET=12.0 cargo build -p agenthub-ffi --target aarch64-apple
 swift build --package-path macos -c debug
 swift build --package-path macos -c release -Xswiftc -O -Xswiftc -whole-module-optimization
 AGENTHUB_RENDER_TESTS=1 swift test --package-path macos
-node scripts/check-wire-types.mjs
-node --test scripts/test-wire-types.mjs
-node scripts/check-parity-vectors.mjs
 bash scripts/test-install-script.sh
-python3 scripts/check-versions.py
-python3 scripts/check-workspaces.py
-python3 scripts/test-install-safety.py
-python3 scripts/test-install-signatures.py
-python3 scripts/test-privacy-check.py
-python3 scripts/test-check-versions.py
-python3 scripts/test-check-workspaces.py
-node --test scripts/test-security-audit.mjs
 python3 scripts/privacy-check.py --git-objects
 git diff --check
 ```
+
+`test-install-script.sh` 需要 `shellcheck`、`minisign` 与 Node，依次执行 `scripts/` 下全部契约、共享向量、版本、依赖、安装安全、签名、写入路径与隐私脚本测试；排查单项失败时可直接运行其中的脚本。
 
 所有单元、集成与离屏视图渲染测试均在独立的临时沙箱目录（`TempDir`）中运行，绝不读写或删除宿主机真实用户会话。GitHub Actions CI 覆盖 Linux 后端与契约检查、Cargo 安全审计及 macOS Swift 6 编译与离屏渲染回归。
 
@@ -135,4 +127,4 @@ git diff --check
 - [DESIGN.md](DESIGN.md)：三层表面、组件与交互设计规范。
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：模块边界、缓存预算与线协议契约。
 - [docs/cloud-deploy-runbook.md](docs/cloud-deploy-runbook.md)：Linux SSH 服务部署、升级与回滚手册。
-- [docs/progress/MASTER.md](docs/progress/MASTER.md)：维护者版本演进与已验证证据。
+- [docs/progress/MASTER.md](docs/progress/MASTER.md)：当前状态、最近版本与待验收项目。
