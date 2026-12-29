@@ -176,24 +176,6 @@ enum TimelineViewModel {
         }
         return entries
     }
-
-    static func activeUserTimelineId(
-        anchors: [(id: String, top: CGFloat)],
-        viewportTop: CGFloat
-    ) -> String? {
-        guard !anchors.isEmpty else { return nil }
-        var low = 0
-        var high = anchors.count
-        while low < high {
-            let mid = (low + high) / 2
-            if anchors[mid].top <= viewportTop {
-                low = mid + 1
-            } else {
-                high = mid
-            }
-        }
-        return anchors[max(0, low - 1)].id
-    }
 }
 
 // MARK: - Thread Message Store & 120s Optimistic Codex Rename Cache
@@ -208,20 +190,12 @@ struct ThreadMessageSlot: Equatable, Sendable {
     var totalBlocks: Int
     var hasMoreBlocks: Bool
     var beforeCursor: String?
-    var visibleUpdateRevision: Int
-    var bottomFollowRevision: Int
-    var loadingEarlier: Bool
-    var loadError: String?
-    var feedback: String?
     var showAllHistory: Bool
 
     init() {
         self.blocks = []
         self.totalBlocks = 0
         self.hasMoreBlocks = false
-        self.visibleUpdateRevision = 0
-        self.bottomFollowRevision = 0
-        self.loadingEarlier = false
         self.showAllHistory = false
     }
 }
@@ -276,7 +250,6 @@ final class ThreadMessageStore: ObservableObject {
         if var s = slots.value(forKey: threadId), var sum = s.summary {
             sum.title = title
             s.summary = sum
-            s.visibleUpdateRevision += 1
             storeSlot(s, for: threadId)
         }
         revision &+= 1
@@ -326,7 +299,6 @@ final class ThreadMessageStore: ObservableObject {
             Self.mergeBlocks(existing: slot.blocks, incoming: incoming, mode: .appendOrUpdate),
             updates: detail.subagentUpdates
         )
-        let blocksChanged = (merged != slot.blocks)
 
         var nextSummary = detail.summary
         nextSummary.title = effectiveTitle(threadId: threadId, serverTitle: detail.summary.title, now: now)
@@ -354,7 +326,7 @@ final class ThreadMessageStore: ObservableObject {
             nextHasMore = false
         }
 
-        let changed = blocksChanged
+        let changed = merged != slot.blocks
             || slot.timeline != nextTimeline
             || slot.subagents != detail.subagents
             || slot.summary != nextSummary
@@ -371,8 +343,6 @@ final class ThreadMessageStore: ObservableObject {
         slot.totalBlocks = nextTotal
         slot.hasMoreBlocks = nextHasMore
         slot.beforeCursor = nextBefore
-        if changed { slot.visibleUpdateRevision += 1 }
-        if blocksChanged { slot.bottomFollowRevision += 1 }
 
         storeSlot(slot, for: threadId)
         if changed {
@@ -386,17 +356,9 @@ final class ThreadMessageStore: ObservableObject {
         let threadId = page.threadId
         var slot = self.slot(for: threadId)
         if let sh = slot.history, let ph = page.history, sh.epoch != ph.epoch {
-            if slot.loadingEarlier {
-                slot.loadingEarlier = false
-                storeSlot(slot, for: threadId)
-            }
             return slot
         }
         if let expectedCursor, let sb = slot.beforeCursor, sb != expectedCursor {
-            if slot.loadingEarlier {
-                slot.loadingEarlier = false
-                storeSlot(slot, for: threadId)
-            }
             return slot
         }
 
@@ -423,9 +385,6 @@ final class ThreadMessageStore: ObservableObject {
             slot.beforeCursor = resolvedBefore
             slot.hasMoreBlocks = page.hasMoreBlocks
         }
-        slot.loadingEarlier = false
-        slot.loadError = nil
-        if changed { slot.visibleUpdateRevision += 1 }
         storeSlot(slot, for: threadId)
         if changed { revision &+= 1 }
         return slot
@@ -434,7 +393,6 @@ final class ThreadMessageStore: ObservableObject {
     func setHistoryExpanded(threadId: String, expanded: Bool) {
         var slot = self.slot(for: threadId)
         slot.showAllHistory = expanded
-        slot.visibleUpdateRevision += 1
         storeSlot(slot, for: threadId)
         revision &+= 1
     }

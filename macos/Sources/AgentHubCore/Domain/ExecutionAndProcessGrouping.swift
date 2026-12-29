@@ -297,6 +297,12 @@ struct ExecutionCommand: Equatable, Sendable, Identifiable {
         self.instructionFile = instructionFile
         self.sections = sections
     }
+
+    /// Shown in the expanded box; the row height is measured from the same text.
+    var detailText: String {
+        let text = sections.map { $0.label.isEmpty ? $0.text : "\($0.label)\n\($0.text)" }.joined(separator: "\n\n")
+        return text.isEmpty ? "暂无输出" : text
+    }
 }
 
 struct ExecutionGroup: Equatable, Sendable, Identifiable {

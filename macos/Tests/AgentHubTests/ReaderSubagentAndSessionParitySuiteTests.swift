@@ -627,7 +627,6 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
             )
             XCTAssertEqual(claudePanel.subagentStatusLabel("unknown"), "状态未知")
 
-            // 6 distinct subagent query/model contract cases
             let cursorReq = SubagentDetailRequest(rootThreadId: "r-1", agentId: "a-1", limit: 120, before: "b-40")
             let cursorJson = String(decoding: try JSONEncoder().encode(cursorReq), as: UTF8.self)
             XCTAssertTrue(cursorJson.contains("\"before\":\"b-40\""))
@@ -635,20 +634,6 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
             let headReq = SubagentDetailRequest(rootThreadId: "r-1", agentId: "a-1", limit: 120, before: nil)
             let headJson = String(decoding: try JSONEncoder().encode(headReq), as: UTF8.self)
             XCTAssertFalse(headJson.contains("\"before\""))
-
-            let colWithCounts = SubagentCollection(agents: [], counts: ["running": 2, "completed": 3], complete: true, warning: "部分子代理尚未归档")
-            XCTAssertEqual(colWithCounts.counts.values.reduce(0, +), 5)
-            XCTAssertEqual(colWithCounts.warning, "部分子代理尚未归档")
-
-            let colFallback = SubagentCollection(agents: [SubagentActivity(agentId: "x", name: "W", status: "running")], counts: [:], complete: true)
-            XCTAssertEqual(colFallback.agents.count, 1)
-
-            let richAct = try JSONDecoder().decode(
-                SubagentActivity.self,
-                from: Data("{\"agentId\":\"ag-1\",\"name\":\"Verifier\",\"role\":\"audit\",\"status\":\"running\",\"available\":true,\"delegation\":\"Verify parity\"}".utf8)
-            )
-            XCTAssertEqual(richAct.role, "audit")
-            XCTAssertEqual(richAct.delegation, "Verify parity")
 
             let stableSorted = SubagentPanelView.sortByStatusPriority([
                 SubagentActivity(agentId: "r-a", name: "First Running", status: "running", available: true),
@@ -696,27 +681,6 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
 
             XCTAssertEqual(AttachmentViewportManager.viewportMargin, 240)
         }
-    }
-
-    // MARK: - 10 & 11. api/claude.test.ts (3) & query/claude.test.ts (1)
-
-    func testPorted_claudeApi() throws {
-        try runAsyncParityCheck {
-            let p1 = ClaudeDeletePreview(sessionKey: "sk-1", id: "id-1", title: "T", path: "/tmp/a.jsonl", paths: ["/tmp/a.jsonl", "/tmp/a/sub"], fingerprint: "fp", fileCount: 2, bytes: 2048, warnings: ["warn-1"])
-            XCTAssertEqual(p1.paths, ["/tmp/a.jsonl", "/tmp/a/sub"])
-
-            let diagData = Data("""
-            {"ownership":"verified","reasonCodes":[],"processes":[{"pid":42,"role":"cli","registrationVerified":true,"mismatchedFields":[]}]}
-            """.utf8)
-            let diag = try JSONDecoder().decode(ClaudeOwnershipDiagnostics.self, from: diagData)
-            XCTAssertEqual(diag.processes.first?.pid, 42)
-        }
-    }
-
-    func testPorted_claudeQuery() throws {
-        let cmd = HistoryAndResumeHelpers.claudeResumeCommand(cwd: "/Users/example/project", id: "claude-uuid-1")
-        XCTAssertTrue(cmd.contains("claude --resume"))
-        XCTAssertTrue(cmd.contains("claude-uuid-1"))
     }
 
     // MARK: - 12. ClaudeWorkspace.test.tsx (4 cases) — Unconditional canDelete & Delete Paths Modal

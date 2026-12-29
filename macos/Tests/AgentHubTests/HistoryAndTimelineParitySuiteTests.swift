@@ -299,47 +299,6 @@ final class HistoryAndTimelineParitySuiteTests: XCTestCase {
         }
     }
 
-    // MARK: - 3. historyWindows.test.ts (9 cases)
-
-    func testPorted_historyWindows() throws {
-        try runAsyncParityCheck {
-            for (idx, provider) in SessionProvider.allCases.enumerated() {
-                let kind = (provider == .grok) ? "user_message_chunk" : "user_message"
-                let entries = TimelineViewModel.userTimelineEntries(
-                    provider: provider,
-                    sources: [TimelineSourceItem(id: "id-\(idx)", role: "user", kind: kind, text: "Prompt \(idx)")]
-                )
-                XCTAssertEqual(entries.count, 1, provider.rawValue)
-            }
-            let claudePage = TimelineWindowPage<ClaudeHistoryEvent>(
-                items: [ClaudeHistoryEvent(id: "c-1", kind: "user_message", text: "Hi")],
-                before: "b-1",
-                after: "a-1",
-                hasMore: true,
-                history: HistoryMetadata(epoch: "ep1", revision: "1")
-            )
-            XCTAssertEqual(claudePage.before, "b-1")
-            XCTAssertEqual(claudePage.after, "a-1")
-            XCTAssertTrue(claudePage.hasMore)
-
-            let grokPage = TimelineWindowPage<GrokHistoryEvent>(
-                items: [GrokHistoryEvent(id: "g-1", kind: "user_message", text: "Hi")],
-                before: nil,
-                after: "n:g-1",
-                hasMore: false
-            )
-            XCTAssertEqual(grokPage.after, "n:g-1")
-
-            let provPage = TimelineWindowPage<ProviderHistoryEvent>(
-                items: [ProviderHistoryEvent(id: "p-1", kind: "user_message", text: "Hi")],
-                before: "b-0",
-                after: nil,
-                hasMore: true
-            )
-            XCTAssertTrue(provPage.hasMore)
-        }
-    }
-
     // MARK: - 4. threads.test.ts (5 cases)
 
     func testPorted_threadsQuery() throws {

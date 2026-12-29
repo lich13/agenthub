@@ -7,33 +7,10 @@ import XCTest
 final class DomainAndMarkdownParitySuiteTests: XCTestCase {
     // MARK: - 1. visibleMarkdown.test.ts (14 cases)
 
-    func testPorted_visibleMarkdown() throws {
-        let cleanMatrix: [(id: String, input: String, expected: String)] = [
-            ("plain", "Hello world", "Hello world"),
-            ("strip-memory-citation", "Answer <oai-mem-citation>doc-1</oai-mem-citation> done", "Answer  done"),
-            ("strip-citation-entries", "<citation_entries>a</citation_entries>Body", "Body"),
-            ("strip-rollout-ids", "Start <rollout_ids>r-1</rollout_ids>", "Start"),
-            ("strip-json-memory-envelope", "{\"memory_citation\":{\"ids\":[\"1\"]}}", ""),
-            ("strip-standalone-memory-field", "memory_citation: {\"a\": 1}\nReal line", "Real line"),
-            ("strip-external-open-page", "Before <external_codex_apps_open_page>{\"page_id\":\"p1\"}</external_codex_apps_open_page> After", "Before  After"),
-            ("preserve-fenced-tag", "```xml\n<oai-mem-citation>keep</oai-mem-citation>\n```", "```xml\n<oai-mem-citation>keep</oai-mem-citation>\n```"),
-            ("preserve-inline-code-tag", "Use `<oai-mem-citation>x</oai-mem-citation>` literally", "Use `<oai-mem-citation>x</oai-mem-citation>` literally"),
-            ("preserve-blockquote-page-tag", "> <external_codex_apps_open_page>{\"page_id\":\"p1\"}</external_codex_apps_open_page>", "> <external_codex_apps_open_page>{\"page_id\":\"p1\"}</external_codex_apps_open_page>"),
-            ("empty-string", "", ""),
-        ]
-        for c in cleanMatrix {
-            XCTAssertEqual(VisibleMarkdownEngine.visibleMarkdown(c.input), c.expected, c.id)
-        }
-
-        XCTAssertTrue(VisibleMarkdownEngine.isInstructionFileActivity(["cat AGENTS.md"]))
-        XCTAssertTrue(VisibleMarkdownEngine.isInstructionFileActivity(["read_file \"/repo/sub/AGENTS.md\""]))
-        XCTAssertFalse(VisibleMarkdownEngine.isInstructionFileActivity(["cat README.md"]))
-
-        let folded = VisibleMarkdownEngine.instructionSegments(
-            "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nrule1\nrule2\n</INSTRUCTIONS>\n\nReal reply"
-        )
-        XCTAssertEqual(folded.map(\.kind), ["instructions", "markdown"])
-        XCTAssertEqual(folded.last?.text.trimmingCharacters(in: .whitespacesAndNewlines), "Real reply")
+    /// The other cleaning rules are covered by contracts/parity-vectors/visible_markdown.json.
+    func testStandaloneMemoryMetadataIsRemovedAroundProse() {
+        XCTAssertEqual(VisibleMarkdownEngine.visibleMarkdown("memory_citation: {\"a\": 1}\nReal line"), "Real line")
+        XCTAssertEqual(VisibleMarkdownEngine.visibleMarkdown("Start <rollout_ids>r-1</rollout_ids>"), "Start")
     }
 
     // MARK: - 3. userMessageViewModel.test.ts (7 cases)
@@ -203,7 +180,10 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
         )
         XCTAssertEqual(stable, "b:10:blk-10")
         XCTAssertEqual(HistoryAndResumeHelpers.threadResumeCommand("th-99"), "codex resume th-99")
-        XCTAssertTrue(HistoryAndResumeHelpers.claudeResumeCommand(cwd: "/tmp/my dir", id: "cl-1").contains("'"))
+        XCTAssertEqual(
+            HistoryAndResumeHelpers.claudeResumeCommand(cwd: "/tmp/it's here", id: "cl-1"),
+            #"cd -- '/tmp/it'\''s here' && claude --resume 'cl-1'"#
+        )
     }
 
     // MARK: - 8. fileLinks.test.ts (5 cases)
