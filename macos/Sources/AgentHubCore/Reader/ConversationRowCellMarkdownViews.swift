@@ -156,7 +156,7 @@ private final class CodeBlockContainerView: NSView {
     func updateCopyVisibility() {
         let narrow = bounds.width > 0 && bounds.width <= LayoutMetrics.narrowBreakpoint
         let focusedInside = (window?.firstResponder as? NSView).map { $0 === self || $0.isDescendant(of: self) } ?? false
-        let visible = isHovered || focusedInside || copyButton.isShowingCopied || narrow
+        let visible = isHovered || focusedInside || copyButton.feedback != nil || narrow
         copyButton.alphaValue = visible ? 1.0 : 0.0
     }
 }
@@ -371,7 +371,7 @@ extension ConversationRowCellView {
                     do {
                         try await FileOpenerService.revealPaths([targetPath])
                     } catch {
-                        coordinator?.onCopyFeedback?("无法在 Finder 中显示，请检查文件是否仍存在")
+                        coordinator?.reportFailure("无法在 Finder 中显示，请检查文件是否仍存在")
                     }
                 }
             } else {

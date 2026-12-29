@@ -202,6 +202,57 @@ final class ReaderContentRegressionTests: XCTestCase {
         XCTAssertFalse(ticks(visibleOnly: true).isEmpty)
     }
 
+    // MARK: - Saving a plan
+
+    func testPlanSaveButtonWaitsForTheResultAndReportsFailure() async throws {
+        let failing = LockedFlag(true)
+        let coordinator = ConversationTableCoordinator(
+            store: makeStore(MockRuntimeTransport { command, _ in
+                guard command == "plans.save" else { return Data("{}".utf8) }
+                if failing.value { throw URLError(.cannotWriteToFile) }
+                return Data(#"{"filename":"plan.md"}"#.utf8)
+            }),
+            disclosureStore: ActivityDisclosureStore()
+        )
+        var notices: [String] = []
+        var failures: [String] = []
+        coordinator.onCopyFeedback = { notices.append($0) }
+        coordinator.onActionFailure = { failures.append($0) }
+        let (cell, _) = configuredCell(.plan(markdown: "# Plan", statusText: "", fallbackTitle: "Plan"), coordinator: coordinator)
+        let button = try XCTUnwrap(
+            descendants(of: cell, as: IconFeedbackActionButton.self).first { $0.toolTip == "下载计划 Markdown" }
+        )
+
+        button.handleClick()
+        XCTAssertNil(button.feedback, "Nothing is confirmed before the file is written")
+        try await waitUntil { button.feedback != nil }
+        XCTAssertEqual(button.feedback, .failure)
+        XCTAssertEqual(failures, ["保存失败，请重试。"])
+        XCTAssertEqual(notices, [])
+
+        failing.value = false
+        button.handleClick()
+        try await waitUntil { button.feedback == .success }
+        XCTAssertEqual(notices, ["已保存到下载文件夹"])
+    }
+
+    private final class LockedFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Bool
+        init(_ value: Bool) { stored = value }
+        var value: Bool {
+            get { lock.withLock { stored } }
+            set { lock.withLock { stored = newValue } }
+        }
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0 ..< 200 where !condition() {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(condition(), "Timed out")
+    }
+
     private func stage(_ view: NSView, scheme: ColorSchemeKind) -> NSView {
         let stage = FlippedDocumentView(frame: NSRect(origin: .zero, size: view.frame.size))
         stage.wantsLayer = true

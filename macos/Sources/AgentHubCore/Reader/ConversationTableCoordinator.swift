@@ -29,6 +29,8 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
     var onOpenSubagent: ((SubagentActivity) -> Void)?
     var onPreviewImage: ((String, NSImage) -> Void)?
     var onCopyFeedback: ((String) -> Void)?
+    /// Failures of row actions; hosts that only show one notice receive them through `onCopyFeedback`.
+    var onActionFailure: ((String) -> Void)?
     var onActiveTimelineChanged: ((String?) -> Void)?
 
     private var highlightedTimelineId: String?
@@ -43,6 +45,10 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
     private var lastReportedActiveTimelineId: String? = "__uninitialized__"
     private var userAnchorRowIndices: [Int] = []
     private var hasAnyUserImageAttachments: Bool = false
+
+    func reportFailure(_ message: String) {
+        (onActionFailure ?? onCopyFeedback)?(message)
+    }
 
     static var scrollerStyleOverrideForTesting: NSScroller.Style?
 

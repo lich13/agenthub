@@ -114,11 +114,11 @@ final class ConversationRowCellView: NSTableCellView {
         let focusedInside = firstRespView.map { $0 === self || $0.isDescendant(of: self) } ?? false
 
         if let btn = floatingSideCopyButton {
-            let visible = isRowHovered || btn.isShowingCopied || focusedInside || narrowColumn
+            let visible = isRowHovered || btn.feedback != nil || focusedInside || narrowColumn
             btn.alphaValue = visible ? 1.0 : 0.0
         }
         for qBtn in questionReplyCopyButtons {
-            let visible = isRowHovered || qBtn.isShowingCopied || focusedInside || narrowColumn
+            let visible = isRowHovered || qBtn.feedback != nil || focusedInside || narrowColumn
             qBtn.alphaValue = visible ? 1.0 : 0.0
         }
     }
@@ -821,20 +821,21 @@ final class ConversationRowCellView: NSTableCellView {
             idleIcon: .download,
             palette: palette,
             toolTipText: "下载计划 Markdown"
-        ) { [weak coordinator] in
-            guard let coordinator else { return }
+        )
+        saveBtn.operation = { [weak coordinator] in
+            guard let coordinator else { return false }
             let filename = FileLinksAndPlanExport.planFilename(markdown: cleanedPlan, fallbackTitle: fallbackTitle)
-            Task { @MainActor in
-                do {
-                    let _: PlanSaveResult = try await coordinator.store.rpc(
-                        "plans.save",
-                        args: RPCRequestEnvelope(request: PlanSaveRequest(filename: filename, markdown: cleanedPlan)),
-                        localOnly: true
-                    )
-                    coordinator.onCopyFeedback?("已保存到下载文件夹")
-                } catch {
-                    coordinator.onCopyFeedback?("保存失败，请重试。")
-                }
+            do {
+                let _: PlanSaveResult = try await coordinator.store.rpc(
+                    "plans.save",
+                    args: RPCRequestEnvelope(request: PlanSaveRequest(filename: filename, markdown: cleanedPlan)),
+                    localOnly: true
+                )
+                coordinator.onCopyFeedback?("已保存到下载文件夹")
+                return true
+            } catch {
+                coordinator.reportFailure("保存失败，请重试。")
+                return false
             }
         }
 

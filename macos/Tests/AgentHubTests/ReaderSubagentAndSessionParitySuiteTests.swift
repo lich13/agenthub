@@ -70,7 +70,7 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
             XCTAssertLessThanOrEqual(clampedX + 30, 360)
 
             floatBtn.handleClick()
-            XCTAssertTrue(floatBtn.isShowingCopied)
+            XCTAssertEqual(floatBtn.feedback, .success)
             XCTAssertEqual(lastToast, "已复制答复")
 
             // 2) Plan card (.plan-cell) with 3pt left accent bar + 30x30 Copy & Download buttons + "已保存到下载文件夹"

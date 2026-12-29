@@ -154,13 +154,22 @@ final class ActionButton: NSButton {
 
 @MainActor
 final class IconFeedbackActionButton: NSButton {
-    private(set) var isShowingCopied: Bool = false
+    enum Feedback {
+        case success
+        case failure
+    }
+
+    private(set) var feedback: Feedback?
     var onFeedbackStateChanged: (() -> Void)?
+    /// Set for work that can fail: the icon then waits for the outcome instead of confirming the click.
+    var operation: (() async -> Bool)?
+    private var isRunning = false
     private let dimension: CGFloat
     private let iconSize: CGFloat
     private let idleIcon: LucideIconName
     private let idleColor: NSColor
     private let okColor: NSColor
+    private let failureColor: NSColor
     private let baseBg: NSColor
     private let hoverBg: NSColor
     private let onActivate: () -> Void
@@ -175,13 +184,14 @@ final class IconFeedbackActionButton: NSButton {
         borderedSurface: NSColor? = nil,
         borderColor: NSColor? = nil,
         toolTipText: String,
-        onActivate: @escaping () -> Void
+        onActivate: @escaping () -> Void = {}
     ) {
         self.dimension = dimension
         self.iconSize = iconSize
         self.idleIcon = idleIcon
         self.idleColor = palette.textMuted.nsColor
         self.okColor = palette.okFg.nsColor
+        self.failureColor = palette.errFg.nsColor
         self.baseBg = borderedSurface ?? .clear
         self.hoverBg = palette.hover.nsColor
         self.onActivate = onActivate
@@ -254,23 +264,40 @@ final class IconFeedbackActionButton: NSButton {
     }
 
     @objc func handleClick() {
-        onActivate()
+        guard !isRunning else { return }
+        guard let operation else {
+            onActivate()
+            show(.success)
+            return
+        }
+        isRunning = true
+        Task { @MainActor [weak self] in
+            let succeeded = await operation()
+            self?.isRunning = false
+            self?.show(succeeded ? .success : .failure)
+        }
+    }
+
+    private func show(_ next: Feedback?) {
         resetTask?.cancel()
-        isShowingCopied = true
+        feedback = next
+        setAccessibilityValue(next.map { $0 == .success ? "已完成" : "失败" })
         refreshIcon()
         onFeedbackStateChanged?()
+        guard next != nil else { return }
         resetTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled, let self else { return }
-            self.isShowingCopied = false
-            self.refreshIcon()
-            self.onFeedbackStateChanged?()
+            guard !Task.isCancelled else { return }
+            self?.show(nil)
         }
     }
 
     private func refreshIcon() {
-        let icon = isShowingCopied ? LucideIconName.check : idleIcon
-        let color = isShowingCopied ? okColor : idleColor
+        let (icon, color): (LucideIconName, NSColor) = switch feedback {
+        case .success: (.check, okColor)
+        case .failure: (.x, failureColor)
+        case nil: (idleIcon, idleColor)
+        }
         image = LucideVectorCatalog.nsImage(for: icon, size: iconSize, color: color)
     }
 }
