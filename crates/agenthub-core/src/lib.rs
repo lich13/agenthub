@@ -34,6 +34,8 @@ pub use config::Config;
 
 /// Share the updater's ring provider across core and daemon HTTP clients.
 pub fn http_client_builder() -> reqwest::ClientBuilder {
+    // rustls 0.23.48 points to aws-lc here; ring keeps the binaries smaller.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
 }
