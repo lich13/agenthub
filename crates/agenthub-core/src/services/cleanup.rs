@@ -307,22 +307,23 @@ fn dry_run_single_scope(
             }
             Err(err) => out.issues.push(err.to_string()),
         },
-        CleanupScope::PiEmpty => match crate::pi::sessions::find_empty_inactive_sessions(&paths.pi)
-        {
-            Ok(items) => {
-                for (summary, fp, bytes) in items {
-                    push_candidate(
-                        &mut out,
-                        summary.session_key,
-                        summary.title,
-                        bytes,
-                        Some(fp),
-                        None,
-                    );
+        CleanupScope::PiEmpty => {
+            match crate::pi::sessions::DeleteBatch::new(&paths.pi).empty_sessions() {
+                Ok(items) => {
+                    for (summary, fp, bytes) in items {
+                        push_candidate(
+                            &mut out,
+                            summary.session_key,
+                            summary.title,
+                            bytes,
+                            Some(fp),
+                            None,
+                        );
+                    }
                 }
+                Err(err) => out.issues.push(err.to_string()),
             }
-            Err(err) => out.issues.push(err.to_string()),
-        },
+        }
     }
     out
 }
@@ -722,39 +723,33 @@ fn execute_pi_empty_scope(
     scope: &mut UnifiedCleanupScopeResult,
     deleted_ids: &mut Vec<String>,
 ) -> Result<()> {
-    let allowed = crate::pi::sessions::find_empty_inactive_sessions(paths)?
+    let mut batch = crate::pi::sessions::DeleteBatch::new(paths);
+    let allowed: std::collections::BTreeMap<_, _> = batch
+        .empty_sessions()?
         .into_iter()
         .map(|(s, fp, _)| (s.session_key, fp))
         .collect();
-    let targets = empty_scope_targets(
-        targets,
-        &allowed,
-        |key| crate::pi::sessions::empty_cleanup_block_reason(paths, key),
-        scope,
-    );
-    let requests = targets
-        .iter()
-        .map(|target| crate::pi::sessions::EmptyCleanupRequest {
-            key: target.id.clone(),
-            confirmed: true,
-            fingerprint: target.fingerprint.clone().unwrap(),
-        })
-        .collect();
-    for (target, result) in targets
-        .iter()
-        .zip(crate::pi::sessions::execute_empty_cleanup_batch(
-            paths, requests,
-        ))
-    {
+    let targets = verified_scope_targets(targets, scope, |id, fingerprint| match allowed.get(id) {
+        Some(current) if current == fingerprint => Ok(None),
+        Some(_) => Ok(Some("会话指纹已变化，已跳过")),
+        // Already gone: the batch reports it as deleted.
+        None if batch.gone(id)? => Ok(None),
+        None => match batch.cleanup_block_reason(id) {
+            Some(reason) => anyhow::bail!(reason),
+            None => Ok(Some("会话不再属于空残余允许集合，已跳过")),
+        },
+    });
+    for target in &targets {
+        let result = batch.delete_empty(&target.id, target.fingerprint.as_deref().unwrap());
         record_target_result(
             scope,
             Some(deleted_ids),
             &target.id,
-            result.map(|r| {
-                if r.deleted && r.residuals.is_empty() {
-                    TargetStepOutcome::Deleted(r.bytes)
+            result.map(|outcome| {
+                if outcome.residuals.is_empty() {
+                    TargetStepOutcome::Deleted(outcome.bytes)
                 } else {
-                    TargetStepOutcome::Failed(None, r.residuals)
+                    TargetStepOutcome::Failed(None, outcome.residuals)
                 }
             }),
         );
@@ -1779,7 +1774,7 @@ fn pi_empty_cleanup_deletes_only_previewed_unoccupied_empty_sessions() {
             targets: vec![UnifiedCleanupTargetSelection {
                 scope: SCOPE_PI_EMPTY.into(),
                 id: empty_key.into(),
-                fingerprint,
+                fingerprint: fingerprint.clone(),
             }],
         },
     )
@@ -1795,5 +1790,18 @@ fn pi_empty_cleanup_deletes_only_previewed_unoccupied_empty_sessions() {
     );
     assert!(!paths.pi.sessions.join(empty_key).exists());
     assert!(paths.pi.sessions.join(talked_key).exists());
+
+    // Confirming a file that is already gone completes; a file that only
+    // cannot be examined does not.
+    let gone = execute(empty_key, fingerprint.clone()).unwrap();
+    assert_eq!((counts(&gone), gone.deleted_bytes), ((1, 0, 0), 0));
+    let project = paths.pi.sessions.join("--Users-example-project--");
+    fs::rename(&project, tmp.join("moved")).unwrap();
+    fs::write(&project, "").unwrap();
+    assert_eq!(
+        counts(&execute(empty_key, fingerprint).unwrap()).0,
+        0,
+        "the project path is not a directory"
+    );
     let _ = fs::remove_dir_all(&tmp);
 }

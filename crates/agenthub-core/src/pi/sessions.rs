@@ -1686,46 +1686,41 @@ const BATCH_CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(1)
 /// rescanning every session and the process table for every item.
 pub struct DeleteBatch<'a> {
     paths: &'a PiPaths,
-    catalog: Option<(Option<Catalog>, std::time::Instant)>,
+    shared: Option<(Option<Catalog>, std::time::Instant)>,
 }
 
 impl<'a> DeleteBatch<'a> {
     pub fn new(paths: &'a PiPaths) -> Self {
         Self {
             paths,
-            catalog: None,
+            shared: None,
         }
+    }
+
+    fn catalog(&mut self, usable: impl FnOnce(&Catalog) -> bool) -> Result<Option<&Catalog>> {
+        let reuse = self.shared.as_ref().is_some_and(|(catalog, at)| {
+            at.elapsed() < BATCH_CATALOG_TTL && catalog.as_ref().is_some_and(usable)
+        });
+        if !reuse {
+            self.shared = Some((Catalog::read(self.paths, true)?, std::time::Instant::now()));
+        }
+        Ok(self
+            .shared
+            .as_ref()
+            .and_then(|(catalog, _)| catalog.as_ref()))
     }
 
     fn require(&mut self, key: &str) -> Result<(&Catalog, usize)> {
         validate_session_key(key)?;
-        let stale = |catalog: &Option<(Option<Catalog>, std::time::Instant)>| {
-            catalog.as_ref().is_none_or(|(read, at)| {
-                at.elapsed() >= BATCH_CATALOG_TTL
-                    || read
-                        .as_ref()
-                        .is_none_or(|read| !read.sessions.iter().any(|s| s.key == key))
-            })
-        };
+        let position = |catalog: &Catalog| catalog.sessions.iter().position(|s| s.key == key);
         // A session the shared catalog does not know yet gets one fresh look.
-        if stale(&self.catalog) {
-            self.catalog = Some((Catalog::read(self.paths, true)?, std::time::Instant::now()));
-        }
-        let catalog = self
-            .catalog
-            .as_ref()
-            .and_then(|(catalog, _)| catalog.as_ref())
-            .with_context(|| format!("未找到 Pi 会话：{key}"))?;
-        let at = catalog
-            .sessions
-            .iter()
-            .position(|session| session.key == key)
-            .with_context(|| format!("未找到 Pi 会话：{key}"))?;
-        Ok((catalog, at))
+        self.catalog(|catalog| position(catalog).is_some())?
+            .and_then(|catalog| Some((catalog, position(catalog)?)))
+            .with_context(|| format!("未找到 Pi 会话：{key}"))
     }
 
     /// Whether the session file is certainly gone.
-    fn gone(&self, key: &str) -> Result<bool> {
+    pub(crate) fn gone(&self, key: &str) -> Result<bool> {
         validate_session_key(key)?;
         Ok(match session_root(self.paths)? {
             None => true,
@@ -1762,11 +1757,53 @@ impl<'a> DeleteBatch<'a> {
         let path = locate(&catalog.root, key)?;
         Ok(deleted(remove_session(&catalog.root, &path).residuals))
     }
-}
 
-/// Deletes one session; see [`DeleteBatch::delete`].
-pub fn execute_batch_item(paths: &PiPaths, key: &str) -> Result<SessionBatchItemResult> {
-    DeleteBatch::new(paths).delete(key)
+    /// Sessions with a valid header but no user or assistant message anywhere
+    /// in the file, not held by any Pi process: summary, preview fingerprint,
+    /// bytes.
+    pub(crate) fn empty_sessions(&mut self) -> Result<Vec<(ProviderSessionSummary, String, u64)>> {
+        let Some(catalog) = self.catalog(|_| true)? else {
+            return Ok(Vec::new());
+        };
+        Ok((0..catalog.sessions.len())
+            .filter(|&at| is_empty_residue(&catalog.sessions[at], &catalog.activities[at]))
+            .filter_map(|at| {
+                let summary = catalog.summary(at);
+                let fingerprint = fingerprint(&summary.session_key, &summary.path).ok()?;
+                let (_, bytes) = session_delete::size(std::slice::from_ref(&summary.path));
+                Some((summary, fingerprint, bytes))
+            })
+            .collect())
+    }
+
+    /// Why Pi may still hold the session, if it may.
+    pub(crate) fn cleanup_block_reason(&mut self, key: &str) -> Option<String> {
+        let (catalog, at) = self.require(key).ok()?;
+        catalog.activities[at].block_reason("清理")
+    }
+
+    /// Deletes one previewed empty session, checked again right before
+    /// removal: still unoccupied, still empty, and unchanged since the
+    /// preview. A file that is already gone counts as deleted.
+    pub(crate) fn delete_empty(&mut self, key: &str, previewed: &str) -> Result<Outcome> {
+        if self.gone(key)? {
+            return Ok(Outcome::default());
+        }
+        let (catalog, at) = self.require(key)?;
+        if let Some(reason) = catalog.activities[at].block_reason("清理") {
+            bail!(reason);
+        }
+        let session = &catalog.sessions[at];
+        ensure!(
+            is_empty_residue(session, &catalog.activities[at]),
+            "Pi 会话已有对话内容，请重新预览"
+        );
+        ensure!(
+            fingerprint(key, &session.path)? == previewed,
+            "Pi 会话已变化，请重新预览"
+        );
+        Ok(remove_session(&catalog.root, &session.path))
+    }
 }
 
 /// Empty means every line was read: a corrupt line or an unfinished last
@@ -1778,78 +1815,4 @@ fn is_empty_residue(session: &Session, activity: &SessionActivity) -> bool {
         && fold.read_warning.is_none()
         && fold.ends_with_newline
         && activity.occupancy == Occupancy::Inactive
-}
-
-/// Sessions with a valid header but no user or assistant message anywhere in
-/// the file, not held by any Pi process: summary, preview fingerprint, bytes.
-pub(crate) fn find_empty_inactive_sessions(
-    paths: &PiPaths,
-) -> Result<Vec<(ProviderSessionSummary, String, u64)>> {
-    let Some(catalog) = Catalog::read(paths, true)? else {
-        return Ok(Vec::new());
-    };
-    Ok((0..catalog.sessions.len())
-        .filter(|&at| is_empty_residue(&catalog.sessions[at], &catalog.activities[at]))
-        .filter_map(|at| {
-            let summary = catalog.summary(at);
-            let fingerprint = fingerprint(&summary.session_key, &summary.path).ok()?;
-            let (_, bytes) = session_delete::size(std::slice::from_ref(&summary.path));
-            Some((summary, fingerprint, bytes))
-        })
-        .collect())
-}
-
-pub(crate) fn empty_cleanup_block_reason(paths: &PiPaths, key: &str) -> Option<String> {
-    let (catalog, at) = Catalog::require(paths, true, key).ok()?;
-    catalog.activities[at].block_reason("清理")
-}
-
-pub(crate) struct EmptyCleanupRequest {
-    pub key: String,
-    pub confirmed: bool,
-    pub fingerprint: String,
-}
-
-pub(crate) struct EmptyCleanupResult {
-    pub deleted: bool,
-    pub bytes: u64,
-    pub residuals: Vec<String>,
-}
-
-/// Deletes previewed empty sessions. Each one is checked again right before
-/// removal: still unoccupied, still empty, and unchanged since the preview.
-pub(crate) fn execute_empty_cleanup_batch(
-    paths: &PiPaths,
-    requests: Vec<EmptyCleanupRequest>,
-) -> Vec<Result<EmptyCleanupResult>> {
-    let mut batch = DeleteBatch::new(paths);
-    requests
-        .into_iter()
-        .map(|request| {
-            ensure!(request.confirmed, "Pi 清理需要明确确认");
-            let expected = request.fingerprint.trim();
-            ensure!(!expected.is_empty(), "Pi 清理缺少预览指纹，请重新预览");
-            let (catalog, at) = batch
-                .require(&request.key)
-                .context("Pi 会话文件已不存在，请重新预览")?;
-            if let Some(reason) = catalog.activities[at].block_reason("清理") {
-                bail!(reason);
-            }
-            let session = &catalog.sessions[at];
-            ensure!(
-                is_empty_residue(session, &catalog.activities[at]),
-                "Pi 会话已有对话内容，请重新预览"
-            );
-            ensure!(
-                fingerprint(&request.key, &session.path)? == expected,
-                "Pi 会话已变化，请重新预览"
-            );
-            let outcome = remove_session(&catalog.root, &session.path);
-            Ok(EmptyCleanupResult {
-                deleted: outcome.residuals.is_empty(),
-                bytes: outcome.bytes,
-                residuals: outcome.residuals,
-            })
-        })
-        .collect()
 }
