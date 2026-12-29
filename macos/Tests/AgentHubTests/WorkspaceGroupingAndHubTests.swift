@@ -664,6 +664,159 @@ final class WorkspaceGroupingAndHubTests: XCTestCase {
         XCTAssertEqual(batchItems[2].message, "前序请求中断，未执行")
     }
 
+    private final class SessionListScript: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _claudeFails = false
+        private var _codexReordered = false
+        var claudeFails: Bool {
+            get { lock.withLock { _claudeFails } }
+            set { lock.withLock { _claudeFails = newValue } }
+        }
+        var codexReordered: Bool {
+            get { lock.withLock { _codexReordered } }
+            set { lock.withLock { _codexReordered = newValue } }
+        }
+    }
+
+    private func scriptedListTransport(_ script: SessionListScript) -> MockRuntimeTransport {
+        MockRuntimeTransport { cmd, args in
+            switch cmd {
+            case "remote.get":
+                return Data(#"{"target":"local","revision":0,"sshHost":null,"configured":false,"machines":[]}"#.utf8)
+            case "system.capabilities":
+                return protocol2CapabilitiesFixture(remote: false)
+            case "threads.list":
+                if args.contains("\"archived\":true") { return Data("[]".utf8) }
+                let secondAt = script.codexReordered ? "2026-11-24T13:00:00Z" : "2026-11-24T11:00:00Z"
+                let first = #"{"id":"th-1","title":"第一会话","status":"Recent","message_count":2,"cwd":"/workspace/repo","updated_at":"2026-11-24T12:00:00Z"}"#
+                let second = #"{"id":"th-2","title":"第二会话","status":"Recent","message_count":2,"cwd":"/workspace/other","updated_at":"\#(secondAt)"}"#
+                let rows = script.codexReordered ? [second, first] : [first, second]
+                return Data("[\(rows.joined(separator: ","))]".utf8)
+            case "claude.list":
+                if script.claudeFails {
+                    throw NSError(domain: "Test", code: 503, userInfo: [NSLocalizedDescriptionKey: "读取超时"])
+                }
+                return Data(#"[{"id":"cl-1","sessionKey":"claude:cl-1","title":"Claude 会话","cwd":"/workspace/repo","path":"/workspace/.claude/cl-1.jsonl","status":"recent","formatVersion":"2.1.284","updatedAt":"2026-11-24T10:00:00Z","writable":true,"deletable":true}]"#.utf8)
+            default:
+                return Data("[]".utf8)
+            }
+        }
+    }
+
+    @MainActor
+    func testHubKeepsProviderSessionsSelectionAndReaderAfterOneFailedPoll() async throws {
+        let script = SessionListScript()
+        let suite = "com.lich13.agenthub.hub-poll-failure.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RuntimeConnectionStore(transport: scriptedListTransport(script), defaults: defaults)
+        await store.bootstrap()
+
+        let hub = UnifiedWorkspaceHubStore(store: store)
+        await hub.fetchAllSessions()
+        let claudeKey = "claude_code::claude:cl-1"
+        XCTAssertTrue(hub.activeItems.contains { $0.compositeKey == claudeKey })
+        hub.selectedCompositeKey = claudeKey
+        hub.selectAllInWorkspaceGroup(keys: [claudeKey], partition: .active)
+
+        script.claudeFails = true
+        await hub.fetchAllSessions()
+        XCTAssertEqual(hub.providerErrors.count, 1, "The failing provider must still be reported")
+        XCTAssertTrue(hub.activeItems.contains { $0.compositeKey == claudeKey }, "A failed poll must not clear that provider's rows")
+        XCTAssertEqual(hub.partitionedSelection.active.keys, [claudeKey], "A failed poll must not drop the multi-selection")
+        XCTAssertEqual(hub.selectedEntry?.compositeKey, claudeKey, "The reader must stay on the open session")
+
+        // Rows listed for another search text say nothing about the current one.
+        hub.query = "第一"
+        await hub.fetchAllSessions()
+        XCTAssertFalse(hub.activeItems.contains { $0.compositeKey == claudeKey })
+    }
+
+    @MainActor
+    func testDefaultSelectionStaysOnTheSameSessionWhenPollingReordersTheList() async throws {
+        let script = SessionListScript()
+        let suite = "com.lich13.agenthub.default-pin.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RuntimeConnectionStore(transport: scriptedListTransport(script), defaults: defaults)
+        await store.bootstrap()
+
+        let hub = UnifiedWorkspaceHubStore(store: store)
+        let codex = ProviderWorkspaceStore(store: store, workspace: .codex)
+        await hub.fetchAllSessions()
+        await codex.fetchSessionList()
+        XCTAssertEqual(hub.selectedEntry?.compositeKey, "codex::th-1")
+        XCTAssertEqual(codex.selectedItem?.sessionKey, "th-1")
+
+        script.codexReordered = true
+        await hub.fetchAllSessions()
+        await codex.fetchSessionList()
+        XCTAssertEqual(codex.activeItems.first?.sessionKey, "th-2", "The fixture must really reorder the list")
+        XCTAssertEqual(hub.selectedEntry?.compositeKey, "codex::th-1")
+        XCTAssertEqual(codex.selectedItem?.sessionKey, "th-1")
+    }
+
+    @MainActor
+    func testGroupingModeSurvivesLeavingAndReopeningAProviderPage() {
+        let suite = "com.lich13.agenthub.grouping.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RuntimeConnectionStore(transport: .emptyDesktop, defaults: defaults)
+
+        ProviderWorkspaceStore(store: store, workspace: .codex).groupingMode = .byWorkspace
+        XCTAssertEqual(ProviderWorkspaceStore(store: store, workspace: .codex).groupingMode, .byWorkspace)
+        XCTAssertEqual(ProviderWorkspaceStore(store: store, workspace: .claude).groupingMode, .flat, "Each page keeps its own choice")
+    }
+
+    @MainActor
+    func testActionFeedbackSeparatesFailuresAndClearsItself() async throws {
+        let suite = "com.lich13.agenthub.feedback.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RuntimeConnectionStore(transport: .emptyDesktop, defaults: defaults)
+        let model = ProviderWorkspaceStore(store: store, workspace: .codex)
+
+        model.tableCoordinator.onCopyFeedback?("保存失败，请重试。")
+        XCTAssertEqual(model.feedback?.isError, true)
+        model.tableCoordinator.onCopyFeedback?("已复制路径")
+        XCTAssertEqual(model.feedback?.isError, false)
+
+        @MainActor
+        final class Holder: ObservableObject {
+            @Published var notice: FeedbackNotice? = .success("已复制路径")
+        }
+        struct Host: View {
+            @ObservedObject var holder: Holder
+            var body: some View { FeedbackNoticeText(notice: $holder.notice) }
+        }
+        let holder = Holder()
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 40), styleMask: [.borderless], backing: .buffered, defer: false)
+        win.contentView = NSHostingView(rootView: Host(holder: holder))
+        win.orderBack(nil)
+        defer { win.orderOut(nil) }
+        for _ in 0 ..< 60 where holder.notice != nil {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertNil(holder.notice, "A copy confirmation must not stay on screen")
+    }
+
+    @MainActor
+    func testUnsettledListIsNotReportedAsAnEmptyMachine() async throws {
+        let suite = "com.lich13.agenthub.first-load.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RuntimeConnectionStore(transport: scriptedListTransport(SessionListScript()), defaults: defaults)
+        await store.bootstrap()
+        let hub = UnifiedWorkspaceHubStore(store: store)
+        let codex = ProviderWorkspaceStore(store: store, workspace: .codex)
+        XCTAssertFalse(hub.listLoaded)
+        XCTAssertFalse(codex.listLoaded)
+        await hub.fetchAllSessions()
+        await codex.fetchSessionList()
+        XCTAssertTrue(hub.listLoaded)
+        XCTAssertTrue(codex.listLoaded)
+    }
+
     @MainActor
     func testUnifiedProviderWorkspaceViewSyncsExternalBindingsAcrossAppearAndUpdates() async throws {
         let transport = MockRuntimeTransport { cmd, _ in

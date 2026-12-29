@@ -512,7 +512,11 @@ struct UnifiedProviderWorkspaceView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    if filtActive.isEmpty
+                    if !model.listLoaded && filtActive.isEmpty {
+                        DelayedLoadingIndicator("正在读取会话…")
+                            .padding(.vertical, 12)
+                            .padding(.horizontal, 10)
+                    } else if filtActive.isEmpty
                         && model.errorMessage == nil
                         && (!model.query.isEmpty || model.workspaceFilter != .all)
                     {
@@ -631,7 +635,7 @@ struct UnifiedProviderWorkspaceView: View {
     private func copyWorkspacePath(_ path: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
-        model.feedbackMessage = "已复制工作区路径"
+        model.feedback = .success("已复制工作区路径")
     }
 
     private func sessionRowView(
@@ -769,7 +773,7 @@ struct UnifiedProviderWorkspaceView: View {
                             }
                         }
 
-                        // Subagent summary bar directly below glass header (DESIGN.md:113)
+                        // Subagent summary bar directly below glass header
                         if showSubagentSummaryBar {
                             SubagentSummaryBarView(
                                 provider: model.provider,
@@ -783,10 +787,8 @@ struct UnifiedProviderWorkspaceView: View {
                             }
                         }
 
-                        if let fb = model.feedbackMessage, !fb.isEmpty {
-                            Text(fb)
-                                .font(DesignFonts.body(12))
-                                .foregroundStyle(palette.okFg.color)
+                        if model.feedback != nil {
+                            FeedbackNoticeText(notice: $model.feedback)
                                 .padding(.vertical, 4)
                         }
 
@@ -944,14 +946,17 @@ struct UnifiedProviderWorkspaceView: View {
                                         isLoadOlderBlockedByError: model.loadOlderError != nil || (model.timelineWindow.isActive && model.timelineWindow.error != nil)
                                     )
 
-                                    if !model.detailLoading && model.detailLoadedForKey == item.sessionKey && currentRows.isEmpty {
-                                        VStack {
-                                            Spacer()
-                                            Text("暂无对话")
-                                                .font(DesignFonts.body(13))
-                                                .foregroundStyle(palette.textMuted.color)
-                                            Spacer()
+                                    if currentRows.isEmpty {
+                                        Group {
+                                            if model.detailLoading {
+                                                DelayedLoadingIndicator("正在读取对话…")
+                                            } else if model.detailLoadedForKey == item.sessionKey {
+                                                Text("暂无对话")
+                                                    .font(DesignFonts.body(13))
+                                                    .foregroundStyle(palette.textMuted.color)
+                                            }
                                         }
+                                        .id(item.sessionKey)
                                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                                         .allowsHitTesting(false)
                                     }
@@ -975,7 +980,7 @@ struct UnifiedProviderWorkspaceView: View {
                                     }
                                 }
 
-                                // Top History Loading / Error Retry Bar (halts <200pt auto-trigger on error, DESIGN.md:141)
+                                // Top History Loading / Error Retry Bar (halts <200pt auto-trigger on error)
                                 HistoryLoadingBarView(
                                     loading: model.loadingOlder,
                                     error: model.loadOlderError,
@@ -1071,19 +1076,20 @@ struct UnifiedProviderWorkspaceView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.background.color)
-        } else {
-            VStack(spacing: 10) {
-                Spacer()
+        } else if model.listLoaded {
+            StagePlaceholderView(title: emptyStageTitle) {
                 AgentBrandIcon(brandId, size: 32)
-                    .foregroundStyle(palette.textMuted.color)
-                Text("选择一个 \(workspace.label) 会话")
-                    .font(DesignFonts.body(14, weight: .semibold))
-                    .foregroundStyle(palette.textPrimary.color)
-                Spacer()
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(palette.background.color)
+        } else {
+            DelayedLoadingIndicator("正在读取 \(workspace.label) 会话…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(palette.background.color)
         }
+    }
+
+    private var emptyStageTitle: String {
+        if !model.query.isEmpty || model.workspaceFilter != .all { return "无匹配会话" }
+        return model.errorMessage == nil ? "暂无 \(workspace.label) 会话" : "会话列表读取失败"
     }
 
     // MARK: - Coordinator & RPC Actions
@@ -1154,14 +1160,14 @@ struct UnifiedProviderWorkspaceView: View {
             onCopy: { text, msg in
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
-                model.feedbackMessage = msg
+                model.feedback = .success(msg)
             },
             onRevealInFinder: { path in
                 Task {
                     do {
                         try await FileOpenerService.revealPaths([path])
                     } catch {
-                        model.feedbackMessage = "无法在 Finder 中显示，请检查文件是否仍存在"
+                        model.feedback = .failure("无法在 Finder 中显示，请检查文件是否仍存在")
                     }
                 }
             },

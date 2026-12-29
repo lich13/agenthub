@@ -531,6 +531,81 @@ struct RunningIndicator: View {
     }
 }
 
+// MARK: - Action Feedback, Loading & Empty Placeholders
+
+/// One-shot result of a user action. The identity restarts the timer when the same text repeats.
+struct FeedbackNotice: Equatable, Sendable {
+    let id = UUID()
+    let text: String
+    let isError: Bool
+
+    static func success(_ text: String) -> Self { Self(text: text, isError: false) }
+    static func failure(_ text: String) -> Self { Self(text: text, isError: true) }
+
+    var visibleNanoseconds: UInt64 { isError ? 6_000_000_000 : 2_000_000_000 }
+}
+
+struct FeedbackNoticeText: View {
+    @Environment(\.agentHubPalette) private var palette
+    @Binding var notice: FeedbackNotice?
+    var fontSize: CGFloat = 12
+
+    var body: some View {
+        if let current = notice {
+            Text(current.text)
+                .font(DesignFonts.body(fontSize))
+                .foregroundStyle((current.isError ? palette.errFg : palette.okFg).color)
+                .lineLimit(2)
+                .task(id: current.id) {
+                    try? await Task.sleep(nanoseconds: current.visibleNanoseconds)
+                    if !Task.isCancelled, notice?.id == current.id { notice = nil }
+                }
+        }
+    }
+}
+
+/// Appears only when loading outlasts a glance, so quick reads do not flash a spinner.
+struct DelayedLoadingIndicator: View {
+    @Environment(\.agentHubPalette) private var palette
+    @State private var visible = false
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            RunningIndicator(size: 13)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(DesignFonts.body(12))
+                .foregroundStyle(palette.textMuted.color)
+        }
+        .opacity(visible ? 1 : 0)
+        .task {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if !Task.isCancelled { visible = true }
+        }
+    }
+}
+
+struct StagePlaceholderView<Icon: View>: View {
+    @Environment(\.agentHubPalette) private var palette
+    let title: String
+    @ViewBuilder let icon: () -> Icon
+
+    var body: some View {
+        VStack(spacing: 10) {
+            icon()
+                .foregroundStyle(palette.textMuted.color)
+            Text(title)
+                .font(DesignFonts.body(14, weight: .semibold))
+                .foregroundStyle(palette.textPrimary.color)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.background.color)
+    }
+}
+
 // MARK: - Inline Modal Presentation Registry (Blocks Underlying ⌘A Select-All Leak)
 
 private final class WeakNSViewRef {

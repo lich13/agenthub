@@ -92,6 +92,9 @@ struct AppShellView: View {
             workspaceContent
                 .id(store.revision)
                 .disabled(store.changing)
+        } else {
+            DelayedLoadingIndicator(store.target == .remote ? "正在连接 \(store.machineDisplayLabel)…" : "正在载入…")
+                .id(store.revision)
         }
     }
 

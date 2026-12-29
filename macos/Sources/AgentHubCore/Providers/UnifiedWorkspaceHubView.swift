@@ -55,11 +55,6 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
     private var stageWritebackSeq: UInt64 = 0
     private var stageWritebacks: [String: (seq: UInt64, item: UnifiedSessionSummaryItem)] = [:]
 
-    struct FeedbackNotice: Equatable, Sendable {
-        let text: String
-        let isError: Bool
-    }
-
     private struct HubSidebarCache {
         var dataRevision: UInt64 = .max
         var collapseRevision: UInt64 = .max
@@ -111,6 +106,10 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
     @Published var selectedCompositeKey: String?
     @Published var renameRequestSeqByKey: [String: Int] = [:]
     @Published var providerErrors: [String] = []
+    /// False until the first poll settles, so an unread list is not reported as an empty machine.
+    @Published private(set) var listLoaded: Bool = false
+    private var activeItemsQuery: String?
+    private var archivedItemsQuery: String?
     @Published var feedback: FeedbackNotice?
 
     @Published var partitionedSelection = PartitionedSessionSelectionState(activeScope: "hub-init")
@@ -222,10 +221,13 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
                 return searchFallbackEntry
             }
         }
-        if workspaceFilter != .all || !query.isEmpty {
-            return cached.activeWorkspaceGroups.first?.items.first ?? cached.filteredActiveItems.first
-        }
-        return cached.activeWorkspaceGroups.first?.items.first ?? cached.filteredActiveItems.first ?? activeItems.first
+        return cached.activeWorkspaceGroups.first?.items.first ?? cached.filteredActiveItems.first
+    }
+
+    /// Re-sorting the list must not swap the reader away from the session it opened by default.
+    private func pinDefaultSelection() {
+        guard query.isEmpty, let entry = selectedEntry, entry.compositeKey != selectedCompositeKey else { return }
+        selectedCompositeKey = entry.compositeKey
     }
 
     @Published var searchFallbackEntry: CrossProviderSessionItem?
@@ -442,7 +444,7 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
             ProviderWorkspaceStore.isCodingProviderSupported(provider: $0, store: targetStore)
         }
 
-        let (mergedActive, activeErrs) = await Self.fetchConcurrently(
+        let active = await Self.fetchConcurrently(
             providers: supportedProviders,
             store: targetStore,
             query: requestedQuery,
@@ -451,16 +453,20 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
         )
         guard isCurrent() else { return }
         let sortedActive = mergeFresherStageWritebacks(
-            into: Self.sortMergedItems(mergedActive),
+            into: Self.sortMergedItems(
+                active.keepingRows(from: activeItems, ifListedFor: activeItemsQuery, matching: requestedQuery)
+            ),
             sinceWritebackSeq: fetchStartWritebackSeq
         )
         if activeItems != sortedActive { activeItems = sortedActive }
+        activeItemsQuery = requestedQuery
+        pinDefaultSelection()
+        if !listLoaded { listLoaded = true }
 
-        var allErrs = activeErrs
+        var allErrs = active.errors
         if requestedArchived {
-            let archiveProviders = supportedProviders.filter(\.supportsArchive)
-            let (mergedArch, archErrs) = await Self.fetchConcurrently(
-                providers: archiveProviders,
+            let archived = await Self.fetchConcurrently(
+                providers: supportedProviders.filter(\.supportsArchive),
                 store: targetStore,
                 query: requestedQuery,
                 archived: true,
@@ -468,22 +474,35 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
             )
             guard isCurrent() else { return }
             let sortedArch = mergeFresherStageWritebacks(
-                into: Self.sortMergedItems(mergedArch),
+                into: Self.sortMergedItems(
+                    archived.keepingRows(from: archivedItems, ifListedFor: archivedItemsQuery, matching: requestedQuery)
+                ),
                 sinceWritebackSeq: fetchStartWritebackSeq
             )
             if archivedItems != sortedArch { archivedItems = sortedArch }
-            allErrs.append(contentsOf: archErrs)
+            archivedItemsQuery = requestedQuery
+            allErrs.append(contentsOf: archived.errors)
         }
         stageWritebacks = stageWritebacks.filter { $0.value.seq > fetchStartWritebackSeq }
         if providerErrors != allErrs { providerErrors = allErrs }
         syncPartitionedSelection()
     }
 
-    private struct ProviderFetchOutcome: Sendable {
-        let index: Int
-        let provider: SessionProvider
-        let items: [UnifiedSessionSummaryItem]
-        let errorMessage: String?
+    private struct MergedFetchOutcome {
+        var items: [CrossProviderSessionItem] = []
+        var failedProviders: Set<SessionProvider> = []
+        var errors: [String] = []
+
+        /// A failed poll says nothing about that provider's sessions, so its last rows stay listed
+        /// as long as they were read for the same search text.
+        func keepingRows(
+            from previous: [CrossProviderSessionItem],
+            ifListedFor listedQuery: String?,
+            matching query: String
+        ) -> [CrossProviderSessionItem] {
+            guard !failedProviders.isEmpty, listedQuery == query else { return items }
+            return items + previous.filter { failedProviders.contains($0.provider) }
+        }
     }
 
     private static func fetchConcurrently(
@@ -492,46 +511,33 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
         query: String,
         archived: Bool,
         threadStore: ThreadMessageStore
-    ) async -> ([CrossProviderSessionItem], [String]) {
-        let tasks: [Task<ProviderFetchOutcome, Never>] = providers.enumerated().map { idx, prov in
-            Task { @MainActor in
-                do {
-                    let list = try await ProviderWorkspaceStore.fetchProviderSummaries(
-                        store: store,
-                        provider: prov,
-                        query: query,
-                        archived: archived,
-                        limit: 500,
-                        threadStore: prov == .codex ? threadStore : nil
-                    )
-                    return ProviderFetchOutcome(index: idx, provider: prov, items: list, errorMessage: nil)
-                } catch {
-                    return ProviderFetchOutcome(
-                        index: idx,
-                        provider: prov,
-                        items: [],
-                        errorMessage: "\(prov.label)：\(error.localizedDescription)"
-                    )
-                }
-            }
+    ) async -> MergedFetchOutcome {
+        let tasks: [(provider: SessionProvider, task: Task<[UnifiedSessionSummaryItem], Error>)] = providers.map { prov in
+            (prov, Task { @MainActor in
+                try await ProviderWorkspaceStore.fetchProviderSummaries(
+                    store: store,
+                    provider: prov,
+                    query: query,
+                    archived: archived,
+                    limit: 500,
+                    threadStore: prov == .codex ? threadStore : nil
+                )
+            })
         }
-        var buckets: [(Int, [CrossProviderSessionItem])] = []
-        var errors: [(Int, String)] = []
-        for task in tasks {
+        var outcome = MergedFetchOutcome()
+        for (provider, task) in tasks {
             if Task.isCancelled {
-                tasks.forEach { $0.cancel() }
+                tasks.forEach { $0.task.cancel() }
                 break
             }
-            let out = await task.value
-            if let err = out.errorMessage {
-                errors.append((out.index, err))
-            } else {
-                buckets.append((out.index, out.items.map { CrossProviderSessionItem(provider: out.provider, item: $0) }))
+            do {
+                outcome.items += try await task.value.map { CrossProviderSessionItem(provider: provider, item: $0) }
+            } catch {
+                outcome.failedProviders.insert(provider)
+                outcome.errors.append("\(provider.label)：\(error.localizedDescription)")
             }
         }
-        buckets.sort { $0.0 < $1.0 }
-        errors.sort { $0.0 < $1.0 }
-        return (buckets.flatMap(\.1), errors.map(\.1))
+        return outcome
     }
 
     func performRename(entry: CrossProviderSessionItem, newTitle: String) async throws {
@@ -568,10 +574,7 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
                 sessionKey: entry.item.sessionKey,
                 currentlyArchived: entry.item.archived
             )
-            feedback = FeedbackNotice(
-                text: entry.item.archived ? "已恢复线程" : "已归档线程",
-                isError: false
-            )
+            feedback = .success(entry.item.archived ? "已恢复线程" : "已归档线程")
             if !entry.item.archived && selectedCompositeKey == entry.compositeKey && !archivedOpen {
                 selectedCompositeKey = nil
             }
@@ -721,10 +724,8 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
                 errorMessages.append("\(prov.label)：\(err)")
                 interrupted = true
                 if outcome.result == nil {
-                    if mergedResultItems.isEmpty {
-                        // DESIGN.md:80 — first request failure shows only error, no empty success stats
-                        break
-                    }
+                    // A failed first request shows only its error, not an empty result list.
+                    if mergedResultItems.isEmpty { break }
                     let size = (plan.operation == .delete)
                         ? max(1, allowedItems.count)
                         : SessionBatchChunkExecutor.archiveRestoreChunkSize
@@ -749,6 +750,11 @@ final class UnifiedWorkspaceHubStore: ObservableObject {
             var updatedState = partitionedSelection.state(for: targetPartition)
             updatedState = SessionSelectionEngine.applyBatchSucceeded(updatedState, succeededKeys: succeededComposites)
             partitionedSelection.setState(updatedState, for: targetPartition)
+            if plan.operation == .delete {
+                // The refresh below keeps the last rows of a provider it cannot read.
+                activeItems.removeAll { succeededComposites.contains($0.compositeKey) }
+                archivedItems.removeAll { succeededComposites.contains($0.compositeKey) }
+            }
             if let sel = selectedCompositeKey, succeededComposites.contains(sel) {
                 selectedCompositeKey = nil
             }
@@ -946,16 +952,15 @@ struct UnifiedWorkspaceHubView: View {
                     .lineLimit(2)
             }
 
-            if let fb = hubModel.feedback, !fb.text.isEmpty {
-                Text(fb.text)
-                    .font(DesignFonts.body(11))
-                    .foregroundStyle((fb.isError ? palette.errFg : palette.okFg).color)
-                    .lineLimit(2)
-            }
+            FeedbackNoticeText(notice: $hubModel.feedback, fontSize: 11)
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    if activeGroups.isEmpty
+                    if !hubModel.listLoaded && activeGroups.isEmpty {
+                        DelayedLoadingIndicator("正在读取会话…")
+                            .padding(.vertical, 12)
+                            .padding(.horizontal, 10)
+                    } else if activeGroups.isEmpty
                         && hubModel.providerErrors.isEmpty
                         && (!hubModel.query.isEmpty || hubModel.workspaceFilter != .all)
                     {
@@ -1041,10 +1046,15 @@ struct UnifiedWorkspaceHubView: View {
         .padding(.bottom, 10)
     }
 
+    private var emptyStageTitle: String {
+        if !hubModel.query.isEmpty || hubModel.workspaceFilter != .all { return "无匹配会话" }
+        return hubModel.providerErrors.isEmpty ? "当前机器暂无工作区会话" : "会话列表读取失败"
+    }
+
     private func copyWorkspacePath(_ path: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
-        hubModel.feedback = UnifiedWorkspaceHubStore.FeedbackNotice(text: "已复制工作区路径", isError: false)
+        hubModel.feedback = .success("已复制工作区路径")
     }
 
     private func hubRowView(
@@ -1163,17 +1173,14 @@ struct UnifiedWorkspaceHubView: View {
             onCopy: { text, msg in
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
-                hubModel.feedback = UnifiedWorkspaceHubStore.FeedbackNotice(text: msg, isError: false)
+                hubModel.feedback = .success(msg)
             },
             onRevealInFinder: { path in
                 Task {
                     do {
                         try await FileOpenerService.revealPaths([path])
                     } catch {
-                        hubModel.feedback = UnifiedWorkspaceHubStore.FeedbackNotice(
-                            text: "无法在 Finder 中显示，请检查文件是否仍存在",
-                            isError: true
-                        )
+                        hubModel.feedback = .failure("无法在 Finder 中显示，请检查文件是否仍存在")
                     }
                 }
             },
@@ -1213,18 +1220,14 @@ struct UnifiedWorkspaceHubView: View {
             )
             .environment(\.agentHubPalette, stagePalette)
             .id("\(store.revision):hub-stage:\(entry.provider.rawValue)")
-        } else {
-            VStack(spacing: 10) {
-                Spacer()
+        } else if hubModel.listLoaded {
+            StagePlaceholderView(title: emptyStageTitle) {
                 LucideIcon(.folderGit2, size: 32)
-                    .foregroundStyle(palette.textMuted.color)
-                Text("当前机器暂无工作区会话")
-                    .font(DesignFonts.body(14, weight: .semibold))
-                    .foregroundStyle(palette.textPrimary.color)
-                Spacer()
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(palette.background.color)
+        } else {
+            DelayedLoadingIndicator("正在读取工作区会话…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(palette.background.color)
         }
     }
 }

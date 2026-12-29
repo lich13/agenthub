@@ -1,6 +1,7 @@
 private enum PreferenceKey {
     static let theme = "agenthub.theme"
     static let navCollapsed = "agenthub.nav-collapsed"
+    static let sessionGroupingPrefix = "agenthub.session-grouping."
 }
 
 import AppKit
@@ -73,6 +74,15 @@ public final class RuntimeConnectionStore: ObservableObject {
     public func toggleNavCollapsed() {
         navCollapsed.toggle()
         defaults.set(navCollapsed ? "1" : "0", forKey: PreferenceKey.navCollapsed)
+    }
+
+    func sessionGrouping(for workspace: WorkspaceId) -> ProjectWorkspaceGroupingMode {
+        defaults.string(forKey: PreferenceKey.sessionGroupingPrefix + workspace.rawValue)
+            .flatMap(ProjectWorkspaceGroupingMode.init(rawValue:)) ?? .flat
+    }
+
+    func setSessionGrouping(_ mode: ProjectWorkspaceGroupingMode, for workspace: WorkspaceId) {
+        defaults.set(mode.rawValue, forKey: PreferenceKey.sessionGroupingPrefix + workspace.rawValue)
     }
 
     public func setTheme(_ next: ThemeMode) {

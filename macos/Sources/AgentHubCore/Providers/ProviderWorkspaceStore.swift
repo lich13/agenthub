@@ -38,9 +38,10 @@ final class ProviderWorkspaceStore: ObservableObject {
     let motionObserver = AccessibilityMotionObserver.shared
 
     @Published var query: String = ""
-    @Published var groupingMode: ProjectWorkspaceGroupingMode = .flat {
+    @Published var groupingMode: ProjectWorkspaceGroupingMode {
         didSet {
             if oldValue != groupingMode {
+                store.setSessionGrouping(groupingMode, for: workspace)
                 sidebarDataRevision &+= 1
                 syncPartitionedSelection()
             }
@@ -132,8 +133,10 @@ final class ProviderWorkspaceStore: ObservableObject {
     @Published var claudeOwnershipData: ClaudeOwnershipDiagnostics?
     @Published var claudeOwnershipError: String?
     @Published var claudeOwnershipLoading: Bool = false
-    @Published var feedbackMessage: String?
+    @Published var feedback: FeedbackNotice?
     @Published var errorMessage: String?
+    /// False until the first list poll settles, so an unread list is not reported as empty.
+    @Published private(set) var listLoaded: Bool = false
 
     init(store: RuntimeConnectionStore, workspace: WorkspaceId) {
         let coord = ConversationTableCoordinator(store: store)
@@ -142,6 +145,7 @@ final class ProviderWorkspaceStore: ObservableObject {
         self.tableCoordinator = coord
         self.coordinatorRef = coord
         self.sourceRevision = store.revision
+        self.groupingMode = store.sessionGrouping(for: workspace)
         timelineWindow.objectWillChange
             .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &observations)
@@ -161,7 +165,8 @@ final class ProviderWorkspaceStore: ObservableObject {
             }
         }
         coord.onCopyFeedback = { [weak self] text in
-            self?.feedbackMessage = text
+            // The reader reports successes and failures through one text callback; every success reads "已…".
+            self?.feedback = text.hasPrefix("已") ? .success(text) : .failure(text)
         }
     }
 
@@ -331,14 +336,13 @@ final class ProviderWorkspaceStore: ObservableObject {
             if let searchSelection, searchSelection.sessionKey == key { return searchSelection }
             if let externalSeedItem, externalSeedItem.sessionKey == key { return externalSeedItem }
         }
-        let filtActive = cached.filteredActiveItems
-        if supportsWorkspaceGrouping && workspaceFilter != .all {
-            return filtActive.first
-        }
-        if !query.isEmpty {
-            return filtActive.first
-        }
-        return filtActive.first ?? activeItems.first
+        return cached.filteredActiveItems.first
+    }
+
+    /// Re-sorting the list must not swap the reader away from the session it opened by default.
+    private func pinDefaultSelection() {
+        guard query.isEmpty, let item = selectedItem, item.sessionKey != selectedKey else { return }
+        selectedKey = item.sessionKey
     }
 
     var displayedRows: [ConversationRowItem] {
@@ -399,6 +403,9 @@ final class ProviderWorkspaceStore: ObservableObject {
                 && archivedOpen == requestedArchived
         }
         guard isCurrent() else { return }
+        defer {
+            if !listLoaded, isCurrent() { listLoaded = true }
+        }
         do {
             switch provider {
             case .codex, .claudeCode, .grok, .antigravity, .dsh, .pi:
@@ -447,6 +454,7 @@ final class ProviderWorkspaceStore: ObservableObject {
                 let mapped = list.map(Self.mapGrokBotSummary)
                 if activeItems != mapped { activeItems = mapped }
             }
+            pinDefaultSelection()
             syncPartitionedSelection()
             if errorMessage != nil { errorMessage = nil }
         } catch {
@@ -554,7 +562,7 @@ final class ProviderWorkspaceStore: ObservableObject {
     func resetDetailStateForSelectionChange() {
         detailSelectionGeneration &+= 1
         errorMessage = nil
-        feedbackMessage = nil
+        feedback = nil
         currentDetailHistory = nil
         headerInlineRename = false
         claudeOwnershipKey = nil
@@ -1211,7 +1219,7 @@ final class ProviderWorkspaceStore: ObservableObject {
                 sessionKey: item.sessionKey,
                 currentlyArchived: item.archived
             )
-            feedbackMessage = item.archived ? "已恢复线程" : "已归档线程"
+            feedback = .success(item.archived ? "已恢复线程" : "已归档线程")
             if !item.archived && selectedKey == item.sessionKey && !archivedOpen {
                 selectedKey = nextFallbackKey
                 headerInlineRename = false
