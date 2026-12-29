@@ -68,7 +68,16 @@ impl Store {
             .join(".system_generated/logs");
         fs::create_dir_all(&logs).unwrap();
         let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
-        fs::write(logs.join("transcript_full.jsonl"), text).unwrap();
+        let path = logs.join("transcript_full.jsonl");
+        fs::write(&path, text).unwrap();
+        // A freshly written child still counts as handing over to its parent.
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
     }
 
     fn archive(&self, id: &str) {
@@ -216,4 +225,73 @@ fn a_result_without_its_call_counts_only_in_the_tools_own_wording() {
         extract_transcript_spawned_subagents(&store.paths, PARENT),
         [CHILD]
     );
+}
+
+const GRANDCHILD: &str = "a0000000-0000-4000-8000-000000000005";
+
+impl Store {
+    /// Holds the conversation's presence lock, as its running owner does.
+    fn lock(&self, id: &str) -> fs::File {
+        use std::os::fd::AsRawFd;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.paths.presence_dir().join(format!("{id}.lock")))
+            .unwrap();
+        // SAFETY: the descriptor belongs to `file`, which outlives the call.
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        file
+    }
+
+    fn status(&self, id: &str) -> String {
+        session_summary(&self.paths, id).unwrap().status
+    }
+}
+
+/// A finished turn that spawned `children`, none of which reported back.
+fn delegating_rows(children: &[&str]) -> Vec<Value> {
+    let mut rows = vec![
+        json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-01-01T00:00:00Z","content":"<USER_REQUEST>\nfixture\n</USER_REQUEST>"}),
+    ];
+    if !children.is_empty() {
+        rows.push(planner(
+            children.iter().map(|_| call("invoke_subagent")).collect(),
+        ));
+        rows.extend(children.iter().map(|id| result(spawned(id))));
+    }
+    rows.push(json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-01-01T00:00:03Z","content":"done"}));
+    rows
+}
+
+#[test]
+fn descendants_that_spawned_each_other_do_not_recurse_forever() {
+    let store = Store::new();
+    for id in [PARENT, OTHER, CHILD] {
+        store.pb(id);
+    }
+    store.transcript(PARENT, &delegating_rows(&[OTHER]));
+    store.transcript(OTHER, &delegating_rows(&[CHILD]));
+    store.transcript(CHILD, &delegating_rows(&[OTHER]));
+    let _lock = store.lock(PARENT);
+    assert_eq!(store.status(PARENT), "idle");
+}
+
+#[test]
+fn a_descendant_shared_by_two_branches_still_reports_its_running_state() {
+    let store = Store::new();
+    for id in [PARENT, OTHER, CHILD, GRANDCHILD] {
+        store.pb(id);
+    }
+    store.transcript(PARENT, &delegating_rows(&[OTHER, CHILD]));
+    for id in [OTHER, CHILD] {
+        store.transcript(id, &delegating_rows(&[GRANDCHILD]));
+    }
+    store.transcript(GRANDCHILD, &delegating_rows(&[]));
+    let _lock = store.lock(PARENT);
+    assert_eq!(store.status(PARENT), "idle");
+    let mut running = delegating_rows(&[]);
+    running.push(json!({"type":"GENERIC","source":"MODEL","status":"RUNNING","created_at":"2026-01-01T00:00:04Z","content":"working"}));
+    store.transcript(GRANDCHILD, &running);
+    assert_eq!(store.status(PARENT), "running");
 }

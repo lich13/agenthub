@@ -780,6 +780,7 @@ fn inspect_transcript_tail_status(
     id: &str,
     now_ms: i64,
     lock_held: bool,
+    ancestors: &mut Vec<String>,
 ) -> Option<&'static str> {
     let (transcript_path, rows) = read_transcript_tail_rows(paths, id)?;
     if rows.is_empty() {
@@ -904,11 +905,15 @@ fn inspect_transcript_tail_status(
             return Some("waiting");
         }
         for sub_id in &pending_subagents {
+            // Conversations that spawned each other are already being evaluated.
+            if ancestors.contains(sub_id) {
+                continue;
+            }
             if probe_presence_locked_shared(paths, sub_id).unwrap_or(false) {
                 return Some("running");
             }
             let sub_node =
-                evaluate_node_status_offline_with_lock(paths, sub_id, None, None, true, now_ms);
+                evaluate_node_status_under(paths, sub_id, None, None, true, now_ms, ancestors);
             if matches!(sub_node, "running" | "waiting") {
                 return Some("running");
             }
@@ -991,6 +996,27 @@ pub(crate) fn evaluate_node_status_offline_with_lock(
     inherited_lock: bool,
     now_ms: i64,
 ) -> &'static str {
+    evaluate_node_status_under(
+        paths,
+        id,
+        sqlite_status,
+        raw_summary,
+        inherited_lock,
+        now_ms,
+        &mut Vec::new(),
+    )
+}
+
+/// `ancestors` is the spawn path from the evaluated session down to `id`.
+fn evaluate_node_status_under(
+    paths: &AntigravityPaths,
+    id: &str,
+    sqlite_status: Option<&str>,
+    raw_summary: Option<&ParsedRawSummary>,
+    inherited_lock: bool,
+    now_ms: i64,
+    ancestors: &mut Vec<String>,
+) -> &'static str {
     let db_step = inspect_conv_db_steps_status(paths, id);
     let conv_db_active_fresh = matches!(
         db_step,
@@ -999,7 +1025,9 @@ pub(crate) fn evaluate_node_status_offline_with_lock(
     let lock_held = inherited_lock
         || probe_presence_locked_shared(paths, id).unwrap_or(false)
         || conv_db_active_fresh;
-    let transcript = inspect_transcript_tail_status(paths, id, now_ms, lock_held);
+    ancestors.push(id.to_owned());
+    let transcript = inspect_transcript_tail_status(paths, id, now_ms, lock_held, ancestors);
+    ancestors.pop();
     let transcript_settled = matches!(
         transcript,
         Some("finished" | "settled_idle" | "reply_needed" | "failed")
@@ -1268,7 +1296,9 @@ pub(crate) fn live_item_status(
             .and_then(parse_any_timestamp_ms)
             .is_some_and(|ms| now_ms.saturating_sub(ms) <= OFFLINE_REPLY_NEEDED_WINDOW_MS);
         if recent {
-            if let Some(tail) = inspect_transcript_tail_status(paths, id, now_ms, true) {
+            if let Some(tail) =
+                inspect_transcript_tail_status(paths, id, now_ms, true, &mut vec![id.to_owned()])
+            {
                 if matches!(tail, "running" | "waiting" | "reply_needed") {
                     return tail;
                 }
