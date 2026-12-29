@@ -33,6 +33,23 @@ fn is_active_status(status: &str) -> bool {
         .any(|s| s.eq_ignore_ascii_case(status))
 }
 
+/// Whether the thread's own row names a turn or job that has not ended.
+fn has_active_work(row: &Value) -> bool {
+    [
+        "active_turn_id",
+        "activeTurnId",
+        "active_job_id",
+        "activeJobId",
+        "running_job_id",
+        "runningJobId",
+    ]
+    .iter()
+    .any(|field| {
+        !row.get(field)
+            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+    })
+}
+
 fn has_active_job(conn: &Connection, table: &str, key: &str, id: &str) -> rusqlite::Result<bool> {
     // Table and key come from the native schema inventory. Status literals are static.
     static VALUES: std::sync::LazyLock<String> =
@@ -74,6 +91,7 @@ pub(crate) fn open(paths: &CodexPaths, writable: bool) -> Result<Connection> {
 }
 
 struct ArchiveInventory {
+    canonical_home: PathBuf,
     columns: HashSet<String>,
     job_tables: Vec<(&'static str, &'static str)>,
     index_rows: Vec<Value>,
@@ -117,10 +135,7 @@ impl ArchiveInventory {
                 }
             }
         }
-        let canonical_home = (!fs::symlink_metadata(&paths.home)?.file_type().is_symlink())
-            .then(|| fs::canonicalize(&paths.home))
-            .transpose()?
-            .context("Codex 数据目录不能是符号链接")?;
+        let canonical_home = canonical_root(&paths.home)?;
         let mut files = Vec::new();
         for root in [paths.sessions_dir(), paths.home.join("archived_sessions")] {
             if !root.exists() {
@@ -135,6 +150,7 @@ impl ArchiveInventory {
             }
         }
         Ok(Self {
+            canonical_home,
             columns,
             job_tables: tree::active_job_tables(conn)?,
             index_rows,
@@ -176,20 +192,7 @@ fn snapshot_from_inventory(
             "线程归档状态与操作不匹配，请刷新列表"
         );
     }
-    for field in [
-        "active_turn_id",
-        "activeTurnId",
-        "active_job_id",
-        "activeJobId",
-        "running_job_id",
-        "runningJobId",
-    ] {
-        ensure!(
-            row.get(field)
-                .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())),
-            "线程仍有活动任务，暂不能归档或恢复"
-        );
-    }
+    ensure!(!has_active_work(&row), "线程仍有活动任务，暂不能归档或恢复");
     for field in ["status", "state"] {
         if let Some(status) = row.get(field).and_then(Value::as_str) {
             ensure!(!is_active_status(status), "线程仍在运行，暂不能归档或恢复");
@@ -260,17 +263,14 @@ fn snapshot_from_inventory(
             digest.update(serde_json::to_vec(entry)?);
         }
     }
-    let canonical_home = (!fs::symlink_metadata(&paths.home)?.file_type().is_symlink())
-        .then(|| fs::canonicalize(&paths.home))
-        .transpose()?
-        .context("Codex 数据目录不能是符号链接")?;
     for file in &files {
         ensure!(
             file.starts_with(paths.sessions_dir())
                 || file.starts_with(paths.home.join("archived_sessions")),
             "线程文件超出原生会话目录"
         );
-        let actual = ensure_safe_path_with_canonical_root(&paths.home, &canonical_home, file)?;
+        let actual =
+            ensure_safe_path_with_canonical_root(&paths.home, &inventory.canonical_home, file)?;
         let stamp = FileStamp::of_nofollow(file).context("线程目标不是普通文件")?;
         ensure!(
             session_header_id(file)?.as_deref() == Some(id),
@@ -447,13 +447,16 @@ fn session_header_id(path: &Path) -> Result<Option<String>> {
         .map(str::to_string))
 }
 
-fn ensure_safe_path(root: &Path, path: &Path) -> Result<()> {
+fn canonical_root(root: &Path) -> Result<PathBuf> {
     ensure!(
         !fs::symlink_metadata(root)?.file_type().is_symlink(),
         "Codex 数据目录不能是符号链接"
     );
-    let canonical_root = fs::canonicalize(root)?;
-    let _ = ensure_safe_path_with_canonical_root(root, &canonical_root, path)?;
+    Ok(fs::canonicalize(root)?)
+}
+
+fn ensure_safe_path(root: &Path, path: &Path) -> Result<()> {
+    ensure_safe_path_with_canonical_root(root, &canonical_root(root)?, path)?;
     Ok(())
 }
 
