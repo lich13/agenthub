@@ -1173,7 +1173,7 @@ async fn gh_credentials_are_reread_only_when_they_may_have_changed() {
 
     // `gh auth switch` only changes the active user when a keyring holds the
     // tokens.
-    std::fs::write(&hosts, "github.com:\n    user: changed\n").unwrap();
+    std::fs::write(&hosts, "github.com:\n    user: switched\n").unwrap();
     server.set("/user", json!({"id":2,"login":"changed"}));
     assert_eq!(check!("second"), (1, 1));
     assert_eq!(*monitor.token, "second");

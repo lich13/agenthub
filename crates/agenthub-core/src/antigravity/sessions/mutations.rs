@@ -1069,11 +1069,12 @@ fn preview_from_summary(
     }
     let (_, bytes) = session_delete::size(&target_paths);
     let fingerprint = hex::encode(Sha256::digest(format!(
-        "antigravity:{}:{}:{}:{}",
+        "antigravity:{}:{}:{}:{}:{}",
         summary.id,
         summary.archived,
         bytes,
-        summary.updated_at.as_deref().unwrap_or("")
+        summary.updated_at.as_deref().unwrap_or(""),
+        id_set(&descendants)
     )));
     Ok(SessionBatchItem {
         session_key: summary.session_key,
@@ -1087,6 +1088,14 @@ fn preview_from_summary(
         descendants,
         warnings: Vec::new(),
     })
+}
+
+/// The previewed descendants as part of a fingerprint: cleaning deletes the
+/// ones it finds itself, so a changed set has to be confirmed again.
+fn id_set(ids: &[String]) -> String {
+    let mut ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    ids.join(",")
 }
 
 fn delete_session_rows_in_tx(
@@ -1942,7 +1951,8 @@ fn scan_store_orphan_subagents(
             .unwrap_or_else(|| cid.clone());
         let title = format!("{base_title} (孤立子会话 ← {direct_parent})");
         let fingerprint = hex::encode(Sha256::digest(format!(
-            "antigravity:orphan:{cid}:{bytes}:{direct_parent}"
+            "antigravity:orphan:{cid}:{bytes}:{direct_parent}:{}",
+            id_set(&descendants)
         )));
         out.push(VerifiedOrphanSubagent {
             id: cid.clone(),

@@ -14,10 +14,12 @@ use std::{
 
 use super::{
     directory, ensure_no_running_dsh_process, file_stamp, first_line, leaf_first, log_reader,
-    once_a_second, read_bounded, registry, regular_file, remove_cache, remove_references,
-    remove_session, save_registry, standard_layout, valid_id, DshPaths, BATCH_TTL, HEADER_LIMIT,
-    RESUME_PINS,
+    read_bounded, registry, regular_file, remove_cache, remove_references, remove_session,
+    save_registry, standard_layout, valid_id, DshPaths, HEADER_LIMIT, RESUME_PINS,
 };
+
+/// How long one session list serves the items of a batch.
+const SESSION_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 use crate::{
     provider_sessions::{
         matches_query, newest_first, paginate_provider_detail, ProviderDetailRequest,
@@ -1701,10 +1703,9 @@ fn preview_from_sessions(
     })
 }
 
-/// Executes the items of one confirmed batch. They share a session list and a
-/// check that DSH is stopped, each at most a second old, instead of reading
-/// every session header and the process table per item. Locks, ownership of
-/// the descendants and results stay with each item.
+/// Executes the items of one confirmed batch. They share a session list at
+/// most a second old instead of reading every session header per item. The
+/// check that DSH is stopped, locks, ownership and results stay with each item.
 pub struct Batch<'a> {
     paths: &'a DshPaths,
     check_stopped: Box<dyn Fn() -> Result<()> + 'a>,
@@ -1713,7 +1714,7 @@ pub struct Batch<'a> {
 
 impl<'a> Batch<'a> {
     pub fn new(paths: &'a DshPaths) -> Self {
-        Self::with_check(paths, once_a_second(|| check_host_dsh_stopped_for(paths)))
+        Self::with_check(paths, || check_host_dsh_stopped_for(paths))
     }
 
     fn with_check(paths: &'a DshPaths, check_stopped: impl Fn() -> Result<()> + 'a) -> Self {
@@ -1757,7 +1758,7 @@ impl<'a> Batch<'a> {
         let index = registry(paths)?;
         // A session the shared list does not know yet gets one fresh look.
         let known = self.sessions.as_ref().is_some_and(|(all, at)| {
-            at.elapsed() < BATCH_TTL && all.iter().any(|session| session.id == key)
+            at.elapsed() < SESSION_LIST_TTL && all.iter().any(|session| session.id == key)
         });
         if !known {
             self.sessions = None;
@@ -1795,6 +1796,16 @@ impl<'a> Batch<'a> {
                     bail!("会话或子会话正在 DeepSeek Harness 中运行，请先退出后再删除");
                 };
                 leases.push(lease);
+                // The list may predate the lock: what goes now still has to be
+                // the session that was judged, under the same parent.
+                let current = discover_session(s.dir.clone(), s.project_key.clone(), id)?;
+                ensure!(
+                    current.is_some_and(|now| {
+                        now.parent_subagent_of == s.parent_subagent_of
+                            && now.is_subagent() == s.is_subagent()
+                    }),
+                    "DSH 会话已变化，请重新预览后再删除"
+                );
             }
         }
 
@@ -1912,14 +1923,11 @@ mod tests {
 
         // One batch: an item that fails leaves the others alone, and a
         // session created meanwhile is found as well.
-        let checks = std::cell::Cell::new(0);
-        let mut batch = Batch::with_check(
-            &paths,
-            super::once_a_second(|| {
-                checks.set(checks.get() + 1);
-                Ok(())
-            }),
-        );
+        let running = std::cell::Cell::new(false);
+        let mut batch = Batch::with_check(&paths, || {
+            ensure!(!running.get(), "running");
+            Ok(())
+        });
         let mut delete = |key: &str, children: &[String]| {
             batch.execute(key, SessionOperation::Delete, children, true)
         };
@@ -1935,21 +1943,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(delete("late", &[]).unwrap().deleted_ids, ["late"]);
+        // DSH started again, or the child moved to another parent, since the
+        // previous item.
+        running.set(true);
+        assert!(delete("root", &children).is_err());
+        running.set(false);
+        let log = home.join("sessions/project/child/session.v4.jsonl");
+        let header = fs::read_to_string(&log).unwrap();
+        fs::write(&log, header.replace("\"root\"", "\"elsewhere\"")).unwrap();
+        assert!(delete("root", &children).is_err());
+        assert!(log.exists() && home.join("sessions/project/root").exists());
+        fs::write(&log, header).unwrap();
         assert_eq!(
             delete("root", &children).unwrap().deleted_ids,
             ["child", "root"]
         );
         assert!(delete("root", &children).is_err(), "already deleted");
         drop(batch);
-        assert_eq!(checks.get(), 1);
-
-        let refused = std::cell::Cell::new(0);
-        let check = super::once_a_second(|| {
-            refused.set(refused.get() + 1);
-            bail!("running")
-        });
-        assert!(check().is_err() && check().is_err());
-        assert_eq!(refused.get(), 2, "a refusal is checked again");
         fs::remove_dir_all(home).unwrap();
     }
 

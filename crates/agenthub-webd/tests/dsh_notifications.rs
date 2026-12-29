@@ -158,6 +158,28 @@ impl Fixture {
         )
         .unwrap();
     }
+    /// A completed turn whose command, started before its end, still runs
+    /// while the returned session lock is held.
+    fn commanded_session(&self, id: &str) -> fs::File {
+        self.session(id, "completion");
+        let directory = self.paths.home.join("sessions/project").join(id);
+        let log = directory.join("session.v4.jsonl");
+        let mut rows: Vec<Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let time = rows[1]["time"].clone();
+        rows.insert(2, json!({"type":"job/registered","time":time,"data":{"jobId":"job","owner":id,"kind":"bash","startedAt":time}}));
+        for (seq, row) in rows.iter_mut().skip(1).enumerate() {
+            row["seq"] = json!(seq);
+        }
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&log, text).unwrap();
+        let lock = fs::File::create(directory.join("session.lock")).unwrap();
+        lock.lock().unwrap();
+        lock
+    }
     fn stage(&self) {
         let scan = notifications::scan(&self.paths).unwrap();
         assert_eq!(scan.errors, 0);
@@ -292,27 +314,7 @@ fn built_cli_delivers_four_categories_once_and_preserves_claims_after_restart() 
 fn built_cli_holds_a_completion_while_its_command_runs() {
     let f = Fixture::new();
     let ids = ["running", "exited", "settled", "resumed"];
-    let locks = ids.map(|id| {
-        f.session(id, "completion");
-        let directory = f.paths.home.join("sessions/project").join(id);
-        // The command starts before the turn ends and outlives it.
-        let log = directory.join("session.v4.jsonl");
-        let mut rows: Vec<Value> = fs::read_to_string(&log)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        let time = rows[1]["time"].clone();
-        rows.insert(2, json!({"type":"job/registered","time":time,"data":{"jobId":"job","owner":id,"kind":"bash","startedAt":time}}));
-        for (seq, row) in rows.iter_mut().skip(1).enumerate() {
-            row["seq"] = json!(seq);
-        }
-        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
-        fs::write(&log, text).unwrap();
-        let lock = fs::File::create(directory.join("session.lock")).unwrap();
-        lock.lock().unwrap();
-        lock
-    });
+    let locks = ids.map(|id| f.commanded_session(id));
     f.stage();
     let count = |status: &str| {
         Connection::open(f.db.path())
@@ -340,6 +342,30 @@ fn built_cli_holds_a_completion_while_its_command_runs() {
     f.wait(|| (count("held"), count("sent"), count("skipped")) == (1, 2, 1));
     drop(monitor);
     assert_eq!(f.requests.lock().unwrap().len(), 2);
+}
+#[test]
+fn built_cli_drops_a_released_completion_when_a_new_turn_precedes_its_retry() {
+    let f = Fixture::new();
+    let lock = f.commanded_session("fixture");
+    f.stage();
+    let monitor = f.monitor();
+    f.wait(|| f.status("held"));
+    drop(monitor);
+    f.code.store(503, Ordering::Relaxed);
+    lock.unlock().unwrap();
+    let monitor = f.monitor();
+    f.wait(|| f.status("waiting_retry"));
+    drop(monitor);
+    f.append("fixture", json!({"type":"turn/start","seq":4,"time":jiff::Timestamp::now().as_millisecond(),"data":{"turn":2}}));
+    Connection::open(f.db.path())
+        .unwrap()
+        .execute("UPDATE probe_notification_deliveries SET next_ms=0", [])
+        .unwrap();
+    f.code.store(200, Ordering::Relaxed);
+    let monitor = f.monitor();
+    f.wait(|| f.status("skipped"));
+    drop(monitor);
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
 }
 #[test]
 fn built_cli_rechecks_answer_and_recovered_failure_before_retry() {

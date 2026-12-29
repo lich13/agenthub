@@ -350,14 +350,15 @@ pub fn background_work(
     Ok(turn_background(paths, thread_id, turn_id)?.0)
 }
 
-/// When a completed turn left commands running, the time the turn ended.
+/// When a completed turn left commands running, the time the turn ended. An
+/// unreadable writer lock does not make them finished.
 pub fn unfinished_turn_ended_ms(
     paths: &CodexPaths,
     thread_id: &str,
     turn_id: Option<&str>,
 ) -> Result<Option<i64>> {
     let (work, ended_ms) = turn_background(paths, thread_id, turn_id)?;
-    Ok(ended_ms.filter(|_| work == BackgroundWork::Running))
+    Ok(ended_ms.filter(|_| matches!(work, BackgroundWork::Running | BackgroundWork::Unknown)))
 }
 
 fn turn_background(

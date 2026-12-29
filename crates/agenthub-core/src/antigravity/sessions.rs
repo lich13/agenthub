@@ -5900,6 +5900,31 @@ mod tests {
         let cands_with_desc = preview_unified_cleanup_candidates(&paths).unwrap();
         assert_eq!(cands_with_desc.len(), 1);
         let fp_subtree = cands_with_desc[0].fingerprint.clone().unwrap();
+        // A descendant recorded after the preview, without a byte on disk, was
+        // never confirmed.
+        let late_desc = uuid::Uuid::new_v4().to_string();
+        let parents = Connection::open(root.join("conversation_summaries.db")).unwrap();
+        parents
+            .execute(
+                "INSERT INTO conversation_parents VALUES (?1, ?2)",
+                [&late_desc, &orphan_bad],
+            )
+            .unwrap();
+        let late = execute_unified_cleanup_targets(
+            &paths,
+            &[(orphan_bad.clone(), Some(fp_subtree.clone()))],
+        )
+        .unwrap();
+        assert!(matches!(
+            &late[0].1,
+            UnifiedAntigravityStepOutcome::Skipped(_)
+        ));
+        parents
+            .execute(
+                "DELETE FROM conversation_parents WHERE conversation_id = ?1",
+                [&late_desc],
+            )
+            .unwrap();
         std::os::unix::fs::symlink(
             &dummy,
             root.join("presence")

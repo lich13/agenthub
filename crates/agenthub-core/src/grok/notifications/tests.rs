@@ -637,6 +637,20 @@ fn a_silent_wake_up_speaks_for_the_completion_it_replaces() {
 }
 
 #[test]
+fn a_silent_wake_up_may_end_after_the_cap_it_started_before() {
+    let session = Session::new();
+    session.start(0, "Build it");
+    session.background(10, "shell");
+    session.end(1_000, "p1", "Builds in the background.");
+    let first = session.last();
+    session.complete(BACKGROUND_HOLD_CAP_MS, "shell", true);
+    session.start(BACKGROUND_HOLD_CAP_MS + 500, "woken");
+    session.end(BACKGROUND_HOLD_CAP_MS + 60_000, "task-completed-shell", "");
+    assert_eq!(session.events().len(), 2);
+    assert_eq!(session.last().body, first.body);
+}
+
+#[test]
 fn a_silent_turn_never_borrows_an_answer_without_proof() {
     // Each case: the silent turn's start, prompt text and prompt id.
     for (at, ask, prompt) in [

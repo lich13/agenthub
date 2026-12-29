@@ -427,10 +427,10 @@ fn finished_turns(
         let work = &ledger.turns[ending];
         let mut answered_ms = end_ms;
         if body.trim().is_empty() {
-            // Past the cap the held completion went out on its own.
+            // A turn that starts past the cap finds the held completion sent.
             let Some(held) = held.filter(|held| {
                 work.woken.iter().any(|task| held.tasks.contains(task))
-                    && end_ms - held.ended_ms < BACKGROUND_HOLD_CAP_MS
+                    && start_ms - held.ended_ms < BACKGROUND_HOLD_CAP_MS
             }) else {
                 settled = settled.min(unsettled);
                 continue;

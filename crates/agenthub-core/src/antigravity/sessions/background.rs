@@ -34,7 +34,7 @@ fn command_steps(store: &AntigravityPaths, id: &str) -> Result<Arc<Vec<Value>>> 
     if let Some(stamp) =
         stamp.filter(|stamp| FileStamp::sqlite_read_pair(&db_path).as_ref() == Some(stamp))
     {
-        let weight = 64 + steps.len() as u64 * 1024;
+        let weight = 64 + steps.iter().map(json_value_weight).sum::<u64>();
         COMMAND_STEPS_CACHE.insert(db_path, stamp, steps.clone(), weight);
     }
     Ok(steps)
@@ -97,8 +97,14 @@ pub fn running_command_steps(store: &AntigravityPaths, id: &str) -> Result<Vec<V
 }
 
 /// The commands a conversation left running, from its whole transcript and the
-/// states its database keeps for them.
-fn offline_task_work(store: &AntigravityPaths, id: &str, now_ms: i64) -> Result<TaskWork> {
+/// states its database keeps for them. See [`TurnPendingWork::task_work`] for
+/// `as_of_ms`.
+fn offline_task_work(
+    store: &AntigravityPaths,
+    id: &str,
+    now_ms: i64,
+    as_of_ms: i64,
+) -> Result<TaskWork> {
     let mut work = match inspect_offline_transcript_cached(store, id)? {
         // Every start is in the transcript; most conversations have none open.
         Some(turn) if !turn.tasks.has_tasks() => return Ok(TaskWork::Settled),
@@ -111,7 +117,7 @@ fn offline_task_work(store: &AntigravityPaths, id: &str, now_ms: i64) -> Result<
             work.note_task_step(step);
         }
     }
-    Ok(work.task_work(&BTreeMap::new(), false, Some(now_ms)))
+    Ok(work.task_work(&BTreeMap::new(), false, Some(now_ms), Some(as_of_ms)))
 }
 
 /// Whether the agent that had the conversation open has quit, and its commands
@@ -128,7 +134,10 @@ fn owner_exited(store: &AntigravityPaths, id: &str) -> Result<bool> {
 /// Whether a completion read offline has to wait for a background command.
 pub(super) fn offline_completion_is_held(store: &AntigravityPaths, id: &str) -> Result<bool> {
     let now_ms = jiff::Timestamp::now().as_millisecond();
-    Ok(offline_task_work(store, id, now_ms)?.may_wake(Some(now_ms)) && !owner_exited(store, id)?)
+    Ok(
+        offline_task_work(store, id, now_ms, now_ms)?.may_wake(Some(now_ms))
+            && !owner_exited(store, id)?,
+    )
 }
 
 /// What became of the commands behind a held completion that was read offline.
@@ -158,13 +167,15 @@ pub fn offline_background_work(
         return Ok(BackgroundWork::Exited);
     }
     let now_ms = jiff::Timestamp::now().as_millisecond();
-    Ok(match offline_task_work(store, id, now_ms)? {
-        TaskWork::Running => BackgroundWork::Running,
-        TaskWork::Ended(Some(at_ms)) => BackgroundWork::Finished { at_ms },
-        TaskWork::Settled | TaskWork::Ended(None) => BackgroundWork::Finished {
-            at_ms: held.timestamp_ms,
+    Ok(
+        match offline_task_work(store, id, now_ms, held.timestamp_ms)? {
+            TaskWork::Running => BackgroundWork::Running,
+            TaskWork::Ended(Some(at_ms)) => BackgroundWork::Finished { at_ms },
+            TaskWork::Settled | TaskWork::Ended(None) => BackgroundWork::Finished {
+                at_ms: held.timestamp_ms,
+            },
         },
-    })
+    )
 }
 
 /// The app's stream for `held`, rebuilt from the conversation database once no

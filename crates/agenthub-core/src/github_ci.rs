@@ -487,15 +487,13 @@ struct Cached {
     value: CachedValue,
     next: Option<String>,
 }
-/// The state of gh's account file, without its contents.
-type CredentialSource = (FileStamp, String);
 pub struct Monitor {
     client: Client,
     cache: HashMap<String, Cached>,
     token: zeroize::Zeroizing<String>,
     hosts_file: Option<PathBuf>,
     /// What `hosts_file` was when gh returned `token`.
-    token_source: Option<CredentialSource>,
+    token_source: Option<FileStamp>,
     token_due_ms: i64,
     retry_at: i64,
     api: String,
@@ -859,7 +857,7 @@ impl Monitor {
         time: i64,
     ) -> Result<Account> {
         // Taken before gh runs, so a switch meanwhile shows up next time.
-        let source = self.credential_source();
+        let source = self.hosts_file.as_deref().and_then(FileStamp::of_followed);
         if !refresh
             && !self.token.is_empty()
             && time < self.token_due_ms
@@ -881,12 +879,6 @@ impl Monitor {
         self.token_source = source;
         self.token_due_ms = time + TOKEN_READ_MS;
         self.account().await
-    }
-    fn credential_source(&self) -> Option<CredentialSource> {
-        let path = self.hosts_file.as_deref()?;
-        let stamp = FileStamp::of_followed(path)?;
-        let content = zeroize::Zeroizing::new(std::fs::read(path).ok()?);
-        Some((stamp, crate::sha256_hex(content.as_slice())))
     }
     async fn account(&mut self) -> Result<Account> {
         let (CachedValue::Account(account), _) = self
@@ -1248,7 +1240,7 @@ fn retain_summaries(runs: &mut [Run]) {
     });
 }
 /// Where gh records the active account of each host. Without a system keyring
-/// it holds the tokens as well.
+/// it holds the tokens as well, so it is only ever stamped, never read.
 fn gh_hosts_file() -> Option<PathBuf> {
     let dir = |key| {
         std::env::var_os(key)

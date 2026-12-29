@@ -168,6 +168,12 @@ fn a_released_or_removed_writer_lock_means_the_commands_are_gone() {
     // A lock that cannot be examined proves nothing.
     fs::create_dir(fixture.lock_path()).unwrap();
     assert_eq!(fixture.work("turn-1").unwrap(), BackgroundWork::Unknown);
+    assert!(
+        unfinished_turn_ended_ms(&fixture.paths, THREAD, Some("turn-1"))
+            .unwrap()
+            .is_some(),
+        "the commands were last seen running, so the completion waits"
+    );
 }
 
 #[test]

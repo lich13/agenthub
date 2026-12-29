@@ -148,6 +148,7 @@ impl TurnWindow<'_> {
                     &self.ctx.tasks,
                     self.ctx.has_active_child_processes,
                     self.ctx.now_ms,
+                    None,
                 )
                 .outlived(timestamp_ms)
             {
@@ -411,7 +412,7 @@ pub(super) fn evaluate_trajectory(
         || waiting_steps_non_empty;
     let work = collect_turn_pending_work(id, summary_trajectory_id, &ctx.earlier_tasks, steps);
     let awaits_subagents = work.awaits_subagents(id, &ctx.subagents, ctx.now_ms);
-    let task_work = work.task_work(&ctx.tasks, ctx.has_active_child_processes, ctx.now_ms);
+    let task_work = work.task_work(&ctx.tasks, ctx.has_active_child_processes, ctx.now_ms, None);
     let background = not_fully_idle || task_work.may_wake(ctx.now_ms);
     let summary_modified_ms = native_probe::timestamp(&summary["lastModifiedTime"])
         .or_else(|| native_probe::timestamp(&summary["createdTime"]));

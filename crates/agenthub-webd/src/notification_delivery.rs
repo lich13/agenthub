@@ -1072,6 +1072,11 @@ async fn source_state(
     candidate: &Candidate,
     recheck: bool,
 ) -> SourceState {
+    // A completion that was held goes out late, so a turn that started since
+    // its release still replaces it.
+    if candidate.held() && background_work(config, candidate).await == BackgroundWork::Superseded {
+        return SourceState::Obsolete;
+    }
     match &candidate.source {
         Source::ClaudeHook {
             hook,
@@ -1448,6 +1453,12 @@ pub(crate) async fn review_held(db: &PanelDb, load_config: &ConfigLoader<'_>) ->
 }
 
 async fn hold_decision(config: &Config, candidate: &Candidate) -> HoldDecision {
+    background_work(config, candidate)
+        .await
+        .decide(candidate.event_ms, Timestamp::now().as_millisecond())
+}
+
+async fn background_work(config: &Config, candidate: &Candidate) -> BackgroundWork {
     let work = match &candidate.source {
         Source::Native { delivery }
             if delivery.provider == native_probe::NativeProvider::Antigravity =>
@@ -1486,7 +1497,6 @@ async fn hold_decision(config: &Config, candidate: &Candidate) -> HoldDecision {
     };
     // A read error says nothing about the work; the cap still ends the hold.
     work.unwrap_or(BackgroundWork::Unknown)
-        .decide(candidate.event_ms, Timestamp::now().as_millisecond())
 }
 
 async fn blocking_background_work(

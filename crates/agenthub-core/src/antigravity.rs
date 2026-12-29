@@ -867,11 +867,14 @@ impl TurnPendingWork {
         })
     }
 
+    /// `as_of_ms` is when an open step is judged: now, or the end of the turn
+    /// a held completion belongs to, whose wait has a limit of its own.
     pub(crate) fn task_work(
         &self,
         tasks: &BTreeMap<String, TaskLiveness>,
         has_active_child_processes: bool,
         now_ms: Option<i64>,
+        as_of_ms: Option<i64>,
     ) -> TaskWork {
         if self.pending_tasks.is_empty() {
             return TaskWork::Settled;
@@ -891,7 +894,8 @@ impl TurnPendingWork {
             let started_ms = rec.moved_ms.max(rec.created_ms).max(log_ms);
             let open_step = rec.step_running
                 && started_ms.is_none_or(|ms| {
-                    now_ms.saturating_sub(ms) < native_probe::BACKGROUND_HOLD_CAP_MS
+                    as_of_ms.unwrap_or(now_ms).saturating_sub(ms)
+                        < native_probe::BACKGROUND_HOLD_CAP_MS
                 });
             if open_step
                 || log.is_some_and(|t| t.active)
@@ -917,7 +921,7 @@ impl TurnPendingWork {
     ) -> bool {
         self.awaits_subagents(id, subagents, now_ms)
             || self
-                .task_work(tasks, has_active_child_processes, now_ms)
+                .task_work(tasks, has_active_child_processes, now_ms, None)
                 .may_wake(now_ms)
     }
 }
@@ -990,6 +994,7 @@ pub fn background_work(
         &ctx.tasks,
         ctx.has_active_child_processes,
         ctx.now_ms,
+        Some(held.timestamp_ms),
     );
     // An event withheld for now means the turn is busy again without a new step.
     if work == TaskWork::Running

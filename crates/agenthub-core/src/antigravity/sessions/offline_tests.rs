@@ -360,7 +360,7 @@ fn a_locked_database_fails_the_read_instead_of_leaving_an_empty_history_behind()
 struct Commanded {
     store: Store,
     conn: Connection,
-    /// The command's start; the turn ended ten seconds later.
+    /// The command's start; the turn ended ten seconds later unless `aged`.
     started: jiff::Timestamp,
     rows: Vec<Value>,
 }
@@ -369,11 +369,18 @@ const EXECUTION: &str = "b0000000-0000-4000-8000-000000000001";
 
 impl Commanded {
     fn new(command: Value) -> Self {
+        Self::aged(command, 60, 10)
+    }
+
+    /// The command started `age` seconds ago, and `reply` seconds before the
+    /// turn ended.
+    fn aged(command: Value, age: i64, reply: i64) -> Self {
         let store = Store::new();
         let conn = store.db(PARENT, None, PARENT);
-        let started =
-            jiff::Timestamp::from_millisecond(jiff::Timestamp::now().as_millisecond() - 60_000)
-                .unwrap();
+        let started = jiff::Timestamp::from_millisecond(
+            jiff::Timestamp::now().as_millisecond() - age * 1_000,
+        )
+        .unwrap();
         let mut fixture = Self {
             store,
             conn,
@@ -385,7 +392,7 @@ impl Commanded {
             json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":fixture.stamp(-2),"content":"<USER_REQUEST>\nfixture\n</USER_REQUEST>"}),
             json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":fixture.stamp(-1),"tool_calls":[command]}),
             json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":fixture.stamp(0),"content":format!("Created At: {}\nTool is running as a background task with task id: {task}\nTask Description: sleep 600\nTask logs are available at: file:///fixture/task-2.log", fixture.at(0))}),
-            json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":fixture.stamp(10),"content":"started"}),
+            json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":fixture.stamp(reply),"content":"started"}),
         ];
         fixture.write();
         for (idx, step_type) in [(0, 14), (1, 15), (2, 132), (3, 15)] {
@@ -428,9 +435,11 @@ impl Commanded {
     }
 
     fn running() -> Self {
-        Self::new(
-            json!({"name":"run_command","args":{"CommandLine":"\"sleep 600\"","IsDaemon":"false","WaitMsBeforeAsync":"500"}}),
-        )
+        Self::new(Self::sleep())
+    }
+
+    fn sleep() -> Value {
+        json!({"name":"run_command","args":{"CommandLine":"\"sleep 600\"","IsDaemon":"false","WaitMsBeforeAsync":"500"}})
     }
 
     fn at(&self, secs: i64) -> jiff::Timestamp {
@@ -552,6 +561,21 @@ fn an_offline_completion_waits_for_its_command_and_yields_to_the_wake_up() {
     turn.rows.push(json!({"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":turn.stamp(20),"content":"<USER_REQUEST>\nnext\n</USER_REQUEST>"}));
     turn.write();
     assert_eq!(turn.work(&held), BackgroundWork::Superseded);
+}
+
+#[test]
+fn a_held_completion_waits_from_the_end_of_its_turn_not_the_start_of_its_command() {
+    const HOUR: i64 = 60 * 60;
+    let turn = Commanded::aged(Commanded::sleep(), 5 * HOUR, 3 * HOUR);
+    let _lock = turn.store.lock(PARENT);
+    assert_eq!(turn.work(&turn.completion()), BackgroundWork::Running);
+    // A step that was already that old when the turn ended was never closed.
+    let turn = Commanded::aged(Commanded::sleep(), 6 * HOUR, 5 * HOUR);
+    let _lock = turn.store.lock(PARENT);
+    assert!(matches!(
+        turn.work(&turn.completion()),
+        BackgroundWork::Finished { .. }
+    ));
 }
 
 #[test]
