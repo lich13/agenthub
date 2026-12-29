@@ -104,7 +104,6 @@ struct ProbeWorkspaceView: View {
     @State private var integrationStatus = ProbeIntegrationStatusState()
     @State private var pendingHookDialog: PendingHookDialog?
     @State private var hookBusy: Bool = false
-    @State private var machineEpoch: UInt64 = 0
     @State private var refreshToken: UInt64 = 0
     @State private var statusEventsSeq: UInt64 = 0
 
@@ -156,7 +155,6 @@ struct ProbeWorkspaceView: View {
         Binding(
             get: { disclosureRules.isExpanded(section) },
             set: { next in
-                disclosureRules.resetIfMachineChanged(store.machineScope)
                 disclosureRules.setExpanded(section, next)
             }
         )
@@ -437,25 +435,8 @@ struct ProbeWorkspaceView: View {
             else { return }
             Task { await refreshAll(force: true) }
         }
-        .task(id: store.machineScope) {
-            machineEpoch &+= 1
-            refreshToken &+= 1
-            statusEventsSeq &+= 1
-            loadingStatus = false
-            saving = false
-            hookBusy = false
-            disclosureRules.resetIfMachineChanged(store.machineScope)
-            settingsSync.reset(revision: store.revision)
-            status = nil
-            statusError = nil
-            events = []
-            eventsLoaded = false
-            eventsError = nil
-            saveMessage = nil
-            actionMessage = nil
-            job = ProbeJobState()
-            pendingHookDialog = nil
-            integrationStatus.reset()
+        // The shell rebuilds this page for every connection revision, so its state never outlives a machine.
+        .task {
             await refreshAll(force: false)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
@@ -1284,14 +1265,12 @@ struct ProbeWorkspaceView: View {
     private func saveSettings(scope: ProbeSettingsSaveScope) async -> Bool {
         guard let submittedDraft = settingsSync.draft, !saving, store.revision == settingsSync.draftRevision else { return false }
         let boundRevision = settingsSync.draftRevision
-        let epoch = machineEpoch
         saveTarget = scope
         saveMessage = nil
 
         if scope == .settings {
             let errs = submittedDraft.validationErrors(for: .settings)
             if let first = errs.first {
-                disclosureRules.resetIfMachineChanged(store.machineScope)
                 disclosureRules.setExpanded(.advanced, true)
                 saveMessage = (.danger, first)
                 return false
@@ -1299,11 +1278,7 @@ struct ProbeWorkspaceView: View {
         }
 
         saving = true
-        defer {
-            if machineEpoch == epoch {
-                saving = false
-            }
-        }
+        defer { saving = false }
         do {
             let payload = try submittedDraft.buildSavePayload(for: scope)
             let saved: ProbeSettingsView = try await store.rpc(
@@ -1311,7 +1286,7 @@ struct ProbeWorkspaceView: View {
                 args: ["settings": .object(payload)],
                 at: boundRevision
             )
-            guard store.revision == boundRevision, machineEpoch == epoch else { return false }
+            guard store.revision == boundRevision else { return false }
             settingsSync.applySavedSettings(
                 saved,
                 submittedDraft: submittedDraft,
@@ -1321,7 +1296,7 @@ struct ProbeWorkspaceView: View {
             saveMessage = (.success, "设置已保存")
             return true
         } catch {
-            guard store.revision == boundRevision, machineEpoch == epoch else { return false }
+            guard store.revision == boundRevision else { return false }
             saveMessage = (.danger, error.localizedDescription)
             if scope == .bark {
                 disclosureRules.observeIssue(
@@ -1344,19 +1319,18 @@ struct ProbeWorkspaceView: View {
 
     private func startProbeJob(_ command: String, label: String, revision: UInt64) async {
         guard !jobBusy, store.revision == revision else { return }
-        let epoch = machineEpoch
         actionMessage = nil
         job.begin(command)
         do {
             let res: StartedJobResponse = try await store.rpc(command, at: revision)
-            guard store.revision == revision, machineEpoch == epoch else { return }
+            guard store.revision == revision else { return }
             job.started(jobId: res.jobId)
             store.trackStartedJob(res.jobId)
             if command != ProbeJobState.barkTest {
                 actionMessage = (.success, "\(label) 已开始")
             }
         } catch {
-            guard store.revision == revision, machineEpoch == epoch else { return }
+            guard store.revision == revision else { return }
             job.startFailed(error.localizedDescription)
             if command == ProbeJobState.barkTest {
                 disclosureRules.observeIssue(
@@ -1381,13 +1355,8 @@ struct ProbeWorkspaceView: View {
             )
             return
         }
-        let epoch = machineEpoch
         hookBusy = true
-        defer {
-            if machineEpoch == epoch {
-                hookBusy = false
-            }
-        }
+        defer { hookBusy = false }
         do {
             // Both are written on the selected machine, remote included.
             let st = dialog.isPiExtension
@@ -1398,11 +1367,11 @@ struct ProbeWorkspaceView: View {
                     store: store,
                     at: dialog.revision
                 )
-            guard store.revision == dialog.revision, machineEpoch == epoch else { return }
+            guard store.revision == dialog.revision else { return }
             integrationStatus.applyWrite(st, for: dialog.provider)
             actionMessage = (.success, dialog.isPiExtension ? "\(dialog.name) 扩展已更新" : "\(dialog.name) Hook 已更新")
         } catch {
-            guard store.revision == dialog.revision, machineEpoch == epoch else { return }
+            guard store.revision == dialog.revision else { return }
             actionMessage = (.danger, error.localizedDescription)
         }
     }

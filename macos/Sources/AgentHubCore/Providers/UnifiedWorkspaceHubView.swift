@@ -1087,7 +1087,6 @@ struct UnifiedWorkspaceHubView: View {
             idLine: (entry.provider == .claudeCode && item.title != item.nativeId) ? item.nativeId : nil,
             subtitle: subtitle,
             inlinePreview: item.previewText,
-            isCodexCompactRow: entry.provider == .codex,
             statusText: item.statusText,
             running: item.running,
             storageSize: item.storageSize,

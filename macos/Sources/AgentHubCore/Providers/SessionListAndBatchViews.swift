@@ -26,252 +26,103 @@ enum ProviderMenuMatrixBuilder {
         onRevealInFinder: @escaping (String) -> Void,
         onDelete: (() -> Void)?
     ) -> [SessionMenuAction] {
+        let wording = wording(for: provider)
         var list: [SessionMenuAction] = []
-        let resolvedRenameReason: String? = !canRename
-            ? (renameBlockReason ?? (archived ? "已归档线程不可改名" : "当前线程不可改名"))
-            : nil
-        let revealReason: String? = !isLocalMachine
-            ? "仅可在本机 Finder 中显示本机会话"
-            : (path.isEmpty ? "当前会话暂无本地文件路径" : nil)
 
-        func appendHeaderCopyReplyIfNeeded() {
-            guard isHeaderMenu else { return }
-            if let reply = latestReplyText, !reply.isEmpty {
-                list.append(SessionMenuAction(
-                    id: "copy-reply",
-                    label: "复制答复",
-                    icon: .copy,
-                    run: { onCopy(reply, "已复制答复") }
-                ))
-            } else {
-                list.append(SessionMenuAction(
-                    id: "copy-reply",
-                    label: "复制答复",
-                    icon: .copy,
-                    disabled: true,
-                    reason: "当前会话暂无可复制的助手答复",
-                    run: {}
-                ))
-            }
-        }
-
-        switch provider {
-        case .codex:
-            if let onRename {
-                list.append(SessionMenuAction(
-                    id: "rename",
-                    label: "改名",
-                    icon: .pencil,
-                    disabled: !canRename || busy,
-                    reason: resolvedRenameReason,
-                    run: onRename
-                ))
-            }
-            if let onToggleArchive {
-                let archiveLabel = archived ? (isHeaderMenu ? "取消归档" : "恢复") : "归档"
-                list.append(SessionMenuAction(
-                    id: archived ? "restore" : "archive",
-                    label: archiveLabel,
-                    icon: archived ? .archiveRestore : .archive,
-                    disabled: !canArchive || busy,
-                    reason: !canArchive ? archiveBlockReason : nil,
-                    run: onToggleArchive
-                ))
-            }
-            appendHeaderCopyReplyIfNeeded()
-            list.append(SessionMenuAction(id: "copy-id", label: "复制 ID", icon: .copy, run: { onCopy(id, "已复制") }))
-            list.append(SessionMenuAction(id: "copy-path", label: "复制路径", icon: .copy, disabled: path.isEmpty, run: { onCopy(path, "已复制") }))
-            if let cmd = HistoryAndResumeHelpers.threadResumeCommand(id) {
-                list.append(SessionMenuAction(id: "copy-resume", label: "复制恢复命令", icon: .copy, run: { onCopy(cmd, "已复制") }))
-            }
+        func copyAction(_ actionId: String, _ label: String, icon: LucideIconName = .copy, _ text: String, _ subject: String) {
             list.append(SessionMenuAction(
-                id: "reveal",
-                label: "在 Finder 中显示",
-                icon: .folderOpen,
-                disabled: !isLocalMachine || path.isEmpty,
-                reason: revealReason,
-                run: { onRevealInFinder(path) }
-            ))
-            if let onDelete {
-                list.append(SessionMenuAction(
-                    id: "delete",
-                    label: "永久删除",
-                    icon: .trash2,
-                    danger: true,
-                    disabled: !canDelete || busy,
-                    reason: !canDelete ? deleteBlockReason : nil,
-                    run: onDelete
-                ))
-            }
-
-        case .claudeCode:
-            if let onRename {
-                list.append(SessionMenuAction(
-                    id: "rename",
-                    label: "改名",
-                    icon: .pencil,
-                    disabled: !canRename || busy,
-                    reason: resolvedRenameReason,
-                    run: onRename
-                ))
-            }
-            appendHeaderCopyReplyIfNeeded()
-            list.append(SessionMenuAction(id: "copy-id", label: "复制线程 ID", icon: .copy, run: { onCopy(id, "已复制") }))
-            list.append(SessionMenuAction(id: "copy-path", label: "复制文件路径", icon: .copy, disabled: path.isEmpty, run: { onCopy(path, "已复制") }))
-            let cmd = HistoryAndResumeHelpers.claudeResumeCommand(cwd: cwd, id: id)
-            list.append(SessionMenuAction(id: "copy-resume", label: "复制恢复命令", icon: .terminal, run: { onCopy(cmd, "已复制") }))
-            list.append(SessionMenuAction(
-                id: "reveal",
-                label: "在 Finder 中显示",
-                icon: .folderOpen,
-                disabled: !isLocalMachine || path.isEmpty,
-                reason: revealReason,
-                run: { onRevealInFinder(path) }
-            ))
-            if let onDelete {
-                list.append(SessionMenuAction(
-                    id: "delete",
-                    label: "删除任务文件",
-                    icon: .trash2,
-                    danger: true,
-                    disabled: !canDelete || busy,
-                    run: onDelete
-                ))
-            }
-
-        case .grok:
-            if let onRename {
-                list.append(SessionMenuAction(
-                    id: "rename",
-                    label: "改名",
-                    icon: .pencil,
-                    disabled: !canRename || busy,
-                    reason: resolvedRenameReason,
-                    run: onRename
-                ))
-            }
-            appendHeaderCopyReplyIfNeeded()
-            list.append(SessionMenuAction(id: "copy-id", label: "复制线程 ID", icon: .copy, run: { onCopy(id, "已复制线程 ID") }))
-            list.append(SessionMenuAction(id: "copy-path", label: "复制路径", icon: .copy, disabled: path.isEmpty, run: { onCopy(path, "已复制路径") }))
-            let cmd = HistoryAndResumeHelpers.grokResumeCommand(cwd: cwd, id: id)
-            list.append(SessionMenuAction(id: "copy-resume", label: "复制恢复命令", icon: .terminal, run: { onCopy(cmd, "已复制恢复命令") }))
-            list.append(SessionMenuAction(
-                id: "reveal",
-                label: "在 Finder 中显示",
-                icon: .folderOpen,
-                disabled: !isLocalMachine || path.isEmpty,
-                reason: revealReason,
-                run: { onRevealInFinder(path) }
-            ))
-            if let onDelete {
-                list.append(SessionMenuAction(
-                    id: "delete",
-                    label: "删除任务文件",
-                    icon: .trash2,
-                    danger: true,
-                    disabled: !canDelete || busy,
-                    run: onDelete
-                ))
-            }
-
-        case .antigravity, .dsh:
-            if let onRename {
-                list.append(SessionMenuAction(
-                    id: "rename",
-                    label: "改名",
-                    icon: .pencil,
-                    disabled: !canRename || busy,
-                    reason: resolvedRenameReason,
-                    run: onRename
-                ))
-            }
-            if let onToggleArchive {
-                let archiveLabel = archived ? (isHeaderMenu ? "取消归档" : "恢复") : "归档"
-                list.append(SessionMenuAction(
-                    id: archived ? "restore" : "archive",
-                    label: archiveLabel,
-                    icon: archived ? .archiveRestore : .archive,
-                    disabled: !canArchive || busy,
-                    reason: !canArchive ? archiveBlockReason : nil,
-                    run: onToggleArchive
-                ))
-            }
-            appendHeaderCopyReplyIfNeeded()
-            list.append(SessionMenuAction(id: "copy-id", label: "复制 ID", icon: .copy, run: { onCopy(id, "已复制 ID") }))
-            list.append(SessionMenuAction(id: "copy-path", label: "复制路径", icon: .copy, disabled: path.isEmpty, run: { onCopy(path, "已复制路径") }))
-            // Antigravity & DSH explicitly omit 复制恢复命令
-            list.append(SessionMenuAction(
-                id: "reveal",
-                label: "在 Finder 中显示",
-                icon: .folderOpen,
-                disabled: !isLocalMachine || path.isEmpty,
-                reason: revealReason,
-                run: { onRevealInFinder(path) }
-            ))
-            if let onDelete {
-                list.append(SessionMenuAction(
-                    id: "delete",
-                    label: "永久删除",
-                    icon: .trash2,
-                    danger: true,
-                    disabled: !canDelete || busy,
-                    reason: !canDelete ? deleteBlockReason : nil,
-                    run: onDelete
-                ))
-            }
-
-        case .pi:
-            // Pi has no archive; rename, resume command and delete only
-            if let onRename {
-                list.append(SessionMenuAction(
-                    id: "rename",
-                    label: "改名",
-                    icon: .pencil,
-                    disabled: !canRename || busy,
-                    reason: resolvedRenameReason,
-                    run: onRename
-                ))
-            }
-            appendHeaderCopyReplyIfNeeded()
-            list.append(SessionMenuAction(id: "copy-id", label: "复制 ID", icon: .copy, run: { onCopy(id, "已复制 ID") }))
-            list.append(SessionMenuAction(id: "copy-path", label: "复制路径", icon: .copy, disabled: path.isEmpty, run: { onCopy(path, "已复制路径") }))
-            let cmd = HistoryAndResumeHelpers.piResumeCommand(cwd: cwd, id: id)
-            list.append(SessionMenuAction(id: "copy-resume", label: "复制恢复命令", icon: .terminal, run: { onCopy(cmd, "已复制恢复命令") }))
-            list.append(SessionMenuAction(
-                id: "reveal",
-                label: "在 Finder 中显示",
-                icon: .folderOpen,
-                disabled: !isLocalMachine || path.isEmpty,
-                reason: revealReason,
-                run: { onRevealInFinder(path) }
-            ))
-            if let onDelete {
-                list.append(SessionMenuAction(
-                    id: "delete",
-                    label: "永久删除",
-                    icon: .trash2,
-                    danger: true,
-                    disabled: !canDelete || busy,
-                    reason: !canDelete ? deleteBlockReason : nil,
-                    run: onDelete
-                ))
-            }
-
-        case .grokbot:
-            appendHeaderCopyReplyIfNeeded()
-            list.append(SessionMenuAction(id: "copy-id", label: "复制 ID", icon: .copy, run: { onCopy(id, "已复制 ID") }))
-            list.append(SessionMenuAction(id: "copy-path", label: "复制路径", icon: .copy, disabled: path.isEmpty, run: { onCopy(path, "已复制路径") }))
-            list.append(SessionMenuAction(
-                id: "reveal",
-                label: "在 Finder 中显示",
-                icon: .folderOpen,
-                disabled: !isLocalMachine || path.isEmpty,
-                reason: revealReason,
-                run: { onRevealInFinder(path) }
+                id: actionId, label: label, icon: icon, disabled: text.isEmpty,
+                run: { onCopy(text, wording.namesCopiedSubject ? "已复制\(subject)" : "已复制") }
             ))
         }
 
+        if provider != .grokbot, let onRename {
+            list.append(SessionMenuAction(
+                id: "rename",
+                label: "改名",
+                icon: .pencil,
+                disabled: !canRename || busy,
+                reason: canRename ? nil : renameBlockReason ?? (archived ? "已归档线程不可改名" : "当前线程不可改名"),
+                run: onRename
+            ))
+        }
+        if wording.archives, let onToggleArchive {
+            list.append(SessionMenuAction(
+                id: archived ? "restore" : "archive",
+                label: archived ? (isHeaderMenu ? "取消归档" : "恢复") : "归档",
+                icon: archived ? .archiveRestore : .archive,
+                disabled: !canArchive || busy,
+                reason: canArchive ? nil : archiveBlockReason,
+                run: onToggleArchive
+            ))
+        }
+        if isHeaderMenu {
+            let reply = latestReplyText ?? ""
+            list.append(SessionMenuAction(
+                id: "copy-reply",
+                label: "复制答复",
+                icon: .copy,
+                disabled: reply.isEmpty,
+                reason: reply.isEmpty ? "当前会话暂无可复制的助手答复" : nil,
+                run: { onCopy(reply, "已复制答复") }
+            ))
+        }
+        copyAction("copy-id", "复制\(wording.idLabel)", id, wording.idLabel)
+        copyAction("copy-path", "复制\(wording.pathLabel)", path, "路径")
+        if let command = resumeCommand(provider: provider, cwd: cwd, id: id) {
+            copyAction("copy-resume", "复制恢复命令", icon: provider == .codex ? .copy : .terminal, command, "恢复命令")
+        }
+        list.append(SessionMenuAction(
+            id: "reveal",
+            label: "在 Finder 中显示",
+            icon: .folderOpen,
+            disabled: !isLocalMachine || path.isEmpty,
+            reason: !isLocalMachine
+                ? "仅可在本机 Finder 中显示本机会话"
+                : (path.isEmpty ? "当前会话暂无本地文件路径" : nil),
+            run: { onRevealInFinder(path) }
+        ))
+        if provider != .grokbot, let onDelete {
+            list.append(SessionMenuAction(
+                id: "delete",
+                label: wording.deleteLabel,
+                icon: .trash2,
+                danger: true,
+                disabled: !canDelete || busy,
+                reason: canDelete ? nil : deleteBlockReason,
+                run: onDelete
+            ))
+        }
         return list
+    }
+
+    /// Everything the providers word or offer differently; the order and rules above are shared.
+    private struct Wording {
+        var idLabel = " ID"
+        var pathLabel = "路径"
+        var namesCopiedSubject = true
+        var archives = false
+        var deleteLabel = "永久删除"
+    }
+
+    private static func wording(for provider: SessionProvider) -> Wording {
+        switch provider {
+        case .codex: Wording(namesCopiedSubject: false, archives: true)
+        case .claudeCode: Wording(idLabel: "线程 ID", pathLabel: "文件路径", namesCopiedSubject: false, deleteLabel: "删除任务文件")
+        case .grok: Wording(idLabel: "线程 ID", deleteLabel: "删除任务文件")
+        case .antigravity, .dsh: Wording(archives: true)
+        case .pi, .grokbot: Wording()
+        }
+    }
+
+    private static func resumeCommand(provider: SessionProvider, cwd: String, id: String) -> String? {
+        switch provider {
+        case .codex: HistoryAndResumeHelpers.threadResumeCommand(id)
+        case .claudeCode: HistoryAndResumeHelpers.claudeResumeCommand(cwd: cwd, id: id)
+        case .grok: HistoryAndResumeHelpers.grokResumeCommand(cwd: cwd, id: id)
+        case .pi: HistoryAndResumeHelpers.piResumeCommand(cwd: cwd, id: id)
+        case .antigravity, .dsh, .grokbot: nil
+        }
     }
 
     static func buildBatchContextMenuActions(
@@ -564,7 +415,6 @@ struct RenameableSessionRowView: View {
     var idLine: String? = nil
     let subtitle: String
     var inlinePreview: String = ""
-    var isCodexCompactRow: Bool = false
     let statusText: String
     let running: Bool
     let storageSize: SessionStorageSize?
@@ -588,7 +438,6 @@ struct RenameableSessionRowView: View {
         idLine: String? = nil,
         subtitle: String,
         inlinePreview: String = "",
-        isCodexCompactRow: Bool = false,
         statusText: String,
         running: Bool,
         storageSize: SessionStorageSize?,
@@ -611,7 +460,6 @@ struct RenameableSessionRowView: View {
         self.idLine = idLine
         self.subtitle = subtitle
         self.inlinePreview = inlinePreview
-        self.isCodexCompactRow = isCodexCompactRow
         self.statusText = statusText
         self.running = running
         self.storageSize = storageSize
@@ -709,62 +557,38 @@ struct RenameableSessionRowView: View {
                                     .multilineTextAlignment(.leading)
                             }
 
-                            if isCodexCompactRow {
-                                if !subtitle.isEmpty {
-                                    Text(subtitle)
+                            if let idLine, !idLine.isEmpty {
+                                Text(idLine)
+                                    .font(DesignFonts.mono(11))
+                                    .foregroundStyle(palette.textMuted.color)
+                                    .lineLimit(1)
+                            }
+                            if !subtitle.isEmpty {
+                                Text(subtitle)
+                                    .font(DesignFonts.body(11.5))
+                                    .kerning(-0.001)
+                                    .foregroundStyle(palette.textMuted.color)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            HStack(spacing: 6) {
+                                if running {
+                                    RunningIndicator(size: 13)
+                                } else {
+                                    Text(statusText)
                                         .font(DesignFonts.body(11.5))
-                                        .kerning(-0.001)
                                         .foregroundStyle(palette.textMuted.color)
                                         .lineLimit(1)
-                                        .truncationMode(.middle)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
-                                HStack(spacing: 6) {
-                                    if running {
-                                        RunningIndicator(size: 13)
-                                    } else {
-                                        Text(statusText)
-                                            .font(DesignFonts.body(11.5))
-                                            .foregroundStyle(palette.textMuted.color)
-                                            .lineLimit(1)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                    }
-                                    if !inlinePreview.isEmpty {
-                                        Text(inlinePreview)
-                                            .font(DesignFonts.body(11.5))
-                                            .foregroundStyle(palette.textMuted.color)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 4)
-                                    SessionStorageBadgeView(size: storageSize)
-                                }
-                            } else {
-                                if let idLine, !idLine.isEmpty {
-                                    Text(idLine)
-                                        .font(DesignFonts.mono(11))
-                                        .foregroundStyle(palette.textMuted.color)
-                                        .lineLimit(1)
-                                }
-                                if !subtitle.isEmpty {
-                                    Text(subtitle)
+                                if !inlinePreview.isEmpty {
+                                    Text(inlinePreview)
                                         .font(DesignFonts.body(11.5))
-                                        .kerning(-0.001)
                                         .foregroundStyle(palette.textMuted.color)
                                         .lineLimit(1)
-                                        .truncationMode(.middle)
                                 }
-                                HStack(spacing: 6) {
-                                    if running {
-                                        RunningIndicator(size: 13)
-                                    } else {
-                                        Text(statusText)
-                                            .font(DesignFonts.body(11.5))
-                                            .foregroundStyle(palette.textMuted.color)
-                                            .lineLimit(1)
-                                            .fixedSize(horizontal: true, vertical: false)
-                                    }
-                                    Spacer(minLength: 4)
-                                    SessionStorageBadgeView(size: storageSize)
-                                }
+                                Spacer(minLength: 4)
+                                SessionStorageBadgeView(size: storageSize)
                             }
                         }
                         .padding(.vertical, 9)

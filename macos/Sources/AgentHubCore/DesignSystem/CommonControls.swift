@@ -774,7 +774,7 @@ struct ModalEscapeAndFocusMonitorView: NSViewRepresentable {
     }
 }
 
-// MARK: - Natural Width Wrapping Action Button Row (DESIGN.md:154)
+// MARK: - Natural Width Wrapping Action Button Row
 
 @available(macOS 13.0, *)
 private struct NaturalWrappingRowLayout: Layout {

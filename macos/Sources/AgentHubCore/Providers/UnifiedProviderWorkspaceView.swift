@@ -93,11 +93,8 @@ struct UnifiedProviderWorkspaceView: View {
     @ObservedObject var store: RuntimeConnectionStore
     let workspace: WorkspaceId
     let scheme: ColorSchemeKind
-    var hideSidebar: Bool
-    var externalSeedItem: UnifiedSessionSummaryItem?
-    var onExternalMutation: (() -> Void)?
-    var onExternalSelectSession: ((String?) -> Void)?
-    var onExternalSummaryUpdated: ((UnifiedSessionSummaryItem, UInt64) -> Void)?
+    let hideSidebar: Bool
+    let externalSeedItem: UnifiedSessionSummaryItem?
 
     @StateObject private var model: ProviderWorkspaceStore
     @StateObject private var timelineTracker = TimelineActiveTracker()
@@ -115,94 +112,33 @@ struct UnifiedProviderWorkspaceView: View {
         onExternalSelectSession: ((String?) -> Void)? = nil,
         onExternalSummaryUpdated: ((UnifiedSessionSummaryItem, UInt64) -> Void)? = nil
     ) {
+        // An embedding page keeps its callbacks for this view's whole identity, so they are wired once here.
         _model = StateObject(wrappedValue: {
-            let initialStore = ProviderWorkspaceStore(store: store, workspace: workspace)
-            initialStore.skipSidebarListFetch = hideSidebar
+            let model = ProviderWorkspaceStore(store: store, workspace: workspace)
+            model.skipSidebarListFetch = hideSidebar
             if let externalSeedItem {
-                initialStore.externalSeedItem = externalSeedItem
-                initialStore.selectedKey = externalSeedItem.sessionKey
+                model.externalSeedItem = externalSeedItem
+                model.selectedKey = externalSeedItem.sessionKey
             }
-            initialStore.onExternalMutation = onExternalMutation
-            initialStore.onExternalSelectSession = onExternalSelectSession
-            initialStore.onExternalSummaryUpdated = onExternalSummaryUpdated
-            return initialStore
+            model.onExternalMutation = onExternalMutation
+            model.onExternalSelectSession = onExternalSelectSession
+            model.onExternalSummaryUpdated = onExternalSummaryUpdated
+            return model
         }())
         self.store = store
         self.workspace = workspace
         self.scheme = scheme
         self.hideSidebar = hideSidebar
         self.externalSeedItem = externalSeedItem
-        self.onExternalMutation = onExternalMutation
-        self.onExternalSelectSession = onExternalSelectSession
-        self.onExternalSummaryUpdated = onExternalSummaryUpdated
     }
 
-    init(
-        model: ProviderWorkspaceStore,
-        scheme: ColorSchemeKind,
-        hideSidebar: Bool = false,
-        externalSeedItem: UnifiedSessionSummaryItem? = nil,
-        onExternalMutation: (() -> Void)? = nil,
-        onExternalSelectSession: ((String?) -> Void)? = nil,
-        onExternalSummaryUpdated: ((UnifiedSessionSummaryItem, UInt64) -> Void)? = nil
-    ) {
-        _model = StateObject(wrappedValue: {
-            model.skipSidebarListFetch = hideSidebar
-            if let externalSeedItem {
-                model.externalSeedItem = externalSeedItem
-                model.selectedKey = externalSeedItem.sessionKey
-            }
-            if let onExternalMutation {
-                model.onExternalMutation = onExternalMutation
-            }
-            if let onExternalSelectSession {
-                model.onExternalSelectSession = onExternalSelectSession
-            }
-            if let onExternalSummaryUpdated {
-                model.onExternalSummaryUpdated = onExternalSummaryUpdated
-            }
-            return model
-        }())
+    init(model: ProviderWorkspaceStore, scheme: ColorSchemeKind) {
+        _model = StateObject(wrappedValue: model)
         self.store = model.store
         self.workspace = model.workspace
         self.scheme = scheme
-        self.hideSidebar = hideSidebar
-        self.externalSeedItem = externalSeedItem ?? model.externalSeedItem
-        self.onExternalMutation = onExternalMutation ?? model.onExternalMutation
-        self.onExternalSelectSession = onExternalSelectSession ?? model.onExternalSelectSession
-        self.onExternalSummaryUpdated = onExternalSummaryUpdated ?? model.onExternalSummaryUpdated
-    }
-
-    private func syncExternalBindings() {
-        model.skipSidebarListFetch = hideSidebar
-        model.onExternalMutation = onExternalMutation
-        model.onExternalSelectSession = onExternalSelectSession
-        model.onExternalSummaryUpdated = onExternalSummaryUpdated
-    }
-
-    private struct ExternalBindingsSyncView: NSViewRepresentable {
-        let model: ProviderWorkspaceStore
-        let hideSidebar: Bool
-        let onExternalMutation: (() -> Void)?
-        let onExternalSelectSession: ((String?) -> Void)?
-        let onExternalSummaryUpdated: ((UnifiedSessionSummaryItem, UInt64) -> Void)?
-
-        func makeNSView(context: Context) -> NSView {
-            sync()
-            return NSView(frame: .zero)
-        }
-
-        func updateNSView(_ nsView: NSView, context: Context) {
-            sync()
-        }
-
-        @MainActor
-        private func sync() {
-            model.skipSidebarListFetch = hideSidebar
-            model.onExternalMutation = onExternalMutation
-            model.onExternalSelectSession = onExternalSelectSession
-            model.onExternalSummaryUpdated = onExternalSummaryUpdated
-        }
+        self.hideSidebar = model.skipSidebarListFetch
+        self.externalSeedItem = model.externalSeedItem
     }
 
     var body: some View {
@@ -297,32 +233,7 @@ struct UnifiedProviderWorkspaceView: View {
             }
             .frame(width: 0, height: 0)
         )
-        .background(
-            ExternalBindingsSyncView(
-                model: model,
-                hideSidebar: hideSidebar,
-                onExternalMutation: onExternalMutation,
-                onExternalSelectSession: onExternalSelectSession,
-                onExternalSummaryUpdated: onExternalSummaryUpdated
-            )
-            .frame(width: 0, height: 0)
-        )
-        .onAppear {
-            syncExternalBindings()
-            if let externalSeedItem {
-                model.externalSeedItem = externalSeedItem
-                if model.selectedKey == nil {
-                    model.selectedKey = externalSeedItem.sessionKey
-                }
-            }
-            wireCoordinatorCallbacks()
-        }
-        // Note: 1-parameter .onChange fires async and may capture pre-update `self`;
-        // use `nextHideSidebar`/`nextSeed` parameters here while ExternalBindingsSyncView
-        // updates `onExternalMutation`/`onExternalSelectSession` from fresh `body` values.
-        .onChange(of: hideSidebar) { nextHideSidebar in
-            model.skipSidebarListFetch = nextHideSidebar
-        }
+        .onAppear { wireCoordinatorCallbacks() }
         .onChange(of: externalSeedItem) { nextSeed in
             guard let nextSeed else { return }
             model.externalSeedItem = nextSeed
@@ -363,7 +274,6 @@ struct UnifiedProviderWorkspaceView: View {
         }
         // 5s Session List Polling Clock (paused when window hidden or sidebar hidden)
         .task(id: "\(store.revision):\(store.capabilities.isReady):\(workspace.rawValue):\(model.query):\(model.archivedOpen):\(hideSidebar)") {
-            syncExternalBindings()
             guard !hideSidebar else { return }
             model.syncPartitionedSelection()
             while !Task.isCancelled {
@@ -661,7 +571,6 @@ struct UnifiedProviderWorkspaceView: View {
             idLine: (model.provider == .claudeCode && item.title != item.nativeId) ? item.nativeId : nil,
             subtitle: resolvedSubtitle,
             inlinePreview: item.previewText,
-            isCodexCompactRow: model.provider == .codex,
             statusText: item.statusText,
             running: item.running,
             storageSize: item.storageSize,

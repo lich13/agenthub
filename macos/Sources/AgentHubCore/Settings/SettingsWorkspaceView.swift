@@ -171,11 +171,7 @@ struct MaintenanceOpsView: View {
             // Lazy Execution History
             JobHistorySectionView(store: store, title: "执行记录")
         }
-        .task(id: store.machineScope) {
-            activeUpdateJobId = nil
-            lastUpdateAction = nil
-            await fetchUpdateStatus()
-        }
+        .task { await fetchUpdateStatus() }
         .onChange(of: updateJob?.status) { nextStatus in
             if nextStatus == "succeeded" || nextStatus == "failed" {
                 Task { await fetchUpdateStatus() }
@@ -629,20 +625,6 @@ struct UnifiedThreadCleanupSection: View {
                 }
             }
         }
-        .onChange(of: store.machineScope) { _ in
-            previewTask?.cancel()
-            previewTask = nil
-            cancelHiddenScan()
-            plan = nil
-            result = nil
-            selectedScopes = []
-            confirmation = nil
-            expandedScope = nil
-            hiddenScan = nil
-            hiddenScanStopped = false
-            errorMessage = nil
-            hiddenError = nil
-        }
         .onDisappear {
             previewTask?.cancel()
             previewTask = nil
@@ -933,17 +915,7 @@ struct CodexAccountScopeSection: View {
                 }
             }
         }
-        .task(id: store.machineScope) {
-            scopedThreads = nil
-            result = nil
-            hookInstalled = nil
-            armed = false
-            checking = false
-            clearing = false
-            page = 0
-            errorMessage = nil
-            await loadHookAndAutoState()
-        }
+        .task { await loadHookAndAutoState() }
     }
 
     private func loadHookAndAutoState() async {

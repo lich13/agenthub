@@ -1440,16 +1440,7 @@ final class ProviderWorkspaceStore: ObservableObject {
                 subagentsSupported: subagentsSupportedForCurrentProvider,
                 revealedBlockId: cursor.hasPrefix("j:") ? String(cursor.dropFirst(2)) : nil
             )
-            return TimelineWindowPage<ConversationRowItem>(
-                items: mappedRows,
-                before: rawPage.before,
-                after: rawPage.after,
-                hasMore: rawPage.hasMore,
-                history: rawPage.history,
-                firstNativeId: rawPage.firstNativeId,
-                lastNativeId: rawPage.lastNativeId,
-                nativeIds: rawPage.nativeIds
-            )
+            return rawPage.replacingItems(with: mappedRows)
 
         case .claudeCode:
             let reqLimit = limitOverride ?? 160
@@ -1459,16 +1450,7 @@ final class ProviderWorkspaceStore: ObservableObject {
                 args: Req(sessionKey: item.sessionKey, limit: reqLimit, before: cursor)
             )
             let rawPage = TimelineWindowPage<ClaudeHistoryEvent>.from(claudeDetail: page)
-            return TimelineWindowPage<ConversationRowItem>(
-                items: ConversationRowBuilder.buildClaudeRows(events: rawPage.items),
-                before: rawPage.before,
-                after: rawPage.after,
-                hasMore: rawPage.hasMore,
-                history: rawPage.history,
-                firstNativeId: rawPage.firstNativeId,
-                lastNativeId: rawPage.lastNativeId,
-                nativeIds: rawPage.nativeIds
-            )
+            return rawPage.replacingItems(with: ConversationRowBuilder.buildClaudeRows(events: rawPage.items))
 
         case .grok:
             let reqLimit = limitOverride ?? 160
@@ -1478,20 +1460,11 @@ final class ProviderWorkspaceStore: ObservableObject {
                 args: Req(id: item.sessionKey, limit: reqLimit, before: cursor)
             )
             let rawPage = TimelineWindowPage<GrokHistoryEvent>.from(grokDetail: page)
-            return TimelineWindowPage<ConversationRowItem>(
-                items: ConversationRowBuilder.buildGrokRows(
-                    events: rawPage.items,
-                    fallbackTitle: item.title,
-                    sessionRunning: selectedItem?.running ?? item.running
-                ),
-                before: rawPage.before,
-                after: rawPage.after,
-                hasMore: rawPage.hasMore,
-                history: rawPage.history,
-                firstNativeId: rawPage.firstNativeId,
-                lastNativeId: rawPage.lastNativeId,
-                nativeIds: rawPage.nativeIds
-            )
+            return rawPage.replacingItems(with: ConversationRowBuilder.buildGrokRows(
+                events: rawPage.items,
+                fallbackTitle: item.title,
+                sessionRunning: selectedItem?.running ?? item.running
+            ))
 
         case .antigravity, .dsh, .grokbot, .pi:
             let reqLimit = limitOverride ?? 160
@@ -1502,21 +1475,12 @@ final class ProviderWorkspaceStore: ObservableObject {
                 localOnly: provider == .grokbot
             )
             let rawPage = TimelineWindowPage<ProviderHistoryEvent>.from(providerDetail: page)
-            return TimelineWindowPage<ConversationRowItem>(
-                items: ConversationRowBuilder.buildProviderRows(
-                    events: rawPage.items,
-                    providerLabel: workspace.label,
-                    sessionRunning: selectedItem?.running ?? item.running,
-                    subagentsSupported: subagentsSupportedForCurrentProvider
-                ),
-                before: rawPage.before,
-                after: rawPage.after,
-                hasMore: rawPage.hasMore,
-                history: rawPage.history,
-                firstNativeId: rawPage.firstNativeId,
-                lastNativeId: rawPage.lastNativeId,
-                nativeIds: rawPage.nativeIds
-            )
+            return rawPage.replacingItems(with: ConversationRowBuilder.buildProviderRows(
+                events: rawPage.items,
+                providerLabel: workspace.label,
+                sessionRunning: selectedItem?.running ?? item.running,
+                subagentsSupported: subagentsSupportedForCurrentProvider
+            ))
         }
     }
 
@@ -1553,21 +1517,23 @@ final class ProviderWorkspaceStore: ObservableObject {
         return "最近"
     }
 
-    static func mapClaudeSummaryStatic(_ item: ClaudeSessionSummary) -> UnifiedSessionSummaryItem {
-        let stLabel = providerSessionStatusText(status: item.status, updatedAt: item.updatedAt, archived: false)
-        let chip: (String?, StatusChipTone) = if item.status == "running" {
-            ("运行中", .info)
-        } else if item.status == "waiting" {
-            (SessionStatusLabels.waiting, .warning)
-        } else if item.status == "reply_needed" {
-            (SessionStatusLabels.replyNeeded, .warning)
-        } else if item.status == "failed" || item.readError != nil {
-            ("异常", .danger)
-        } else if item.status == "unknown" {
-            ("状态未知", .neutral)
-        } else {
-            (nil, .neutral)
+    /// Header chip for the statuses every provider shares; a readable, idle session has none.
+    private static func statusChip(
+        _ status: String, archived: Bool = false, readError: String? = nil, unknownLabel: String? = nil
+    ) -> (label: String?, tone: StatusChipTone) {
+        if archived { return ("已归档", .neutral) }
+        switch status {
+        case "running": return ("运行中", .info)
+        case "waiting": return (SessionStatusLabels.waiting, .warning)
+        case "reply_needed": return (SessionStatusLabels.replyNeeded, .warning)
+        case _ where status == "failed" || readError != nil: return ("异常", .danger)
+        case "unknown": return (unknownLabel, .neutral)
+        default: return (nil, .neutral)
         }
+    }
+
+    static func mapClaudeSummaryStatic(_ item: ClaudeSessionSummary) -> UnifiedSessionSummaryItem {
+        let chip = statusChip(item.status, readError: item.readError, unknownLabel: "状态未知")
         return UnifiedSessionSummaryItem(
             sessionKey: item.sessionKey,
             nativeId: item.id,
@@ -1576,9 +1542,9 @@ final class ProviderWorkspaceStore: ObservableObject {
             workspaceRoot: item.workspaceRoot,
             path: item.path,
             updatedAt: item.updatedAt,
-            statusText: stLabel,
-            statusChipBadge: chip.0,
-            statusChipTone: chip.1,
+            statusText: providerSessionStatusText(status: item.status, updatedAt: item.updatedAt, archived: false),
+            statusChipBadge: chip.label,
+            statusChipTone: chip.tone,
             running: item.status == "running",
             archived: false,
             canRename: item.canRename,
@@ -1593,19 +1559,7 @@ final class ProviderWorkspaceStore: ObservableObject {
     }
 
     static func mapGrokSummaryStatic(_ item: GrokSessionSummary) -> UnifiedSessionSummaryItem {
-        let chip: (String?, StatusChipTone) = if item.status == "running" {
-            ("运行中", .info)
-        } else if item.status == "waiting" {
-            (SessionStatusLabels.waiting, .warning)
-        } else if item.status == "reply_needed" {
-            (SessionStatusLabels.replyNeeded, .warning)
-        } else if item.status == "failed" {
-            ("异常", .danger)
-        } else if item.status == "unknown" {
-            ("状态未知", .neutral)
-        } else {
-            (nil, .neutral)
-        }
+        let chip = statusChip(item.status, unknownLabel: "状态未知")
         return UnifiedSessionSummaryItem(
             sessionKey: item.id,
             nativeId: item.id,
@@ -1615,8 +1569,8 @@ final class ProviderWorkspaceStore: ObservableObject {
             path: HistoryAndResumeHelpers.grokHandoffPath(item),
             updatedAt: item.updatedAt,
             statusText: providerSessionStatusText(status: item.status, updatedAt: item.updatedAt, archived: false),
-            statusChipBadge: chip.0,
-            statusChipTone: chip.1,
+            statusChipBadge: chip.label,
+            statusChipTone: chip.tone,
             running: item.status == "running",
             archived: false,
             canRename: true,
@@ -1706,19 +1660,7 @@ final class ProviderWorkspaceStore: ObservableObject {
     }
 
     static func mapProviderSummaryStatic(_ s: ProviderSessionSummary) -> UnifiedSessionSummaryItem {
-        let chip: (String?, StatusChipTone) = if s.archived {
-            ("已归档", .neutral)
-        } else if s.status == "running" {
-            ("运行中", .info)
-        } else if s.status == "waiting" {
-            (SessionStatusLabels.waiting, .warning)
-        } else if s.status == "reply_needed" {
-            (SessionStatusLabels.replyNeeded, .warning)
-        } else if s.status == "failed" || s.readError != nil {
-            ("异常", .danger)
-        } else {
-            (nil, .neutral)
-        }
+        let chip = statusChip(s.status, archived: s.archived, readError: s.readError)
         return UnifiedSessionSummaryItem(
             sessionKey: s.sessionKey,
             nativeId: s.id,
@@ -1728,8 +1670,8 @@ final class ProviderWorkspaceStore: ObservableObject {
             path: s.path,
             updatedAt: s.updatedAt,
             statusText: providerSessionStatusText(status: s.status, updatedAt: s.updatedAt, archived: s.archived),
-            statusChipBadge: chip.0,
-            statusChipTone: chip.1,
+            statusChipBadge: chip.label,
+            statusChipTone: chip.tone,
             running: s.status == "running",
             archived: s.archived,
             canRename: s.canRename,
@@ -1741,6 +1683,15 @@ final class ProviderWorkspaceStore: ObservableObject {
             storageSize: s.storageSize,
             readError: s.readError,
             readWarning: s.readWarning
+        )
+    }
+}
+
+private extension TimelineWindowPage {
+    func replacingItems<Row: Sendable>(with rows: [Row]) -> TimelineWindowPage<Row> {
+        TimelineWindowPage<Row>(
+            items: rows, before: before, after: after, hasMore: hasMore, history: history,
+            firstNativeId: firstNativeId, lastNativeId: lastNativeId, nativeIds: nativeIds
         )
     }
 }

@@ -11,7 +11,6 @@ struct JobHistorySectionView: View {
     @State private var loaded = false
     @State private var errorMessage: String?
     @State private var expandedJobIds: Set<String> = []
-    @State private var lastMachineScope: String = ""
 
     init(
         store: RuntimeConnectionStore,
@@ -77,18 +76,7 @@ struct JobHistorySectionView: View {
                 }
             }
         }
-        .task(id: store.machineScope) {
-            if lastMachineScope != store.machineScope {
-                lastMachineScope = store.machineScope
-                jobs = []
-                errorMessage = nil
-                expandedJobIds = []
-                if externalExpanded == nil {
-                    internalExpanded = false
-                }
-            }
-        }
-        .task(id: "\(store.machineScope):\(isExpanded)") {
+        .task(id: isExpanded) {
             guard isExpanded else { return }
             await refreshJobs()
             while !Task.isCancelled && isExpanded {
@@ -185,7 +173,7 @@ struct JobRecordRowView: View {
                         .padding(10)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .task(id: "\(store.machineScope):\(job.id):\(job.status):\(store.isWindowVisible)") { await fetchOutput() }
+                .task(id: "\(job.id):\(job.status):\(store.isWindowVisible)") { await fetchOutput() }
                 .background(RoundedRectangle(cornerRadius: 8).fill(palette.codeBg.color))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
             }

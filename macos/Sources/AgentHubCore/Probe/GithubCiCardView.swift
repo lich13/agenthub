@@ -5,14 +5,13 @@ struct GithubCiCardView: View {
     @Environment(\.agentHubPalette) private var palette
     @ObservedObject var store: RuntimeConnectionStore
     @Binding var draft: ProbeSettingsDraft?
-    private var externalRules: Binding<ProbeDisclosureRules>?
+    @Binding var disclosureRules: ProbeDisclosureRules
     var isNarrow: Bool
     var saving: Bool
     var savingCurrentScope: Bool
     var saveMessage: (tone: StatusChipTone, text: String)?
     let onSave: () -> Void
 
-    @State private var localRules = ProbeDisclosureRules()
     @State private var snapshot: GithubCiSnapshot?
     @State private var loading: Bool = false
     @State private var refreshing: Bool = false
@@ -24,7 +23,7 @@ struct GithubCiCardView: View {
     init(
         store: RuntimeConnectionStore,
         draft: Binding<ProbeSettingsDraft?>,
-        disclosureRules: Binding<ProbeDisclosureRules>? = nil,
+        disclosureRules: Binding<ProbeDisclosureRules>,
         isNarrow: Bool = false,
         saving: Bool,
         savingCurrentScope: Bool? = nil,
@@ -33,7 +32,7 @@ struct GithubCiCardView: View {
     ) {
         self.store = store
         self._draft = draft
-        self.externalRules = disclosureRules
+        self._disclosureRules = disclosureRules
         self.isNarrow = isNarrow
         self.saving = saving
         self.savingCurrentScope = savingCurrentScope ?? saving
@@ -41,31 +40,10 @@ struct GithubCiCardView: View {
         self.onSave = onSave
     }
 
-    private var rulesBinding: Binding<ProbeDisclosureRules> {
-        externalRules ?? $localRules
-    }
-
-    private var expandedBinding: Binding<Bool> {
+    private func sectionBinding(_ section: ProbeDisclosureSection) -> Binding<Bool> {
         Binding(
-            get: { rulesBinding.wrappedValue.isExpanded(.ci) },
-            set: { next in
-                var updated = rulesBinding.wrappedValue
-                updated.resetIfMachineChanged(store.machineScope)
-                updated.setExpanded(.ci, next)
-                rulesBinding.wrappedValue = updated
-            }
-        )
-    }
-
-    private var reposExpandedBinding: Binding<Bool> {
-        Binding(
-            get: { rulesBinding.wrappedValue.isExpanded(.ciRepos) },
-            set: { next in
-                var updated = rulesBinding.wrappedValue
-                updated.resetIfMachineChanged(store.machineScope)
-                updated.setExpanded(.ciRepos, next)
-                rulesBinding.wrappedValue = updated
-            }
+            get: { disclosureRules.isExpanded(section) },
+            set: { disclosureRules.setExpanded(section, $0) }
         )
     }
 
@@ -178,7 +156,7 @@ struct GithubCiCardView: View {
     @ViewBuilder
     private func repoSelectorButton(summary: String) -> some View {
         Button {
-            reposExpandedBinding.wrappedValue.toggle()
+            disclosureRules.setExpanded(.ciRepos, !disclosureRules.isExpanded(.ciRepos))
         } label: {
             HStack(spacing: 8) {
                 LucideIcon(.folderGit2, size: 15)
@@ -188,7 +166,7 @@ struct GithubCiCardView: View {
                     .foregroundStyle(palette.textPrimary.color)
                     .lineLimit(1)
                 Spacer(minLength: 6)
-                LucideIcon(reposExpandedBinding.wrappedValue ? .chevronDown : .chevronRight, size: 15)
+                LucideIcon(disclosureRules.isExpanded(.ciRepos) ? .chevronDown : .chevronRight, size: 15)
                     .foregroundStyle(palette.textMuted.color)
             }
             .padding(.horizontal, 10)
@@ -221,7 +199,7 @@ struct GithubCiCardView: View {
         CollapsiblePanelCard(
             title: "GitHub CI",
             icon: .github,
-            isExpanded: expandedBinding,
+            isExpanded: sectionBinding(.ci),
             summaryBadges: {
                 StatusSummaryView(Self.summary(
                     runs: runs,
@@ -271,7 +249,7 @@ struct GithubCiCardView: View {
                     .frame(height: LayoutMetrics.formControlHeight)
                 }
 
-                if reposExpandedBinding.wrappedValue {
+                if disclosureRules.isExpanded(.ciRepos) {
                     let queryTrimmed = repoQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     let filtered = queryTrimmed.isEmpty
                         ? currentCatalog
@@ -398,23 +376,14 @@ struct GithubCiCardView: View {
                 }
             }
         }
-        .task(id: store.machineScope) {
-            fetchEpoch &+= 1
-            loading = false
-            refreshing = false
-            snapshot = nil
-            errorMessage = nil
-            repoQuery = ""
-            if externalRules == nil {
-                localRules.reset(machineScope: store.machineScope)
-            }
+        .task {
             await fetchStatus(forceRefresh: false)
             while !Task.isCancelled {
                 let intervalNs: UInt64 = (snapshot?.refreshing == true) ? 2_000_000_000 : 15_000_000_000
                 try? await Task.sleep(nanoseconds: intervalNs)
                 guard !Task.isCancelled else { break }
                 let shouldPoll = store.isWindowVisible && (
-                    expandedBinding.wrappedValue
+                    disclosureRules.isExpanded(.ci)
                         || snapshot == nil
                         || snapshot?.refreshing == true
                         || (draft?.notifyGithubCi ?? false)
@@ -575,8 +544,6 @@ struct GithubCiCardView: View {
             snapshotError: snapshot?.error,
             visibleRuns: runs
         )
-        var updated = rulesBinding.wrappedValue
-        updated.observeIssue(machineScope: machineScope, section: .ci, issueSignature: sig)
-        rulesBinding.wrappedValue = updated
+        disclosureRules.observeIssue(machineScope: machineScope, section: .ci, issueSignature: sig)
     }
 }

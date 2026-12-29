@@ -1,5 +1,6 @@
 @testable import AgentHubCore
-import Foundation
+import AppKit
+import SwiftUI
 import XCTest
 
 extension RuntimeTransport where Self == MockRuntimeTransport {
@@ -59,6 +60,52 @@ final class RuntimeConnectionAndIsolationTests: XCTestCase {
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("预览隔离模式"))
         }
+    }
+
+    /// Probe and Settings keep no reset code of their own: the shell has to rebuild them for the new machine.
+    @MainActor
+    func testSwitchingMachinesRebuildsTheOpenPageAgainstTheNewMachine() async throws {
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let mock = MockRuntimeTransport { command, args in
+            switch command {
+            case "remote.get":
+                return Data(#"{"target":"local","revision":1,"configured":true,"machines":[]}"#.utf8)
+            case "remote.select":
+                return Data(#"{"target":"remote","revision":2,"sshHost":"fixture.invalid","configured":true,"activeMachineId":"m1","activeMachineName":"Fixture","machines":[]}"#.utf8)
+            case "system.capabilities":
+                return protocol2CapabilitiesFixture(remote: false)
+            case "remote.invoke" where args.contains(#""system.capabilities""#):
+                return protocol2CapabilitiesFixture(remote: true)
+            default:
+                throw AgentHubFFIError("offline fixture")
+            }
+        }
+        let store = RuntimeConnectionStore(transport: mock, defaults: defaults)
+        await store.bootstrap()
+        store.activeWorkspace = .probe
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760), styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.contentView = NSHostingView(rootView: AppShellView(store: store))
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        func waitForStatusRead(_ matches: (String, String) -> Bool) async throws -> Bool {
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline {
+                if mock.recordedCalls.contains(where: { matches($0.command, $0.args) }) { return true }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            return false
+        }
+
+        let readLocal = try await waitForStatusRead { command, _ in command == "probe.status" }
+        XCTAssertTrue(readLocal)
+        try await store.selectMachine(target: .remote, machineId: "m1")
+        let readRemote = try await waitForStatusRead { command, args in
+            command == "remote.invoke" && args.contains(#""probe.status""#)
+        }
+        XCTAssertTrue(readRemote)
     }
 
     @MainActor
