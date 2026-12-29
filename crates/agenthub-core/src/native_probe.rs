@@ -114,6 +114,77 @@ pub struct NativeTurnEvent {
     pub kind: String,
     pub body: String,
     pub timestamp_ms: i64,
+    /// A completed turn whose session still ran background work of its own:
+    /// the notification is held until [`background_work`] says otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+}
+
+/// Longest time a completion waits for the background work its turn left
+/// running, from the end of that turn. A server started in the background may
+/// never end.
+pub const BACKGROUND_HOLD_CAP_MS: i64 = 4 * 60 * 60 * 1000;
+/// How long the work has to be over before the completion is sent: most
+/// providers wake the session with a new turn, which reports for itself.
+const BACKGROUND_QUIET_MS: i64 = 15_000;
+
+/// What the session's own records say about the background work a completed
+/// turn left running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundWork {
+    Running,
+    /// Nothing is left running; the last work ended at this time.
+    Finished {
+        at_ms: i64,
+    },
+    /// The process that owned the session is verifiably gone, and its work
+    /// with it.
+    Exited,
+    /// The session moved on: another turn started or the user wrote again.
+    Superseded,
+    /// The records cannot answer right now. Never read as an exit.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldDecision {
+    Keep,
+    Release,
+    Drop,
+}
+
+impl BackgroundWork {
+    /// What to do with a completion that ended at `ended_ms`.
+    pub fn decide(self, ended_ms: i64, now_ms: i64) -> HoldDecision {
+        match self {
+            Self::Superseded => HoldDecision::Drop,
+            Self::Exited => HoldDecision::Release,
+            Self::Finished { at_ms } if now_ms - at_ms >= BACKGROUND_QUIET_MS => {
+                HoldDecision::Release
+            }
+            _ if now_ms - ended_ms >= BACKGROUND_HOLD_CAP_MS => HoldDecision::Release,
+            _ => HoldDecision::Keep,
+        }
+    }
+}
+
+/// The background work behind a held completion of a provider whose session
+/// files this module reads. Antigravity answers through its live endpoints.
+pub fn background_work(
+    provider: NativeProvider,
+    session_key: &str,
+    id: &str,
+    event: &NativeTurnEvent,
+) -> Result<BackgroundWork> {
+    match provider {
+        NativeProvider::Claude => crate::claude::background_work(session_key, event),
+        NativeProvider::Grok => crate::grok::background_work(session_key, id, event),
+        NativeProvider::Dsh => crate::dsh::notifications::background_work(session_key, id, event),
+        // These providers never leave work of their own behind a completed turn.
+        NativeProvider::GrokBot | NativeProvider::Pi | NativeProvider::Antigravity => {
+            Ok(BackgroundWork::Unknown)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,6 +584,7 @@ pub(crate) fn grok_events(
                     kind: kind.into(),
                     body: redact_output(&body),
                     timestamp_ms: end_ms,
+                    background: false,
                 });
             }
             _ => {}
@@ -573,6 +645,36 @@ mod tests {
         let (turns, cursor) = grok_events("session", &events, &updates);
         assert!(turns.is_empty());
         assert_eq!(cursor, 1, "unsettled cross-file record must be retried");
+    }
+    #[test]
+    fn a_hold_ends_on_quiet_exit_new_turn_or_cap_but_never_on_missing_evidence() {
+        use super::{BackgroundWork::*, HoldDecision::*, BACKGROUND_HOLD_CAP_MS as CAP};
+        let ended = 1_000_000;
+        for (work, now, expected) in [
+            (Running, ended + 1, Keep),
+            (Unknown, ended + CAP - 1, Keep),
+            (Running, ended + CAP, Release),
+            (Unknown, ended + CAP, Release),
+            (
+                Finished {
+                    at_ms: ended + 60_000,
+                },
+                ended + 74_999,
+                Keep,
+            ),
+            (
+                Finished {
+                    at_ms: ended + 60_000,
+                },
+                ended + 75_000,
+                Release,
+            ),
+            (Exited, ended + 1, Release),
+            (Superseded, ended + 1, Drop),
+            (Superseded, ended + CAP, Drop),
+        ] {
+            assert_eq!(work.decide(ended, now), expected, "{work:?} at {now}");
+        }
     }
     #[test]
     fn native_jsonl_append_preserves_old_snapshot_and_pending_tail() {

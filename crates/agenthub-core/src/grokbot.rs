@@ -893,6 +893,7 @@ fn pending_events(row: &Value, replica: Option<&Value>) -> Vec<NativeTurnEvent> 
                         body
                     },
                     timestamp_ms: ts,
+                    background: false,
                 });
             }
         }
@@ -920,6 +921,7 @@ fn pending_events(row: &Value, replica: Option<&Value>) -> Vec<NativeTurnEvent> 
                 kind: "reply_needed".into(),
                 body: text(awaiting),
                 timestamp_ms: ts,
+                background: false,
             });
         }
     }
@@ -977,6 +979,7 @@ fn completion_from_entry(entry: &Value, fallback_ts: Option<i64>) -> Option<Nati
             .take(1200)
             .collect(),
         timestamp_ms: ts,
+        background: false,
     })
 }
 

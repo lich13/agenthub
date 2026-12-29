@@ -3198,21 +3198,6 @@
         "serde": []
       }
     },
-    "crates/agenthub-core/src/db/notification_channels.rs": {
-      "NotificationChannel": {
-        "kind": "enum",
-        "serde": [
-          "serde (rename_all = \"snake_case\")"
-        ],
-        "variants": [
-          {
-            "fields": [],
-            "name": "Bark",
-            "serde": []
-          }
-        ]
-      }
-    },
     "crates/agenthub-core/src/dsh.rs": {
       "DshArchiveCandidate": {
         "fields": [
@@ -4276,6 +4261,13 @@
             "name": "timestamp_ms",
             "serde": [],
             "type": "i64"
+          },
+          {
+            "name": "background",
+            "serde": [
+              "serde (default , skip_serializing_if = \"std::ops::Not::not\")"
+            ],
+            "type": "bool"
           }
         ],
         "kind": "struct",

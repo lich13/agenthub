@@ -1,6 +1,6 @@
 use agenthub_core::{
     config::Config,
-    db::{NewProbeErrorIncident, NewProbeEvent, NotificationChannel, NotificationLease, PanelDb},
+    db::{NewProbeErrorIncident, NewProbeEvent, NotificationLease, PanelDb},
     native_probe::NativeProvider,
     platform::PlatformKind,
     services::settings::PROBE_BARK_DEVICE_KEY_SETTING,
@@ -52,32 +52,32 @@ impl Fixture {
         Connection::open(&self.path).unwrap()
     }
 
-    fn activated_ms(&self, channel: NotificationChannel) -> i64 {
+    fn activated_ms(&self) -> i64 {
         self.connection()
             .query_row(
-                "SELECT activated_ms FROM probe_notification_channels WHERE channel=?1",
-                [channel.as_str()],
+                "SELECT activated_ms FROM probe_notification_channels WHERE channel='bark'",
+                [],
                 |row| row.get(0),
             )
             .unwrap()
     }
 
-    fn due_now(&self, channel: NotificationChannel, key: &str) {
+    fn due_now(&self, key: &str) {
         self.connection()
             .execute(
-                "UPDATE probe_notification_deliveries SET next_ms=0 WHERE channel=?1 AND event_key=?2",
-                params![channel.as_str(), key],
+                "UPDATE probe_notification_deliveries SET next_ms=0 WHERE channel='bark' AND event_key=?1",
+                [key],
             )
             .unwrap();
     }
 
-    fn row(&self, channel: NotificationChannel, key: &str) -> DeliveryRow {
+    fn row(&self, key: &str) -> DeliveryRow {
         self.connection()
             .query_row(
                 "SELECT status,attempts,ciphertext IS NOT NULL,nonce IS NOT NULL,next_ms,
                  chunk_index,chunk_attempts,first_attempt_ms,lease_until_ms
-                 FROM probe_notification_deliveries WHERE channel=?1 AND event_key=?2",
-                params![channel.as_str(), key],
+                 FROM probe_notification_deliveries WHERE channel='bark' AND event_key=?1",
+                [key],
                 |row| {
                     Ok(DeliveryRow {
                         status: row.get(0)?,
@@ -123,7 +123,7 @@ fn http_failure(status: u16) -> Value {
 }
 
 fn claim(db: &PanelDb, key: &str) -> NotificationLease {
-    db.claim_notification_delivery(NotificationChannel::Bark, key)
+    db.claim_notification_delivery(key)
         .unwrap()
         .expect("fixture delivery must be eligible")
 }
@@ -148,14 +148,9 @@ fn expire_lease(fixture: &Fixture, key: &str) {
         .unwrap();
 }
 
-fn stage(db: &PanelDb, fixture: &Fixture, channel: NotificationChannel, key: &str) {
+fn stage(db: &PanelDb, fixture: &Fixture, key: &str) {
     assert!(db
-        .stage_notification_delivery(
-            channel,
-            key,
-            fixture.activated_ms(NotificationChannel::Bark) + 1,
-            &payload(),
-        )
+        .stage_notification_delivery(key, fixture.activated_ms() + 1, &payload())
         .unwrap());
 }
 
@@ -176,14 +171,14 @@ fn unreadable_bark_payload_stays_pending_for_the_correct_key() {
     let db = fixture.open();
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
-    stage(&db, &fixture, NotificationChannel::Bark, "unreadable");
+    stage(&db, &fixture, "unreadable");
     let wrong = PanelDb::open_with_secret_box(
         &fixture.path,
         agenthub_core::crypto::SecretBox::from_key_material(&"22".repeat(32)).unwrap(),
     )
     .unwrap();
     assert!(wrong.due_notification_deliveries(10).is_err());
-    let row = fixture.row(NotificationChannel::Bark, "unreadable");
+    let row = fixture.row("unreadable");
     assert_eq!(row.status, "pending");
     assert_eq!(row.attempts, 0);
     assert_eq!(
@@ -200,21 +195,15 @@ fn bark_enablement_controls_staging_and_preserves_the_initial_baseline() {
         let db = fixture.open();
         db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
             .unwrap();
-        assert_eq!(NotificationChannel::ALL, [NotificationChannel::Bark]);
-        assert_eq!(NotificationChannel::Bark.enabled(&fixture.config), enabled);
-        assert_eq!(fixture.activated_ms(NotificationChannel::Bark), 0);
+        assert_eq!(fixture.config.probe.notifications.enabled, enabled);
+        assert_eq!(fixture.activated_ms(), 0);
         assert_eq!(
-            db.stage_notification_delivery(
-                NotificationChannel::Bark,
-                "fixture-event",
-                1,
-                &payload(),
-            )
-            .unwrap(),
+            db.stage_notification_delivery("fixture-event", 1, &payload(),)
+                .unwrap(),
             enabled,
         );
         assert_eq!(
-            db.claim_notification_delivery(NotificationChannel::Bark, "fixture-event")
+            db.claim_notification_delivery("fixture-event")
                 .unwrap()
                 .is_some(),
             enabled,
@@ -228,42 +217,32 @@ fn disabling_and_reenabling_bark_discards_pending_payloads_and_baselines_history
     let db = fixture.open();
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
-    stage(&db, &fixture, NotificationChannel::Bark, "old-event");
+    stage(&db, &fixture, "old-event");
     fixture.config.probe.notifications.enabled = false;
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
-    let disabled = fixture.row(NotificationChannel::Bark, "old-event");
+    let disabled = fixture.row("old-event");
     assert_eq!(disabled.status, "skipped");
     assert!(!disabled.has_ciphertext && !disabled.has_nonce);
     assert!(db.due_notification_deliveries(100).unwrap().is_empty());
     fixture.config.probe.notifications.enabled = true;
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
-    let baseline = fixture.activated_ms(NotificationChannel::Bark);
+    let baseline = fixture.activated_ms();
     assert!(baseline > 0);
     assert!(!db
-        .stage_notification_delivery(
-            NotificationChannel::Bark,
-            "disabled-period-event",
-            baseline - 1,
-            &payload(),
-        )
+        .stage_notification_delivery("disabled-period-event", baseline - 1, &payload(),)
         .unwrap());
     assert!(db
-        .claim_notification_delivery(NotificationChannel::Bark, "old-event")
+        .claim_notification_delivery("old-event")
         .unwrap()
         .is_none());
     assert!(db
-        .stage_notification_delivery(
-            NotificationChannel::Bark,
-            "after-reenable",
-            baseline,
-            &payload(),
-        )
+        .stage_notification_delivery("after-reenable", baseline, &payload(),)
         .unwrap());
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
-    assert_eq!(fixture.activated_ms(NotificationChannel::Bark), baseline);
+    assert_eq!(fixture.activated_ms(), baseline);
 }
 
 #[test]
@@ -272,9 +251,7 @@ fn concurrent_database_connections_claim_one_bark_delivery() {
     let db = fixture.open();
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
-    for channel in NotificationChannel::ALL {
-        stage(&db, &fixture, channel, "concurrent-event");
-    }
+    stage(&db, &fixture, "concurrent-event");
     let barrier = Arc::new(Barrier::new(8));
     let mut workers = Vec::new();
     for _ in 0..8 {
@@ -286,29 +263,16 @@ fn concurrent_database_connections_claim_one_bark_delivery() {
                 agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
             )
             .unwrap();
-            let channel = NotificationChannel::Bark;
             barrier.wait();
-            (
-                channel,
-                db.claim_notification_delivery(channel, "concurrent-event")
-                    .unwrap(),
-            )
+            db.claim_notification_delivery("concurrent-event").unwrap()
         }));
     }
     let outcomes: Vec<_> = workers
         .into_iter()
         .map(|worker| worker.join().unwrap())
         .collect();
-    for channel in NotificationChannel::ALL {
-        assert_eq!(
-            outcomes
-                .iter()
-                .filter(|(actual, won)| *actual == channel && won.is_some())
-                .count(),
-            1
-        );
-        assert_eq!(fixture.row(channel, "concurrent-event").attempts, 1);
-    }
+    assert_eq!(outcomes.iter().flatten().count(), 1);
+    assert_eq!(fixture.row("concurrent-event").attempts, 1);
 }
 
 #[test]
@@ -317,9 +281,7 @@ fn completed_bark_claims_survive_reopen_without_replay() {
     let db = fixture.open();
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
-    for channel in NotificationChannel::ALL {
-        stage(&db, &fixture, channel, "restart-event");
-    }
+    stage(&db, &fixture, "restart-event");
     let lease = claim(&db, "restart-event");
     finish(&db, &lease, &accepted());
     drop(db);
@@ -328,27 +290,20 @@ fn completed_bark_claims_survive_reopen_without_replay() {
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
     assert!(db
-        .claim_notification_delivery(NotificationChannel::Bark, "restart-event")
+        .claim_notification_delivery("restart-event")
         .unwrap()
         .is_none());
-    for channel in NotificationChannel::ALL {
-        assert!(!db
-            .stage_notification_delivery(
-                channel,
-                "restart-event",
-                Timestamp::now().as_millisecond(),
-                &payload()
-            )
-            .unwrap());
-        assert!(db
-            .claim_notification_delivery(channel, "restart-event")
-            .unwrap()
-            .is_none());
-        let row = fixture.row(channel, "restart-event");
-        assert_eq!(row.status, "sent");
-        assert_eq!(row.attempts, 1);
-        assert!(!row.has_ciphertext && !row.has_nonce);
-    }
+    assert!(!db
+        .stage_notification_delivery(
+            "restart-event",
+            Timestamp::now().as_millisecond(),
+            &payload()
+        )
+        .unwrap());
+    let row = fixture.row("restart-event");
+    assert_eq!(row.status, "sent");
+    assert_eq!(row.attempts, 1);
+    assert!(!row.has_ciphertext && !row.has_nonce);
     assert!(db.due_notification_deliveries(100).unwrap().is_empty());
 }
 
@@ -360,22 +315,19 @@ fn transient_failures_use_fifteen_then_sixty_seconds_and_stop_after_three_attemp
         .unwrap();
     for status in [408, 429, 500, 502, 503, 504] {
         let key = format!("transient-{status}");
-        stage(&db, &fixture, NotificationChannel::Bark, &key);
+        stage(&db, &fixture, &key);
         for attempt in 1..=3 {
             let lease = claim(&db, &key);
             assert_eq!(lease.chunk_attempts, attempt);
             let before_finish = Timestamp::now().as_millisecond();
             let outcome = finish(&db, &lease, &http_failure(status));
             let after_finish = Timestamp::now().as_millisecond();
-            let row = fixture.row(NotificationChannel::Bark, &key);
+            let row = fixture.row(&key);
             assert_eq!(row.attempts as usize, attempt);
             assert_eq!(outcome["attempts"], attempt);
             assert_eq!(outcome["request_count"], attempt);
             assert_eq!(outcome["confirmed_chunks"], 0);
-            assert!(db
-                .claim_notification_delivery(NotificationChannel::Bark, &key)
-                .unwrap()
-                .is_none());
+            assert!(db.claim_notification_delivery(&key).unwrap().is_none());
             assert!(db.due_notification_deliveries(100).unwrap().is_empty());
             if attempt < 3 {
                 let base = if attempt == 1 { 15_000 } else { 60_000 };
@@ -385,7 +337,7 @@ fn transient_failures_use_fifteen_then_sixty_seconds_and_stop_after_three_attemp
                 assert!(row.has_ciphertext && row.has_nonce);
                 assert!(row.next_ms >= before_finish + base * 80 / 100);
                 assert!(row.next_ms <= after_finish + base * 120 / 100);
-                fixture.due_now(NotificationChannel::Bark, &key);
+                fixture.due_now(&key);
                 let due = db.due_notification_deliveries(100).unwrap();
                 assert_eq!(due.len(), 1);
                 assert_eq!(due[0].event_key, key);
@@ -437,19 +389,16 @@ fn permanent_failures_explicit_skips_and_unretryable_unknowns_stay_terminal() {
         ),
     ];
     for (key, outcome, expected) in cases {
-        stage(&db, &fixture, NotificationChannel::Bark, key);
+        stage(&db, &fixture, key);
         let lease = claim(&db, key);
         let result = finish(&db, &lease, &outcome);
-        fixture.due_now(NotificationChannel::Bark, key);
-        let row = fixture.row(NotificationChannel::Bark, key);
+        fixture.due_now(key);
+        let row = fixture.row(key);
         assert_eq!(row.status, expected, "{key}");
         assert_eq!(result["status"], expected, "{key}");
         assert_eq!(row.attempts, 1);
         assert!(!row.has_ciphertext && !row.has_nonce);
-        assert!(db
-            .claim_notification_delivery(NotificationChannel::Bark, key)
-            .unwrap()
-            .is_none());
+        assert!(db.claim_notification_delivery(key).unwrap().is_none());
     }
     drop(db);
     assert!(fixture
@@ -466,7 +415,7 @@ fn uncertain_attempts_retry_within_budget_and_end_unknown() {
         let db = fixture.open();
         db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
             .unwrap();
-        stage(&db, &fixture, NotificationChannel::Bark, "uncertain-event");
+        stage(&db, &fixture, "uncertain-event");
         for attempt in 1..=3 {
             let lease = claim(&db, "uncertain-event");
             let outcome = finish(
@@ -484,9 +433,9 @@ fn uncertain_attempts_retry_within_budget_and_end_unknown() {
                     "unknown"
                 }
             );
-            fixture.due_now(NotificationChannel::Bark, "uncertain-event");
+            fixture.due_now("uncertain-event");
         }
-        let row = fixture.row(NotificationChannel::Bark, "uncertain-event");
+        let row = fixture.row("uncertain-event");
         assert_eq!(row.attempts, 3);
         assert!(!row.has_ciphertext && !row.has_nonce);
         drop(db);
@@ -513,12 +462,7 @@ fn uncertainty_survives_later_rejections_and_resets_only_after_chunk_acceptance(
             json!(["first"])
         };
         assert!(db
-            .stage_notification_delivery(
-                NotificationChannel::Bark,
-                key,
-                fixture.activated_ms(NotificationChannel::Bark) + 1,
-                &queued
-            )
+            .stage_notification_delivery(key, fixture.activated_ms() + 1, &queued)
             .unwrap());
         let first = claim(&db, key);
         finish(
@@ -526,7 +470,7 @@ fn uncertainty_survives_later_rejections_and_resets_only_after_chunk_acceptance(
             &first,
             &json!({"sent":false,"retryable":true,"uncertain":true,"reason":"timeout"}),
         );
-        fixture.due_now(NotificationChannel::Bark, key);
+        fixture.due_now(key);
         let second = claim(&db, key);
         assert!(second.uncertain);
         if accept_retry {
@@ -543,7 +487,7 @@ fn uncertainty_survives_later_rejections_and_resets_only_after_chunk_acceptance(
             assert_eq!(result["confirmed_chunks"], 1);
         } else {
             finish(&db, &second, &http_failure(503));
-            fixture.due_now(NotificationChannel::Bark, key);
+            fixture.due_now(key);
             let third = claim(&db, key);
             assert!(third.uncertain);
             assert_eq!(finish(&db, &third, &http_failure(503))["status"], "unknown");
@@ -561,7 +505,7 @@ fn retry_after_is_a_floor_and_cannot_extend_the_ten_minute_deadline() {
         ("server-delay", 120_000, "waiting_retry"),
         ("server-delay-exceeds-deadline", 600_001, "failed"),
     ] {
-        stage(&db, &fixture, NotificationChannel::Bark, key);
+        stage(&db, &fixture, key);
         let lease = claim(&db, key);
         let before = Timestamp::now().as_millisecond();
         let mut rejection = http_failure(429);
@@ -575,7 +519,7 @@ fn retry_after_is_a_floor_and_cannot_extend_the_ten_minute_deadline() {
             assert!(next < lease.deadline_ms);
         } else {
             assert!(outcome["next_retry_ms"].is_null());
-            let row = fixture.row(NotificationChannel::Bark, key);
+            let row = fixture.row(key);
             assert!(!row.has_ciphertext && !row.has_nonce);
         }
     }
@@ -588,7 +532,7 @@ fn lifetime_starts_at_first_claim_and_expired_pending_work_is_never_sent() {
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
     let key = "lifetime-event";
-    stage(&db, &fixture, NotificationChannel::Bark, key);
+    stage(&db, &fixture, key);
     fixture
         .connection()
         .execute(
@@ -596,17 +540,11 @@ fn lifetime_starts_at_first_claim_and_expired_pending_work_is_never_sent() {
             params![Timestamp::now().as_millisecond() - 3_600_000, key],
         )
         .unwrap();
-    assert!(fixture
-        .row(NotificationChannel::Bark, key)
-        .first_attempt_ms
-        .is_none());
+    assert!(fixture.row(key).first_attempt_ms.is_none());
     let before = Timestamp::now().as_millisecond();
     let lease = claim(&db, key);
     let after = Timestamp::now().as_millisecond();
-    let first = fixture
-        .row(NotificationChannel::Bark, key)
-        .first_attempt_ms
-        .unwrap();
+    let first = fixture.row(key).first_attempt_ms.unwrap();
     assert!((before..=after).contains(&first));
     assert_eq!(lease.deadline_ms, first + 600_000);
     finish(&db, &lease, &http_failure(503));
@@ -614,19 +552,14 @@ fn lifetime_starts_at_first_claim_and_expired_pending_work_is_never_sent() {
         "UPDATE probe_notification_deliveries SET first_attempt_ms=?1,next_ms=0 WHERE event_key=?2",
         params![Timestamp::now().as_millisecond() - 600_000, key],
     ).unwrap();
-    assert!(db
-        .claim_notification_delivery(NotificationChannel::Bark, key)
-        .unwrap()
-        .is_none());
+    assert!(db.claim_notification_delivery(key).unwrap().is_none());
     assert!(db.due_notification_deliveries(100).unwrap().is_empty());
-    let row = fixture.row(NotificationChannel::Bark, key);
+    let row = fixture.row(key);
     assert_eq!(row.status, "failed");
     assert_eq!(row.attempts, 1);
     assert!(!row.has_ciphertext && !row.has_nonce);
     assert_eq!(
-        db.notification_delivery_outcome(NotificationChannel::Bark, key)
-            .unwrap()
-            .unwrap()["reason"],
+        db.notification_delivery_outcome(key).unwrap().unwrap()["reason"],
         "retry_deadline_exceeded"
     );
 }
@@ -638,7 +571,7 @@ fn retry_is_not_scheduled_when_its_backoff_would_cross_the_deadline() {
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
     let key = "nearly-expired-event";
-    stage(&db, &fixture, NotificationChannel::Bark, key);
+    stage(&db, &fixture, key);
     fixture
         .connection()
         .execute(
@@ -660,11 +593,11 @@ fn expired_lease_is_recovered_after_restart_and_late_results_are_fenced() {
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
     let key = "interrupted-event";
-    stage(&db, &fixture, NotificationChannel::Bark, key);
+    stage(&db, &fixture, key);
     let before_claim = Timestamp::now().as_millisecond();
     let old_lease = claim(&db, key);
     let after_claim = Timestamp::now().as_millisecond();
-    let row = fixture.row(NotificationChannel::Bark, key);
+    let row = fixture.row(key);
     assert!((before_claim + 30_000..=after_claim + 30_000).contains(&row.lease_until_ms));
     let mut foreign = old_lease.clone();
     foreign.owner = "fixture-other-owner".into();
@@ -672,10 +605,7 @@ fn expired_lease_is_recovered_after_restart_and_late_results_are_fenced() {
         .finish_notification_delivery(&foreign, &accepted())
         .unwrap()
         .is_none());
-    assert_eq!(
-        fixture.row(NotificationChannel::Bark, key).status,
-        "delivering"
-    );
+    assert_eq!(fixture.row(key).status, "delivering");
     expire_lease(&fixture, key);
     assert!(db
         .finish_notification_delivery(&old_lease, &accepted())
@@ -687,16 +617,13 @@ fn expired_lease_is_recovered_after_restart_and_late_results_are_fenced() {
     let before_recovery = Timestamp::now().as_millisecond();
     assert!(db.due_notification_deliveries(100).unwrap().is_empty());
     let after_recovery = Timestamp::now().as_millisecond();
-    let row = fixture.row(NotificationChannel::Bark, key);
+    let row = fixture.row(key);
     assert_eq!(row.status, "pending");
     assert_eq!(row.attempts, 1);
     assert!(row.has_ciphertext && row.has_nonce);
     assert!((before_recovery + 12_000..=after_recovery + 18_000).contains(&row.next_ms));
-    assert!(db
-        .claim_notification_delivery(NotificationChannel::Bark, key)
-        .unwrap()
-        .is_none());
-    fixture.due_now(NotificationChannel::Bark, key);
+    assert!(db.claim_notification_delivery(key).unwrap().is_none());
+    fixture.due_now(key);
     let new_lease = claim(&db, key);
     assert_ne!(new_lease.owner, old_lease.owner);
     assert_eq!(new_lease.chunk_index, old_lease.chunk_index);
@@ -706,10 +633,7 @@ fn expired_lease_is_recovered_after_restart_and_late_results_are_fenced() {
         .finish_notification_delivery(&old_lease, &accepted())
         .unwrap()
         .is_none());
-    assert_eq!(
-        fixture.row(NotificationChannel::Bark, key).status,
-        "delivering"
-    );
+    assert_eq!(fixture.row(key).status, "delivering");
     assert_eq!(finish(&db, &new_lease, &accepted())["status"], "sent");
     assert!(db
         .finish_notification_delivery(&new_lease, &accepted())
@@ -732,7 +656,7 @@ fn only_an_active_owned_delivery_lease_has_remaining_time() {
         db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
             .unwrap();
         let key = "fixture-lease-remaining";
-        stage(&db, &fixture, NotificationChannel::Bark, key);
+        stage(&db, &fixture, key);
         let mut lease = claim(&db, key);
         let remaining = db
             .notification_delivery_lease_remaining_ms(&lease)
@@ -773,23 +697,20 @@ fn repeated_lease_expiry_consumes_attempts_and_keeps_the_final_result_unknown() 
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
     let key = "repeated-interruption";
-    stage(&db, &fixture, NotificationChannel::Bark, key);
+    stage(&db, &fixture, key);
     for attempt in 1..=3 {
         let lease = claim(&db, key);
         assert_eq!(lease.chunk_attempts, attempt);
         expire_lease(&fixture, key);
         assert!(db.due_notification_deliveries(100).unwrap().is_empty());
-        let row = fixture.row(NotificationChannel::Bark, key);
+        let row = fixture.row(key);
         assert_eq!(row.status, if attempt < 3 { "pending" } else { "unknown" });
         assert_eq!(row.attempts as usize, attempt);
-        fixture.due_now(NotificationChannel::Bark, key);
+        fixture.due_now(key);
     }
-    let row = fixture.row(NotificationChannel::Bark, key);
+    let row = fixture.row(key);
     assert!(!row.has_ciphertext && !row.has_nonce);
-    assert!(db
-        .claim_notification_delivery(NotificationChannel::Bark, key)
-        .unwrap()
-        .is_none());
+    assert!(db.claim_notification_delivery(key).unwrap().is_none());
 }
 
 #[test]
@@ -799,12 +720,12 @@ fn disabling_bark_fences_an_inflight_lease_and_clears_its_pending_body() {
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
     let key = "disabled-inflight";
-    stage(&db, &fixture, NotificationChannel::Bark, key);
+    stage(&db, &fixture, key);
     let lease = claim(&db, key);
     fixture.config.probe.notifications.enabled = false;
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
-    let row = fixture.row(NotificationChannel::Bark, key);
+    let row = fixture.row(key);
     assert_eq!(row.status, "skipped");
     assert!(!row.has_ciphertext && !row.has_nonce);
     assert!(db
@@ -814,10 +735,7 @@ fn disabling_bark_fences_an_inflight_lease_and_clears_its_pending_body() {
     fixture.config.probe.notifications.enabled = true;
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
-    assert!(db
-        .claim_notification_delivery(NotificationChannel::Bark, key)
-        .unwrap()
-        .is_none());
+    assert!(db.claim_notification_delivery(key).unwrap().is_none());
 }
 
 #[test]
@@ -830,12 +748,7 @@ fn interrupted_chunk_recovery_preserves_the_visible_delivery_progress() {
     let mut queued = payload();
     queued["chunks"] = json!(["fixture first", "fixture second", "fixture third"]);
     assert!(db
-        .stage_notification_delivery(
-            NotificationChannel::Bark,
-            key,
-            fixture.activated_ms(NotificationChannel::Bark) + 1,
-            &queued,
-        )
+        .stage_notification_delivery(key, fixture.activated_ms() + 1, &queued,)
         .unwrap());
     let first = claim(&db, key);
     let first_outcome = finish(&db, &first, &accepted());
@@ -856,10 +769,7 @@ fn interrupted_chunk_recovery_preserves_the_visible_delivery_progress() {
 
     let db = fixture.open();
     assert!(db.due_notification_deliveries(100).unwrap().is_empty());
-    let outcome = db
-        .notification_delivery_outcome(NotificationChannel::Bark, key)
-        .unwrap()
-        .unwrap();
+    let outcome = db.notification_delivery_outcome(key).unwrap().unwrap();
     assert_eq!(outcome["status"], "waiting_retry");
     assert_eq!(outcome["chunk_count"], 3);
     assert_eq!(outcome["confirmed_chunks"], 1);
@@ -876,7 +786,7 @@ fn interrupted_chunk_recovery_preserves_the_visible_delivery_progress() {
         .unwrap();
     let event: Value = serde_json::from_str(&event).unwrap();
     assert_eq!(event["bark"], outcome);
-    fixture.due_now(NotificationChannel::Bark, key);
+    fixture.due_now(key);
     let resumed = claim(&db, key);
     assert_eq!(resumed.chunk_index, 1);
     assert_eq!(resumed.chunk_attempts, 2);
@@ -903,7 +813,7 @@ fn expiration_and_channel_disable_clear_native_pending_counts() {
                  VALUES(?1,?2,'{}','queued',1,1)",
                 params![native_key, provider.as_str()],
             ).unwrap();
-            stage(&db, &fixture, NotificationChannel::Bark, &key);
+            stage(&db, &fixture, &key);
             let lease = claim(&db, &key);
             if action != "disabled-inflight" {
                 let mut rejection = http_failure(503);
@@ -929,10 +839,7 @@ fn expiration_and_channel_disable_clear_native_pending_counts() {
                 ).unwrap();
                 assert!(db.due_notification_deliveries(100).unwrap().is_empty());
             }
-            assert_eq!(
-                fixture.row(NotificationChannel::Bark, &key).status,
-                expected
-            );
+            assert_eq!(fixture.row(&key).status, expected);
             let native_status: String = fixture
                 .connection()
                 .query_row(
@@ -965,7 +872,7 @@ fn a_successful_retry_updates_the_linked_error_incident_and_existing_event() {
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
     let key = "fixture-error-delivery";
-    stage(&db, &fixture, NotificationChannel::Bark, key);
+    stage(&db, &fixture, key);
     let first = claim(&db, key);
     let rejected = finish(&db, &first, &http_failure(503));
     assert_eq!(rejected["status"], "waiting_retry");
@@ -996,7 +903,7 @@ fn a_successful_retry_updates_the_linked_error_incident_and_existing_event() {
         .unwrap());
     db.update_probe_error_incident_delivery(incident_key, Some(&event_id), "waiting_retry")
         .unwrap();
-    fixture.due_now(NotificationChannel::Bark, key);
+    fixture.due_now(key);
     drop(db);
 
     let db = fixture.open();
@@ -1047,12 +954,7 @@ fn chunks_resume_at_the_first_unconfirmed_part_with_independent_attempt_budgets(
     let mut queued = payload();
     queued["chunks"] = json!(["fixture first", "fixture second", "fixture third"]);
     assert!(db
-        .stage_notification_delivery(
-            NotificationChannel::Bark,
-            key,
-            fixture.activated_ms(NotificationChannel::Bark) + 1,
-            &queued
-        )
+        .stage_notification_delivery(key, fixture.activated_ms() + 1, &queued)
         .unwrap());
     let first = claim(&db, key);
     assert_eq!(
@@ -1062,10 +964,7 @@ fn chunks_resume_at_the_first_unconfirmed_part_with_independent_attempt_budgets(
     let accepted_first = finish(&db, &first, &accepted());
     assert_eq!(accepted_first["status"], "waiting_retry");
     assert_eq!(accepted_first["confirmed_chunks"], 1);
-    assert_eq!(
-        fixture.row(NotificationChannel::Bark, key).chunk_attempts,
-        0
-    );
+    assert_eq!(fixture.row(key).chunk_attempts, 0);
     drop(db);
 
     let db = fixture.open();
@@ -1081,7 +980,7 @@ fn chunks_resume_at_the_first_unconfirmed_part_with_independent_attempt_budgets(
     let rejected = finish(&db, &second, &http_failure(503));
     assert_eq!(rejected["confirmed_chunks"], 1);
     assert_eq!(rejected["request_count"], 2);
-    fixture.due_now(NotificationChannel::Bark, key);
+    fixture.due_now(key);
     let second_retry = claim(&db, key);
     assert_eq!(
         (
@@ -1105,7 +1004,7 @@ fn chunks_resume_at_the_first_unconfirmed_part_with_independent_attempt_budgets(
     assert_eq!(complete["confirmed_chunks"], 3);
     assert_eq!(complete["request_count"], 4);
     assert_eq!(complete["attempts"], 1);
-    let row = fixture.row(NotificationChannel::Bark, key);
+    let row = fixture.row(key);
     assert_eq!(row.chunk_index, 3);
     assert!(!row.has_ciphertext && !row.has_nonce);
     drop(db);
@@ -1124,12 +1023,7 @@ fn retry_batches_are_bounded_to_ten_and_instance_identity_survives_reopen() {
         .unwrap();
     let instance = db.notification_instance_id().unwrap();
     for index in 0..12 {
-        stage(
-            &db,
-            &fixture,
-            NotificationChannel::Bark,
-            &format!("bounded-{index:02}"),
-        );
+        stage(&db, &fixture, &format!("bounded-{index:02}"));
     }
     assert_eq!(db.due_notification_deliveries(100).unwrap().len(), 10);
     assert_eq!(db.due_notification_deliveries(2).unwrap().len(), 2);
@@ -1147,7 +1041,7 @@ fn secret_and_pending_body_are_encrypted_and_status_never_returns_the_token() {
         .unwrap();
     db.set_secret_setting_bytes(PROBE_BARK_DEVICE_KEY_SETTING, FIXTURE_TOKEN.as_bytes())
         .unwrap();
-    stage(&db, &fixture, NotificationChannel::Bark, "private-event");
+    stage(&db, &fixture, "private-event");
     let secret_setting = db
         .get_setting(PROBE_BARK_DEVICE_KEY_SETTING)
         .unwrap()
@@ -1193,7 +1087,7 @@ fn outcome_updates_related_events_incidents_and_native_rows_only() {
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
     for key in ["native:first", "native:other"] {
-        stage(&db, &fixture, NotificationChannel::Bark, key);
+        stage(&db, &fixture, key);
     }
     let conn = fixture.connection();
     for (i, key) in ["first", "other"].into_iter().enumerate() {
@@ -1260,21 +1154,16 @@ fn due_deliveries_cursor_pages_past_same_millisecond_unreadable_rows_without_mut
         agenthub_core::crypto::SecretBox::from_key_material(&"33".repeat(32)).unwrap(),
     )
     .unwrap();
-    let base_ms = fixture.activated_ms(NotificationChannel::Bark) + 1;
+    let base_ms = fixture.activated_ms() + 1;
     // Stage 15 unreadable rows and 2 valid rows, then force ALL 17 rows onto the exact same created_ms.
     for idx in 0..15 {
         assert!(wrong_db
-            .stage_notification_delivery(
-                NotificationChannel::Bark,
-                &format!("bad-{idx:02}"),
-                base_ms,
-                &payload(),
-            )
+            .stage_notification_delivery(&format!("bad-{idx:02}"), base_ms, &payload(),)
             .unwrap());
     }
     for key in ["valid-01", "valid-02"] {
         assert!(db
-            .stage_notification_delivery(NotificationChannel::Bark, key, base_ms, &payload())
+            .stage_notification_delivery(key, base_ms, &payload())
             .unwrap());
     }
     fixture
@@ -1290,7 +1179,7 @@ fn due_deliveries_cursor_pages_past_same_millisecond_unreadable_rows_without_mut
     assert_eq!(due_keys, vec!["valid-01", "valid-02"]);
     // All 15 unreadable rows keep their ciphertext and pending status for the right key.
     for idx in 0..15 {
-        let row = fixture.row(NotificationChannel::Bark, &format!("bad-{idx:02}"));
+        let row = fixture.row(&format!("bad-{idx:02}"));
         assert_eq!(row.status, "pending");
         assert!(row.has_ciphertext);
         assert!(row.first_attempt_ms.is_none());
@@ -1310,25 +1199,15 @@ fn due_deliveries_wrap_around_cursor_prevents_starvation_past_thousand_unreadabl
         agenthub_core::crypto::SecretBox::from_key_material(&"44".repeat(32)).unwrap(),
     )
     .unwrap();
-    let base_ms = fixture.activated_ms(NotificationChannel::Bark) + 1;
+    let base_ms = fixture.activated_ms() + 1;
 
     for idx in 0..1_000 {
         assert!(wrong_db
-            .stage_notification_delivery(
-                NotificationChannel::Bark,
-                &format!("bad-{idx:04}"),
-                base_ms,
-                &payload(),
-            )
+            .stage_notification_delivery(&format!("bad-{idx:04}"), base_ms, &payload(),)
             .unwrap());
     }
     assert!(db
-        .stage_notification_delivery(
-            NotificationChannel::Bark,
-            "valid-after-1000",
-            base_ms + 1,
-            &payload(),
-        )
+        .stage_notification_delivery("valid-after-1000", base_ms + 1, &payload(),)
         .unwrap());
     fixture
         .connection()
@@ -1350,12 +1229,7 @@ fn due_deliveries_wrap_around_cursor_prevents_starvation_past_thousand_unreadabl
     assert_eq!(due[0].event_key, "valid-after-1000");
     let lease = claim(&db, "valid-after-1000");
     finish(&db, &lease, &accepted());
-    assert_eq!(
-        fixture
-            .row(NotificationChannel::Bark, "valid-after-1000")
-            .status,
-        "sent"
-    );
+    assert_eq!(fixture.row("valid-after-1000").status, "sent");
 
     // All 1,000 unreadable rows remain untouched and readable under their original key.
     let preserved: i64 = fixture
@@ -1368,4 +1242,111 @@ fn due_deliveries_wrap_around_cursor_prevents_starvation_past_thousand_unreadabl
         .unwrap();
     assert_eq!(preserved, 1_000);
     assert_eq!(wrong_db.due_notification_deliveries(10).unwrap().len(), 10);
+}
+
+fn hold(db: &PanelDb, key: &str, event_ms: i64) {
+    assert!(db
+        .stage_notification_delivery_with_aliases(key, event_ms, &payload(), &[], true)
+        .unwrap());
+}
+
+const CAP_MS: i64 = agenthub_core::native_probe::BACKGROUND_HOLD_CAP_MS;
+
+#[test]
+fn held_deliveries_wait_outside_the_queue_and_start_their_retry_window_on_release() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
+        .unwrap();
+    let now = Timestamp::now().as_millisecond();
+    for index in 0..100 {
+        hold(&db, &format!("held-{index:03}"), now - 60_000 + index);
+    }
+    stage(&db, &fixture, "failure");
+    let due = db.due_notification_deliveries(10).unwrap();
+    assert_eq!(due.len(), 1, "held rows must not take a delivery slot");
+    assert_eq!(due[0].event_key, "failure");
+    assert!(db
+        .claim_notification_delivery("held-000")
+        .unwrap()
+        .is_none());
+
+    // A restart keeps the hold, its payload, and its claim on the key.
+    drop(db);
+    let db = fixture.open();
+    let held = db.held_notification_deliveries().unwrap();
+    assert_eq!(held.len(), 100);
+    assert_eq!(held[0].event_key, "held-000");
+    assert_eq!(held[0].payload, payload());
+    assert!(!db
+        .stage_notification_delivery("held-000", now, &payload())
+        .unwrap());
+    assert!(!db
+        .stage_notification_delivery_with_aliases(
+            "other",
+            now,
+            &payload(),
+            &["held-000".into()],
+            false
+        )
+        .unwrap());
+
+    let updated = json!({"request":{"title":"updated","body":FIXTURE_BODY}});
+    assert!(db
+        .release_held_notification("held-000", Some(&updated))
+        .unwrap());
+    assert!(!db.release_held_notification("held-000", None).unwrap());
+    let row = fixture.row("held-000");
+    assert_eq!((row.status.as_str(), row.attempts), ("pending", 0));
+    assert_eq!(row.first_attempt_ms, None);
+    let released = db
+        .due_notification_deliveries(10)
+        .unwrap()
+        .into_iter()
+        .find(|job| job.event_key == "held-000")
+        .unwrap();
+    assert_eq!(released.payload, updated);
+    let lease = claim(&db, "held-000");
+    assert!(lease.deadline_ms > now + agenthub_core::db::NOTIFICATION_LIFETIME_MS - 1);
+    finish(&db, &lease, &accepted());
+
+    assert!(db
+        .drop_held_notification("held-001", "superseded_by_new_turn")
+        .unwrap());
+    let row = fixture.row("held-001");
+    assert_eq!(row.status, "skipped");
+    assert!(!row.has_ciphertext && !row.has_nonce);
+    let outcome = db.notification_delivery_outcome("held-001").unwrap();
+    assert_eq!(outcome.unwrap()["reason"], "superseded_by_new_turn");
+    assert!(!db
+        .stage_notification_delivery("held-001", now, &payload())
+        .unwrap());
+    assert_eq!(db.held_notification_deliveries().unwrap().len(), 98);
+}
+
+#[test]
+fn a_hold_ends_with_its_channel_and_is_dropped_long_after_its_cap() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
+        .unwrap();
+    let now = Timestamp::now().as_millisecond();
+    hold(&db, "at-cap", now - CAP_MS - 60_000);
+    hold(&db, "abandoned", now - CAP_MS - 2 * 3_600_000);
+    let held = db.held_notification_deliveries().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].event_key, "at-cap");
+    let row = fixture.row("abandoned");
+    assert_eq!(row.status, "skipped");
+    assert!(!row.has_ciphertext);
+
+    let mut disabled = fixture.config.clone();
+    disabled.probe.notifications.enabled = false;
+    db.sync_notification_channels_from_config(&|| Ok(disabled.clone()))
+        .unwrap();
+    db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
+        .unwrap();
+    assert_eq!(fixture.row("at-cap").status, "skipped");
+    assert!(db.held_notification_deliveries().unwrap().is_empty());
+    assert!(db.due_notification_deliveries(10).unwrap().is_empty());
 }

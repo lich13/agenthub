@@ -950,6 +950,14 @@ impl ClaudeNotificationContext {
         }
     }
 }
+/// The background work the turn behind a held completion left running.
+pub fn background_work(
+    _session_key: &str,
+    _event: &crate::native_probe::NativeTurnEvent,
+) -> Result<crate::native_probe::BackgroundWork> {
+    Ok(crate::native_probe::BackgroundWork::Unknown)
+}
+
 pub fn notification_context_for_key(
     paths: &ClaudePaths,
     key: &str,

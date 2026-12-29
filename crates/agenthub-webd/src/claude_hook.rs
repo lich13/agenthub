@@ -1,6 +1,9 @@
 //! Claude hook ingestion on the desktop and the Linux service. Persist
 //! first; the existing monitor owns retries.
-use agenthub_core::claude::{self, hooks, ClaudePaths};
+use agenthub_core::{
+    claude::{self, hooks, ClaudePaths},
+    native_probe,
+};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,6 +24,15 @@ pub(super) struct HookEvent {
     pub idle: bool,
     pub received_ms: i64,
     pub identity: Option<String>,
+    /// The turn left background work of its own running; its completion is
+    /// held until [`background_work`] says otherwise.
+    #[serde(default)]
+    pub background: bool,
+}
+
+/// The background work behind a held completion this hook reported.
+pub(super) fn background_work(_hook: &HookEvent) -> Result<native_probe::BackgroundWork> {
+    Ok(native_probe::BackgroundWork::Unknown)
 }
 
 static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -158,6 +170,7 @@ pub(super) fn parse(value: &Value) -> Result<Option<HookEvent>> {
         body: super::notification_format::summary(&body),
         idle,
         received_ms: jiff::Timestamp::now().as_millisecond(),
+        background: false,
     }))
 }
 

@@ -145,6 +145,7 @@ fn interaction(
             .or_else(|| native_probe::timestamp(&step["metadata"]["viewableAt"]))
             .or(fallback_timestamp_ms)
             .context("missing Antigravity interaction time")?,
+        background: false,
     }))
 }
 
@@ -251,7 +252,6 @@ fn cascade_status_is_active(status: Option<&str>) -> bool {
 
 pub const BACKGROUND_HANDOFF_GRACE_MS: i64 = 15_000;
 pub const UNTRACKED_TASK_QUIESCENCE_MS: i64 = 60_000;
-pub const ACTIVE_BACKGROUND_TASK_CAP_MS: i64 = 4 * 3_600 * 1_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct SubagentLiveness {
@@ -634,7 +634,7 @@ impl TurnPendingWork {
             .max()
             .unwrap_or(now_ms);
             let grace = if rec.step_running || task.is_some_and(|t| t.active) {
-                ACTIVE_BACKGROUND_TASK_CAP_MS
+                native_probe::BACKGROUND_HOLD_CAP_MS
             } else if (task.is_some() || rec.expected_deadline_ms.is_some())
                 && !has_active_child_processes
             {

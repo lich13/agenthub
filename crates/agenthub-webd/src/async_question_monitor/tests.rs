@@ -403,7 +403,6 @@ async fn parent_dir_permission_denial_preserves_markers_and_unreadable_bark_row_
     .unwrap();
     wrong_db
         .stage_notification_delivery(
-            agenthub_core::db::NotificationChannel::Bark,
             "corrupt-unreadable-row",
             jiff::Timestamp::now().as_millisecond(),
             &json!({"title":"bad"}),

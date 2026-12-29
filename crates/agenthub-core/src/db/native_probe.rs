@@ -38,7 +38,10 @@ fn identity_record(delivery: &NativeDelivery, identity: &str) -> Result<String> 
 }
 
 fn bark_outcome_terminal_status(bark: &Value) -> &'static str {
-    if matches!(bark["status"].as_str(), Some("waiting_retry" | "retrying")) {
+    if matches!(
+        bark["status"].as_str(),
+        Some("waiting_retry" | "retrying" | "held")
+    ) {
         "queued"
     } else if bark["status"] == "unknown" {
         "unknown"
@@ -777,7 +780,6 @@ impl PanelDb {
             // The channel ledger owns recovery. Never create a second delivery here.
             let outcome = self
                 .notification_delivery_outcome(
-                    super::NotificationChannel::Bark,
                     &format!("native:{}", delivery.event_key),
                 )?
                 .unwrap_or_else(|| {
@@ -1062,7 +1064,6 @@ mod tests {
 
     #[test]
     fn probe_disable_clears_ordinary_queue_but_preserves_explicit_tests_and_resets_errors() {
-        use crate::db::NotificationChannel;
         let db = PanelDb::open_with_secret_box(
             ":memory:",
             crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
@@ -1075,12 +1076,7 @@ mod tests {
             .unwrap();
         for key in ["codex:queued", "test:queued"] {
             assert!(db
-                .stage_notification_delivery(
-                    NotificationChannel::Bark,
-                    key,
-                    10,
-                    &json!({"chunks":["fixture"]})
-                )
+                .stage_notification_delivery(key, 10, &json!({"chunks":["fixture"]}))
                 .unwrap());
         }
         db.set_setting("probe_error_monitor_cursor", "fixture-old-cursor")
@@ -1090,7 +1086,7 @@ mod tests {
         db.with_transaction(|tx| db.native_notification_settings_changed(tx, &before, &off, 100))
             .unwrap();
         assert_eq!(
-            db.notification_delivery_outcome(NotificationChannel::Bark, "codex:queued")
+            db.notification_delivery_outcome("codex:queued")
                 .unwrap()
                 .unwrap()["status"],
             "skipped"
@@ -1107,13 +1103,13 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(!db
-            .stage_notification_delivery(NotificationChannel::Bark, "codex:old", 199, &json!({}))
+            .stage_notification_delivery("codex:old", 199, &json!({}))
             .unwrap());
         assert!(db
-            .stage_notification_delivery(NotificationChannel::Bark, "codex:new", 201, &json!({}))
+            .stage_notification_delivery("codex:new", 201, &json!({}))
             .unwrap());
         assert!(db
-            .stage_notification_delivery(NotificationChannel::Bark, "codex:error", 201, &json!({}))
+            .stage_notification_delivery("codex:error", 201, &json!({}))
             .unwrap());
         {
             let conn = db.conn.lock().unwrap();
@@ -1127,7 +1123,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            db.notification_delivery_outcome(NotificationChannel::Bark, "codex:error")
+            db.notification_delivery_outcome("codex:error")
                 .unwrap()
                 .unwrap()["status"],
             "skipped"
@@ -1138,7 +1134,7 @@ mod tests {
             .is_empty());
         // An error-monitor switch does not cancel other Codex notifications.
         assert!(db
-            .notification_delivery_outcome(NotificationChannel::Bark, "codex:new")
+            .notification_delivery_outcome("codex:new")
             .unwrap()
             .is_none());
         db.set_setting("probe_error_monitor_cursor", "fixture-cursor")
@@ -1256,12 +1252,7 @@ mod tests {
             assert_eq!(pending.len(), 1);
             // The Bark channel uses the same save-time activation, even before its first scan.
             assert!(db
-                .stage_notification_delivery(
-                    super::super::NotificationChannel::Bark,
-                    "fixture",
-                    activated + 1,
-                    &json!({"fixture":true})
-                )
+                .stage_notification_delivery("fixture", activated + 1, &json!({"fixture":true}))
                 .unwrap());
             let mut other = scan("other", 1, activated + 1);
             other.streams[0].provider = provider;
@@ -1411,7 +1402,6 @@ mod tests {
         db.sync_notification_channels_from_config(&|| Ok(config.clone()))
             .unwrap();
         db.stage_notification_delivery(
-            super::super::NotificationChannel::Bark,
             &format!("native:{}", pending[2].event_key),
             jiff::Timestamp::now().as_millisecond(),
             &json!({}),
@@ -1625,6 +1615,7 @@ mod tests {
             kind: "completion".into(),
             body: "Fixture reply".into(),
             timestamp_ms,
+            background: false,
         };
         for provider in [NativeProvider::Grok, NativeProvider::Claude] {
             assert_eq!(
@@ -1799,6 +1790,7 @@ mod tests {
             kind: "completion".into(),
             body: "private fixture".repeat(80),
             timestamp_ms: old_ms,
+            background: false,
         });
         assert_eq!(
             db.stage_native_notifications_from_config(
@@ -1913,6 +1905,7 @@ mod tests {
             kind: "completion".into(),
             body: "Fixture complete".into(),
             timestamp_ms: now,
+            background: false,
         }]
         .into();
         assert_eq!(
@@ -2093,6 +2086,7 @@ mod tests {
                         kind: "completion".into(),
                         body: "test reply".into(),
                         timestamp_ms: now,
+                        background: false,
                     })
                     .collect::<Vec<_>>()
                     .into(),
@@ -2408,6 +2402,7 @@ mod local_provider_tests {
                     kind: kind.into(),
                     body: "Fixture question".into(),
                     timestamp_ms: jiff::Timestamp::now().as_millisecond() + 1000,
+                    background: false,
                 }]
                 .into(),
             }],
@@ -2810,6 +2805,7 @@ mod local_provider_tests {
             kind: "completion".into(),
             body: "Old completion at cursor".into(),
             timestamp_ms: 1,
+            background: false,
         }]
         .into();
         assert_eq!(
@@ -2913,6 +2909,7 @@ mod local_provider_tests {
                 kind: "completion".into(),
                 body: "Done".into(),
                 timestamp_ms: ts_ms,
+                background: false,
             }]
             .into(),
         };
@@ -2965,6 +2962,7 @@ mod local_provider_tests {
                 kind: "completion".to_owned(),
                 body: "done".to_owned(),
                 timestamp_ms: 1_800_000_000_000,
+                background: false,
             },
         };
         let insert_raw = |key: &str,

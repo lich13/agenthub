@@ -1,37 +1,16 @@
 //! Durable channel claims. Payloads needed for bounded retry are encrypted at rest.
 use super::PanelDb;
 use crate::config::Config;
+use crate::native_probe::BACKGROUND_HOLD_CAP_MS;
 use anyhow::Result;
 use jiff::Timestamp;
 use rand::Rng;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NotificationChannel {
-    Bark,
-}
-
-impl NotificationChannel {
-    pub const ALL: [Self; 1] = [Self::Bark];
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Bark => "bark",
-        }
-    }
-    pub fn enabled(self, config: &Config) -> bool {
-        match self {
-            Self::Bark => config.probe.notifications.enabled,
-        }
-    }
-}
-
 pub struct NotificationDelivery {
     pub event_key: String,
-    pub channel: NotificationChannel,
     pub payload: Value,
 }
 
@@ -39,7 +18,6 @@ pub struct NotificationDelivery {
 #[derive(Debug, Clone)]
 pub struct NotificationLease {
     pub event_key: String,
-    pub channel: NotificationChannel,
     pub owner: String,
     pub chunk_index: usize,
     pub chunk_count: usize,
@@ -49,12 +27,96 @@ pub struct NotificationLease {
     pub uncertain: bool,
 }
 
+/// A Codex delivery to queue together with its dedupe claims.
+pub struct CodexStage<'a> {
+    pub key: &'a str,
+    pub event_ms: i64,
+    pub payload: &'a Value,
+    /// Its turn left background work running; see
+    /// [`PanelDb::held_notification_deliveries`].
+    pub held: bool,
+}
+
 pub const NOTIFICATION_LIFETIME_MS: i64 = 600_000;
+/// How long past its cap a held delivery may still be released. The monitor
+/// reviews held deliveries at least once per poll interval (one hour at
+/// most), so an older one was left by a service that had stopped.
+const HELD_REVIEW_GRACE_MS: i64 = 3_600_000;
 const LEASE_MS: i64 = 30_000;
 
 pub fn notification_retry_delay_ms(attempt: usize) -> i64 {
     let base = if attempt <= 1 { 15_000 } else { 60_000 };
     rand::thread_rng().gen_range(base * 80 / 100..=base * 120 / 100)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_delivery(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    event_ms: i64,
+    payload: &Value,
+    ciphertext: Vec<u8>,
+    nonce: Vec<u8>,
+    now: i64,
+    held: bool,
+) -> Result<bool> {
+    let eligible = tx
+        .query_row(
+            "SELECT enabled=1 AND ?1>=activated_ms FROM probe_notification_channels WHERE channel='bark'",
+            [event_ms],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !eligible {
+        return Ok(false);
+    }
+    let chunks = payload["chunks"].as_array().map_or(1, Vec::len).max(1);
+    // While held, `next_ms` is the cap; the retry columns stay untouched.
+    let (status, next_ms, outcome) = if held {
+        (
+            "held",
+            event_ms.saturating_add(BACKGROUND_HOLD_CAP_MS),
+            Some(
+                json!({"sent":false,"skipped":false,"status":"held","reason":"background_work_running"})
+                    .to_string(),
+            ),
+        )
+    } else {
+        ("pending", 0, None)
+    };
+    Ok(tx.execute(
+        "INSERT OR IGNORE INTO probe_notification_deliveries(event_key,channel,ciphertext,nonce,status,created_ms,updated_ms,queue_version,chunk_count,next_ms,outcome_json)
+         VALUES(?1,'bark',?2,?3,?4,?5,?5,1,?6,?7,?8)",
+        params![key, ciphertext, nonce, status, now, chunks, next_ms, outcome],
+    )? > 0)
+}
+
+fn settle_held(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    reason: Option<&str>,
+    now: i64,
+) -> Result<bool> {
+    let released = reason.is_none();
+    let changed = tx.execute(
+        "UPDATE probe_notification_deliveries SET status=CASE WHEN ?2 THEN 'pending' ELSE 'skipped' END,
+            next_ms=?3,updated_ms=?3,ciphertext=CASE WHEN ?2 THEN ciphertext END,nonce=CASE WHEN ?2 THEN nonce END,
+            outcome_json=?4
+         WHERE event_key=?1 AND channel='bark' AND status='held'",
+        params![
+            key,
+            released,
+            now,
+            json!({"sent":false,"skipped":!released,"status":if released {"waiting_retry"} else {"skipped"},"reason":reason,"next_retry_ms":released.then_some(now)})
+                .to_string()
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    publish_outcome(tx, key, now)?;
+    Ok(true)
 }
 
 fn publish_outcome(tx: &rusqlite::Transaction<'_>, key: &str, now: i64) -> Result<()> {
@@ -77,7 +139,7 @@ fn publish_outcome(tx: &rusqlite::Transaction<'_>, key: &str, now: i64) -> Resul
         )?
         .execute(params![
             native_key,
-            if matches!(status.as_str(), "pending" | "delivering") {
+            if matches!(status.as_str(), "pending" | "delivering" | "held") {
                 "queued"
             } else {
                 &status
@@ -149,33 +211,26 @@ impl PanelDb {
                 return Ok(false);
             }
         }
-        let mut chan_stmt = conn
-            .prepare_cached("SELECT enabled FROM probe_notification_channels WHERE channel=?1")?;
-        for channel in NotificationChannel::ALL {
-            let enabled = channel.enabled(config);
-            let db_enabled: Option<bool> = chan_stmt
-                .query_row([channel.as_str()], |r| r.get(0))
-                .optional()?;
-            if db_enabled != Some(enabled) {
-                return Ok(false);
-            }
-            if !enabled || !config.probe.enabled || !config.probe.error_monitor.enabled {
-                let mut skip_stmt = conn.prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM probe_notification_deliveries WHERE channel=?1 AND status IN ('pending','delivering') AND (?2=0 OR (?3=0 AND event_key NOT LIKE 'test:%') OR (?4=0 AND EXISTS(SELECT 1 FROM probe_events AS event JOIN probe_error_incidents AS incident ON incident.event_id=event.id WHERE json_valid(event.payload_json) AND json_extract(event.payload_json,'$.notification_event_key')=probe_notification_deliveries.event_key))))",
-                )?;
-                let has_to_skip: bool = skip_stmt.query_row(
-                    params![
-                        channel.as_str(),
-                        enabled,
-                        config.probe.enabled,
-                        config.probe.error_monitor.enabled
-                    ],
-                    |r| r.get(0),
-                )?;
-                if has_to_skip {
-                    return Ok(false);
-                }
-            }
+        let mut chan_stmt = conn.prepare_cached(
+            "SELECT enabled FROM probe_notification_channels WHERE channel='bark'",
+        )?;
+        let enabled = config.probe.notifications.enabled;
+        let db_enabled: Option<bool> = chan_stmt.query_row([], |r| r.get(0)).optional()?;
+        if db_enabled != Some(enabled) {
+            return Ok(false);
+        }
+        if !enabled || !config.probe.enabled || !config.probe.error_monitor.enabled {
+            let mut skip_stmt = conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM probe_notification_deliveries WHERE channel='bark' AND status IN ('pending','delivering','held') AND (?1=0 OR (?2=0 AND event_key NOT LIKE 'test:%') OR (?3=0 AND EXISTS(SELECT 1 FROM probe_events AS event JOIN probe_error_incidents AS incident ON incident.event_id=event.id WHERE json_valid(event.payload_json) AND json_extract(event.payload_json,'$.notification_event_key')=probe_notification_deliveries.event_key))))",
+            )?;
+            return Ok(!skip_stmt.query_row(
+                params![
+                    enabled,
+                    config.probe.enabled,
+                    config.probe.error_monitor.enabled
+                ],
+                |r| r.get::<_, bool>(0),
+            )?);
         }
         Ok(true)
     }
@@ -186,30 +241,28 @@ impl PanelDb {
         config: &Config,
         now: i64,
     ) -> Result<()> {
-        for channel in NotificationChannel::ALL {
-            let enabled = channel.enabled(config);
-            let prior = tx
-                .query_row(
-                    "SELECT enabled,activated_ms FROM probe_notification_channels WHERE channel=?1",
-                    [channel.as_str()],
-                    |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
-                )
-                .optional()?;
-            let activated = match prior {
-                Some((false, _)) if enabled => now,
-                Some((_, activated)) => activated,
-                None => 0, // Preserve the existing Bark baseline.
-            };
-            tx.execute("INSERT INTO probe_notification_channels(channel,enabled,activated_ms) VALUES(?1,?2,?3) ON CONFLICT(channel) DO UPDATE SET enabled=excluded.enabled,activated_ms=excluded.activated_ms WHERE enabled!=excluded.enabled OR activated_ms!=excluded.activated_ms", params![channel.as_str(),enabled,activated])?;
-            if !enabled || !config.probe.enabled || !config.probe.error_monitor.enabled {
-                let keys = tx.prepare("UPDATE probe_notification_deliveries SET status='skipped',ciphertext=NULL,nonce=NULL,lease_owner=NULL,lease_until_ms=0,updated_ms=?2,
-                    outcome_json=json_set(coalesce(outcome_json,'{}'),'$.sent',json('false'),'$.skipped',json('true'),'$.status','skipped','$.reason','notifications_disabled','$.next_retry_ms',NULL)
-                    WHERE channel=?1 AND status IN ('pending','delivering') AND (?3=0 OR (?4=0 AND event_key NOT LIKE 'test:%') OR (?5=0 AND EXISTS(SELECT 1 FROM probe_events AS event JOIN probe_error_incidents AS incident ON incident.event_id=event.id WHERE json_valid(event.payload_json) AND json_extract(event.payload_json,'$.notification_event_key')=probe_notification_deliveries.event_key))) RETURNING event_key")?
-                    .query_map(params![channel.as_str(),now,enabled,config.probe.enabled,config.probe.error_monitor.enabled], |row| row.get::<_,String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                for key in keys {
-                    publish_outcome(tx, &key, now)?;
-                }
+        let enabled = config.probe.notifications.enabled;
+        let prior = tx
+            .query_row(
+                "SELECT enabled,activated_ms FROM probe_notification_channels WHERE channel='bark'",
+                [],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let activated = match prior {
+            Some((false, _)) if enabled => now,
+            Some((_, activated)) => activated,
+            None => 0, // Preserve the existing Bark baseline.
+        };
+        tx.execute("INSERT INTO probe_notification_channels(channel,enabled,activated_ms) VALUES('bark',?1,?2) ON CONFLICT(channel) DO UPDATE SET enabled=excluded.enabled,activated_ms=excluded.activated_ms WHERE enabled!=excluded.enabled OR activated_ms!=excluded.activated_ms", params![enabled,activated])?;
+        if !enabled || !config.probe.enabled || !config.probe.error_monitor.enabled {
+            let keys = tx.prepare("UPDATE probe_notification_deliveries SET status='skipped',ciphertext=NULL,nonce=NULL,lease_owner=NULL,lease_until_ms=0,updated_ms=?1,
+                outcome_json=json_set(coalesce(outcome_json,'{}'),'$.sent',json('false'),'$.skipped',json('true'),'$.status','skipped','$.reason','notifications_disabled','$.next_retry_ms',NULL)
+                WHERE channel='bark' AND status IN ('pending','delivering','held') AND (?2=0 OR (?3=0 AND event_key NOT LIKE 'test:%') OR (?4=0 AND EXISTS(SELECT 1 FROM probe_events AS event JOIN probe_error_incidents AS incident ON incident.event_id=event.id WHERE json_valid(event.payload_json) AND json_extract(event.payload_json,'$.notification_event_key')=probe_notification_deliveries.event_key))) RETURNING event_key")?
+                .query_map(params![now,enabled,config.probe.enabled,config.probe.error_monitor.enabled], |row| row.get::<_,String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for key in keys {
+                publish_outcome(tx, &key, now)?;
             }
         }
         Ok(())
@@ -217,33 +270,32 @@ impl PanelDb {
 
     pub fn stage_notification_delivery(
         &self,
-        channel: NotificationChannel,
         key: &str,
         event_ms: i64,
         payload: &Value,
     ) -> Result<bool> {
-        self.stage_notification_delivery_with_aliases(channel, key, event_ms, payload, &[])
+        self.stage_notification_delivery_with_aliases(key, event_ms, payload, &[], false)
     }
 
+    /// Queues a delivery unless its key or an alias is already claimed. A
+    /// `held` delivery waits for the background work its turn left running;
+    /// see [`Self::held_notification_deliveries`].
     pub fn stage_notification_delivery_with_aliases(
         &self,
-        channel: NotificationChannel,
         key: &str,
         event_ms: i64,
         payload: &Value,
         aliases: &[String],
+        held: bool,
     ) -> Result<bool> {
-        let (ciphertext, nonce) = self.crypto.encrypt(
-            &["notification", channel.as_str(), key],
-            &serde_json::to_vec(payload)?,
-        )?;
+        let (ciphertext, nonce) = self.encrypt_notification(key, payload)?;
         let mut conn = self.conn.lock().expect("db mutex");
         let now = Timestamp::now().as_millisecond();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for alias in aliases.iter().filter(|alias| alias.as_str() != key) {
             let exists: bool = tx
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM probe_notification_deliveries WHERE channel=?1 AND event_key=?2)")?
-                .query_row(params![channel.as_str(), alias], |r| r.get(0))?;
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM probe_notification_deliveries WHERE channel='bark' AND event_key=?1)")?
+                .query_row([alias], |r| r.get(0))?;
             if exists {
                 return Ok(false);
             }
@@ -258,14 +310,23 @@ impl PanelDb {
                 }
             }
         }
-        let eligible = tx.query_row("SELECT enabled=1 AND ?2>=activated_ms FROM probe_notification_channels WHERE channel=?1", params![channel.as_str(),event_ms], |r|r.get::<_,bool>(0)).optional()?.unwrap_or(false);
-        if !eligible {
-            return Ok(false);
-        }
-        let chunks = payload["chunks"].as_array().map_or(1, Vec::len).max(1);
-        let staged = tx.execute("INSERT OR IGNORE INTO probe_notification_deliveries(event_key,channel,ciphertext,nonce,status,created_ms,updated_ms,queue_version,chunk_count) VALUES(?1,?2,?3,?4,'pending',?5,?5,1,?6)", params![key,channel.as_str(),ciphertext,nonce,now,chunks])? > 0;
+        let staged = insert_delivery(&tx, key, event_ms, payload, ciphertext, nonce, now, held)?;
         tx.commit()?;
         Ok(staged)
+    }
+
+    fn encrypt_notification(&self, key: &str, payload: &Value) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.crypto.encrypt(
+            &["notification", "bark", key],
+            &serde_json::to_vec(payload)?,
+        )
+    }
+
+    fn decrypt_notification(&self, key: &str, ciphertext: &[u8], nonce: &[u8]) -> Result<Value> {
+        let plain = self
+            .crypto
+            .decrypt(&["notification", "bark", key], ciphertext, nonce)?;
+        Ok(serde_json::from_slice(&plain)?)
     }
 
     pub fn claim_and_stage_codex_delivery(
@@ -274,19 +335,14 @@ impl PanelDb {
         dedupe_namespace: &str,
         dedupe_key: &str,
         ttl_seconds: i64,
-        stage: Option<(NotificationChannel, &str, i64, &Value)>,
+        stage: Option<CodexStage<'_>>,
     ) -> Result<(bool, bool, bool)> {
-        let encrypted_stage = match stage {
-            Some((channel, key, event_ms, payload)) => {
-                let (ciphertext, nonce) = self.crypto.encrypt(
-                    &["notification", channel.as_str(), key],
-                    &serde_json::to_vec(payload)?,
-                )?;
-                let chunks = payload["chunks"].as_array().map_or(1, Vec::len).max(1);
-                Some((channel, key, event_ms, chunks, ciphertext, nonce))
-            }
-            None => None,
-        };
+        let stage = stage
+            .map(|stage| -> Result<_> {
+                let (ciphertext, nonce) = self.encrypt_notification(stage.key, stage.payload)?;
+                Ok((stage, ciphertext, nonce))
+            })
+            .transpose()?;
         let mut conn = self.conn.lock().expect("db mutex");
         let now_sec = Self::now();
         let now_ms = Timestamp::now().as_millisecond();
@@ -324,21 +380,17 @@ impl PanelDb {
         )? > 0;
         let mut staged = false;
         if feedback_claimed && dedupe_claimed {
-            if let Some((channel, key, event_ms, chunks, ciphertext, nonce)) = encrypted_stage {
-                let eligible = tx
-                    .query_row(
-                        "SELECT enabled=1 AND ?2>=activated_ms FROM probe_notification_channels WHERE channel=?1",
-                        params![channel.as_str(), event_ms],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .optional()?
-                    .unwrap_or(false);
-                if eligible {
-                    staged = tx.execute(
-                        "INSERT OR IGNORE INTO probe_notification_deliveries(event_key,channel,ciphertext,nonce,status,created_ms,updated_ms,queue_version,chunk_count) VALUES(?1,?2,?3,?4,'pending',?5,?5,1,?6)",
-                        params![key, channel.as_str(), ciphertext, nonce, now_ms, chunks],
-                    )? > 0;
-                }
+            if let Some((stage, ciphertext, nonce)) = stage {
+                staged = insert_delivery(
+                    &tx,
+                    stage.key,
+                    stage.event_ms,
+                    stage.payload,
+                    ciphertext,
+                    nonce,
+                    now_ms,
+                    stage.held,
+                )?;
             }
         }
         tx.commit()?;
@@ -355,43 +407,35 @@ impl PanelDb {
         )?)
     }
 
-    pub fn notification_delivery_outcome(
-        &self,
-        channel: NotificationChannel,
-        key: &str,
-    ) -> Result<Option<Value>> {
+    pub fn notification_delivery_outcome(&self, key: &str) -> Result<Option<Value>> {
         let value: Option<String> = self.conn.lock().expect("db mutex").query_row(
-            "SELECT outcome_json FROM probe_notification_deliveries WHERE event_key=?1 AND channel=?2",
-            params![key, channel.as_str()], |r| r.get(0)).optional()?.flatten();
+            "SELECT outcome_json FROM probe_notification_deliveries WHERE event_key=?1 AND channel='bark'",
+            [key], |r| r.get(0)).optional()?.flatten();
         value
             .map(|v| serde_json::from_str(&v).map_err(Into::into))
             .transpose()
     }
 
-    pub fn claim_notification_delivery(
-        &self,
-        channel: NotificationChannel,
-        key: &str,
-    ) -> Result<Option<NotificationLease>> {
+    pub fn claim_notification_delivery(&self, key: &str) -> Result<Option<NotificationLease>> {
         let owner = Uuid::new_v4().to_string();
         let mut conn = self.conn.lock().expect("db mutex");
         let now = Timestamp::now().as_millisecond();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute("UPDATE probe_notification_deliveries SET status='delivering',attempts=attempts+1,chunk_attempts=chunk_attempts+1,
-            first_attempt_ms=coalesce(first_attempt_ms,?3),lease_owner=?4,lease_until_ms=?3+?5,updated_ms=?3
-            WHERE event_key=?1 AND channel=?2 AND status='pending' AND queue_version=1 AND next_ms<=?3
-            AND chunk_attempts<3 AND ciphertext IS NOT NULL AND (first_attempt_ms IS NULL OR first_attempt_ms+?6>?3)",
-            params![key,channel.as_str(),now,owner,LEASE_MS,NOTIFICATION_LIFETIME_MS])?;
+            first_attempt_ms=coalesce(first_attempt_ms,?2),lease_owner=?3,lease_until_ms=?2+?4,updated_ms=?2
+            WHERE event_key=?1 AND channel='bark' AND status='pending' AND queue_version=1 AND next_ms<=?2
+            AND chunk_attempts<3 AND ciphertext IS NOT NULL AND (first_attempt_ms IS NULL OR first_attempt_ms+?5>?2)",
+            params![key,now,owner,LEASE_MS,NOTIFICATION_LIFETIME_MS])?;
         if changed == 0 {
             return Ok(None);
         }
-        let lease = tx.query_row("SELECT chunk_index,chunk_count,chunk_attempts,attempts,first_attempt_ms,chunk_uncertain FROM probe_notification_deliveries WHERE event_key=?1 AND channel=?2",
-            params![key,channel.as_str()], |r| Ok(NotificationLease {event_key:key.into(),channel,owner,chunk_index:r.get(0)?,chunk_count:r.get(1)?,chunk_attempts:r.get(2)?,attempts:r.get(3)?,deadline_ms:r.get::<_,i64>(4)?+NOTIFICATION_LIFETIME_MS,uncertain:r.get(5)?}))?;
+        let lease = tx.query_row("SELECT chunk_index,chunk_count,chunk_attempts,attempts,first_attempt_ms,chunk_uncertain FROM probe_notification_deliveries WHERE event_key=?1 AND channel='bark'",
+            [key], |r| Ok(NotificationLease {event_key:key.into(),owner,chunk_index:r.get(0)?,chunk_count:r.get(1)?,chunk_attempts:r.get(2)?,attempts:r.get(3)?,deadline_ms:r.get::<_,i64>(4)?+NOTIFICATION_LIFETIME_MS,uncertain:r.get(5)?}))?;
         tx.execute("UPDATE probe_notification_deliveries SET outcome_json=json_set(coalesce(outcome_json,'{}'),
             '$.sent',json('false'),'$.skipped',json('false'),'$.status','retrying',
             '$.attempts',chunk_attempts,'$.request_count',attempts,'$.chunk_count',chunk_count,
             '$.confirmed_chunks',chunk_index,'$.next_retry_ms',NULL)
-            WHERE event_key=?1 AND channel=?2",params![key,channel.as_str()])?;
+            WHERE event_key=?1 AND channel='bark'",[key])?;
         publish_outcome(&tx, key, now)?;
         tx.commit()?;
         Ok(Some(lease))
@@ -405,20 +449,14 @@ impl PanelDb {
         let conn = self.conn.lock().expect("db mutex");
         let now = Timestamp::now().as_millisecond();
         let mut stmt = conn.prepare_cached(
-            "SELECT min(lease_until_ms,first_attempt_ms+?5)-?4 FROM probe_notification_deliveries
-             WHERE event_key=?1 AND channel=?2 AND status='delivering' AND lease_owner=?3
-             AND lease_until_ms>?4 AND first_attempt_ms+?5>?4 AND ciphertext IS NOT NULL
-             AND EXISTS(SELECT 1 FROM probe_notification_channels WHERE channel=?2 AND enabled=1)",
+            "SELECT min(lease_until_ms,first_attempt_ms+?4)-?3 FROM probe_notification_deliveries
+             WHERE event_key=?1 AND channel='bark' AND status='delivering' AND lease_owner=?2
+             AND lease_until_ms>?3 AND first_attempt_ms+?4>?3 AND ciphertext IS NOT NULL
+             AND EXISTS(SELECT 1 FROM probe_notification_channels WHERE channel='bark' AND enabled=1)",
         )?;
         Ok(stmt
             .query_row(
-                params![
-                    lease.event_key,
-                    lease.channel.as_str(),
-                    lease.owner,
-                    now,
-                    NOTIFICATION_LIFETIME_MS
-                ],
+                params![lease.event_key, lease.owner, now, NOTIFICATION_LIFETIME_MS],
                 |r| r.get(0),
             )
             .optional()?)
@@ -487,11 +525,11 @@ impl PanelDb {
             obj.remove("uncertain");
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed=tx.execute("UPDATE probe_notification_deliveries SET status=?4,outcome_json=?5,updated_ms=?6,next_ms=?7,chunk_index=?8,
-            chunk_attempts=CASE WHEN ?9 THEN 0 ELSE chunk_attempts END,chunk_uncertain=?10,lease_owner=NULL,lease_until_ms=0,
-            ciphertext=CASE WHEN ?4='pending' THEN ciphertext ELSE NULL END,nonce=CASE WHEN ?4='pending' THEN nonce ELSE NULL END
-            WHERE event_key=?1 AND channel=?2 AND status='delivering' AND lease_owner=?3 AND lease_until_ms>?6",
-            params![lease.event_key,lease.channel.as_str(),lease.owner,status,value.to_string(),now,next,confirmed,sent,uncertain])?;
+        let changed=tx.execute("UPDATE probe_notification_deliveries SET status=?3,outcome_json=?4,updated_ms=?5,next_ms=?6,chunk_index=?7,
+            chunk_attempts=CASE WHEN ?8 THEN 0 ELSE chunk_attempts END,chunk_uncertain=?9,lease_owner=NULL,lease_until_ms=0,
+            ciphertext=CASE WHEN ?3='pending' THEN ciphertext ELSE NULL END,nonce=CASE WHEN ?3='pending' THEN nonce ELSE NULL END
+            WHERE event_key=?1 AND channel='bark' AND status='delivering' AND lease_owner=?2 AND lease_until_ms>?5",
+            params![lease.event_key,lease.owner,status,value.to_string(),now,next,confirmed,sent,uncertain])?;
         if changed == 0 {
             return Ok(None);
         }
@@ -521,23 +559,23 @@ impl PanelDb {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut changed_keys = Vec::new();
             // An expired attempt may already have reached Bark. Recover only its unconfirmed chunk.
-            let interrupted: Vec<(String, String, usize, i64)> = {
+            let interrupted: Vec<(String, usize, i64)> = {
                 let mut stmt = tx.prepare_cached(
-                    "SELECT event_key,channel,chunk_attempts,first_attempt_ms FROM probe_notification_deliveries WHERE queue_version=1 AND status='delivering' AND lease_until_ms<=?1",
+                    "SELECT event_key,chunk_attempts,first_attempt_ms FROM probe_notification_deliveries WHERE queue_version=1 AND status='delivering' AND lease_until_ms<=?1",
                 )?;
                 let rows = stmt
-                    .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             };
-            for (key, channel, attempt, first) in interrupted {
+            for (key, attempt, first) in interrupted {
                 let next = now + notification_retry_delay_ms(attempt);
                 let retry = attempt < 3 && next < first + NOTIFICATION_LIFETIME_MS;
-                tx.prepare_cached("UPDATE probe_notification_deliveries SET status=?3,lease_owner=NULL,lease_until_ms=0,next_ms=?4,chunk_uncertain=1,
-                    outcome_json=json_set(?5,'$.request_count',attempts,'$.chunk_count',chunk_count,'$.confirmed_chunks',chunk_index),
-                    updated_ms=?7,ciphertext=CASE WHEN ?6 THEN ciphertext ELSE NULL END,nonce=CASE WHEN ?6 THEN nonce ELSE NULL END
-                    WHERE event_key=?1 AND channel=?2")?
-                    .execute(params![key,channel,if retry {"pending"} else {"unknown"},next,
+                tx.prepare_cached("UPDATE probe_notification_deliveries SET status=?2,lease_owner=NULL,lease_until_ms=0,next_ms=?3,chunk_uncertain=1,
+                    outcome_json=json_set(?4,'$.request_count',attempts,'$.chunk_count',chunk_count,'$.confirmed_chunks',chunk_index),
+                    updated_ms=?6,ciphertext=CASE WHEN ?5 THEN ciphertext ELSE NULL END,nonce=CASE WHEN ?5 THEN nonce ELSE NULL END
+                    WHERE event_key=?1 AND channel='bark'")?
+                    .execute(params![key,if retry {"pending"} else {"unknown"},next,
                     json!({"sent":false,"skipped":false,"status":if retry {"waiting_retry"}else{"unknown"},"reason":"delivery_interrupted_outcome_unknown","error_category":"network","attempts":attempt,"next_retry_ms":if retry {Some(next)}else{None}}).to_string(),retry,now])?;
                 changed_keys.push(key);
             }
@@ -648,26 +686,8 @@ impl PanelDb {
             for (created_ms, event_key, ciphertext, nonce) in rows {
                 scanned += 1;
                 cursor = Some((created_ms, event_key.clone()));
-                let decoded = self
-                    .crypto
-                    .decrypt(
-                        &[
-                            "notification",
-                            NotificationChannel::Bark.as_str(),
-                            &event_key,
-                        ],
-                        &ciphertext,
-                        &nonce,
-                    )
-                    .and_then(|pt| serde_json::from_slice(&pt).map_err(Into::into));
-                match decoded {
-                    Ok(payload) => {
-                        valid.push(NotificationDelivery {
-                            channel: NotificationChannel::Bark,
-                            payload,
-                            event_key,
-                        });
-                    }
+                match self.decrypt_notification(&event_key, &ciphertext, &nonce) {
+                    Ok(payload) => valid.push(NotificationDelivery { payload, event_key }),
                     Err(err) => {
                         if first_err.is_none() {
                             first_err = Some(err);
@@ -686,6 +706,75 @@ impl PanelDb {
             }
         }
         Ok(valid)
+    }
+
+    /// Deliveries waiting for the background work their turn left running,
+    /// oldest first. A row the service had no chance to review until long
+    /// after its cap is dropped here instead of notifying about old work. A
+    /// payload that cannot be read is left for its cap.
+    pub fn held_notification_deliveries(&self) -> Result<Vec<NotificationDelivery>> {
+        let mut conn = self.conn.lock().expect("db mutex");
+        let now = Timestamp::now().as_millisecond();
+        let rows = conn
+            .prepare_cached(
+                "SELECT event_key,ciphertext,nonce,next_ms<=?1 FROM probe_notification_deliveries
+                 WHERE status='held' AND channel='bark' ORDER BY next_ms,event_key",
+            )?
+            .query_map([now - HELD_REVIEW_GRACE_MS], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<Vec<u8>>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut held = Vec::new();
+        let mut expired = Vec::new();
+        for (event_key, ciphertext, nonce, overdue) in rows {
+            if overdue {
+                expired.push(event_key);
+            } else if let Some(payload) = ciphertext
+                .zip(nonce)
+                .and_then(|(text, nonce)| self.decrypt_notification(&event_key, &text, &nonce).ok())
+            {
+                held.push(NotificationDelivery { event_key, payload });
+            }
+        }
+        if !expired.is_empty() {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for key in &expired {
+                settle_held(&tx, key, Some("background_hold_expired"), now)?;
+            }
+            tx.commit()?;
+        }
+        Ok(held)
+    }
+
+    /// Queues a held delivery for sending, with `payload` in place of the held
+    /// one when given. Its retry window starts with the first send, not with
+    /// the hold.
+    pub fn release_held_notification(&self, key: &str, payload: Option<&Value>) -> Result<bool> {
+        let payload = payload
+            .map(|payload| self.encrypt_notification(key, payload))
+            .transpose()?;
+        self.with_transaction(|tx| {
+            if let Some((ciphertext, nonce)) = payload {
+                tx.execute(
+                    "UPDATE probe_notification_deliveries SET ciphertext=?2,nonce=?3
+                     WHERE event_key=?1 AND channel='bark' AND status='held'",
+                    params![key, ciphertext, nonce],
+                )?;
+            }
+            settle_held(tx, key, None, Timestamp::now().as_millisecond())
+        })
+    }
+
+    /// Drops a held delivery that no longer describes its thread.
+    pub fn drop_held_notification(&self, key: &str, reason: &str) -> Result<bool> {
+        self.with_transaction(|tx| {
+            settle_held(tx, key, Some(reason), Timestamp::now().as_millisecond())
+        })
     }
 
     pub fn notification_first_seen_ms(&self, dedupe_key: &str) -> Result<Option<i64>> {

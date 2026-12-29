@@ -992,6 +992,7 @@ fn offline_hook_reads_again_until_the_stopped_conversation_is_on_disk() {
         kind: "completion".into(),
         body: "Fixture done".into(),
         timestamp_ms: 1,
+        background: false,
     };
     assert!(offline_target_settled(&scan(
         vec![stream(vec![event], 2)],

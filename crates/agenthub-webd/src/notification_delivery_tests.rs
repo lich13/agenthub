@@ -281,6 +281,7 @@ impl Fixture {
                 kind: kind.into(),
                 body: BODY.into(),
                 timestamp_ms: self.event_ms(),
+                background: false,
             },
         }
     }
@@ -294,18 +295,18 @@ impl Fixture {
             .unwrap();
     }
 
-    fn status(&self, channel: NotificationChannel, key: &str) -> String {
+    fn status(&self, key: &str) -> String {
         self.connection().query_row(
-            "SELECT status FROM probe_notification_deliveries WHERE channel=?1 AND event_key=?2",
-            params![channel.as_str(), key],
+            "SELECT status FROM probe_notification_deliveries WHERE channel='bark' AND event_key=?1",
+            [key],
             |row| row.get(0),
         ).unwrap()
     }
 
-    fn assert_payload_cleared(&self, channel: NotificationChannel, key: &str) {
+    fn assert_payload_cleared(&self, key: &str) {
         let cleared = self.connection().query_row(
-            "SELECT ciphertext IS NULL AND nonce IS NULL FROM probe_notification_deliveries WHERE channel=?1 AND event_key=?2",
-            params![channel.as_str(), key],
+            "SELECT ciphertext IS NULL AND nonce IS NULL FROM probe_notification_deliveries WHERE channel='bark' AND event_key=?1",
+            [key],
             |row| row.get::<_, bool>(0),
         ).unwrap();
         assert!(cleared);
@@ -549,7 +550,7 @@ async fn a_staged_codex_delivery_keeps_its_rollout_proof_for_the_retry_source_ch
     assert!(current(&fixture.config, &fixture.db, &candidate).await);
     fixture.bark.reply(Reply::bark());
     retry_pending(&fixture.config, &fixture.db).await.unwrap();
-    assert_eq!(fixture.status(NotificationChannel::Bark, &key), "sent");
+    assert_eq!(fixture.status(&key), "sent");
     assert_eq!(fixture.bark.count(), 2);
 }
 
@@ -634,7 +635,6 @@ async fn an_initial_lease_claimed_elsewhere_stays_retrying_at_repeated_entrances
     assert!(fixture
         .db
         .stage_notification_delivery(
-            NotificationChannel::Bark,
             &key,
             candidate.event_ms,
             &serde_json::to_value(&candidate).unwrap(),
@@ -646,13 +646,13 @@ async fn an_initial_lease_claimed_elsewhere_stays_retrying_at_repeated_entrances
     )
     .unwrap();
     let lease = other_entrance
-        .claim_notification_delivery(NotificationChannel::Bark, &key)
+        .claim_notification_delivery(&key)
         .unwrap()
         .unwrap();
     assert_eq!((lease.chunk_index, lease.chunk_attempts), (0, 1));
     let stored = fixture
         .db
-        .notification_delivery_outcome(NotificationChannel::Bark, &key)
+        .notification_delivery_outcome(&key)
         .unwrap()
         .expect("the first in-flight attempt must expose its durable status");
     let outcomes = [
@@ -661,7 +661,6 @@ async fn an_initial_lease_claimed_elsewhere_stays_retrying_at_repeated_entrances
             &|| Ok(fixture.config.clone()),
             &fixture.db,
             &key,
-            NotificationChannel::Bark,
             &candidate,
             REQUEST_TIMEOUT,
             false,
@@ -689,10 +688,7 @@ async fn an_initial_lease_claimed_elsewhere_stays_retrying_at_repeated_entrances
         assert_eq!(outcome.confirmed_chunks, 0);
         assert!(outcome.next_retry_ms.is_none());
     }
-    assert_eq!(
-        fixture.status(NotificationChannel::Bark, &key),
-        "delivering"
-    );
+    assert_eq!(fixture.status(&key), "delivering");
     assert_eq!(fixture.bark.count(), 0);
 }
 
@@ -851,7 +847,7 @@ async fn grok_retry_rechecks_read_errors_recovery_and_obsolete_turns_with_existi
         fs::create_dir(&path).unwrap();
         fixture.due_now(&key);
         retry_pending(&fixture.config, &fixture.db).await.unwrap();
-        assert_eq!(fixture.status(NotificationChannel::Bark, &key), "pending");
+        assert_eq!(fixture.status(&key), "pending");
         assert_eq!(fixture.bark.count(), 1);
         if resolution != "unreadable" {
             fs::remove_dir(&path).unwrap();
@@ -868,7 +864,7 @@ async fn grok_retry_rechecks_read_errors_recovery_and_obsolete_turns_with_existi
             "changed" => "skipped",
             _ => "failed",
         };
-        assert_eq!(fixture.status(NotificationChannel::Bark, &key), expected);
+        assert_eq!(fixture.status(&key), expected);
         assert_eq!(
             fixture.bark.count(),
             if resolution == "recover" { 2 } else { 1 }
@@ -903,7 +899,7 @@ async fn invalid_bark_acknowledgement_is_retried_and_recovers_after_restart() {
     assert!(!outcome.sent && !outcome.skipped);
     assert_eq!(outcome.reason.as_deref(), Some("response_decode"));
     assert_eq!(outcome.status.as_deref(), Some("waiting_retry"));
-    assert_eq!(fixture.status(NotificationChannel::Bark, &key), "pending");
+    assert_eq!(fixture.status(&key), "pending");
     fixture.bark.reply(Reply::bark());
     fixture.due_now(&key);
     let reopened = PanelDb::open_with_secret_box(
@@ -913,8 +909,8 @@ async fn invalid_bark_acknowledgement_is_retried_and_recovers_after_restart() {
     .unwrap();
     retry_pending(&fixture.config, &reopened).await.unwrap();
     assert_eq!(fixture.bark.count(), 2);
-    assert_eq!(fixture.status(NotificationChannel::Bark, &key), "sent");
-    fixture.assert_payload_cleared(NotificationChannel::Bark, &key);
+    assert_eq!(fixture.status(&key), "sent");
+    fixture.assert_payload_cleared(&key);
     let requests = fixture.bark.requests();
     assert_eq!(requests[0].body["id"], requests[1].body["id"]);
 }
@@ -942,7 +938,7 @@ async fn explicit_transient_failures_are_retried_at_most_three_times_across_rest
         .unwrap();
         assert!(!first.sent && !first.skipped);
         assert_eq!(first.http_status, Some(status));
-        assert_eq!(fixture.status(NotificationChannel::Bark, &key), "pending");
+        assert_eq!(fixture.status(&key), "pending");
         retry_pending(&fixture.config, &fixture.db).await.unwrap();
         assert_eq!(fixture.bark.count(), 1);
         for attempt in 2..=3 {
@@ -955,8 +951,8 @@ async fn explicit_transient_failures_are_retried_at_most_three_times_across_rest
             retry_pending(&fixture.config, &reopened).await.unwrap();
             assert_eq!(fixture.bark.count(), attempt);
         }
-        assert_eq!(fixture.status(NotificationChannel::Bark, &key), "failed");
-        fixture.assert_payload_cleared(NotificationChannel::Bark, &key);
+        assert_eq!(fixture.status(&key), "failed");
+        fixture.assert_payload_cleared(&key);
         fixture.due_now(&key);
         retry_pending(&fixture.config, &fixture.db).await.unwrap();
         let (_, dup_claimed, duplicate) = codex_with_claims(
@@ -971,7 +967,7 @@ async fn explicit_transient_failures_are_retried_at_most_three_times_across_rest
         .unwrap();
         assert!(!dup_claimed && !duplicate.sent && duplicate.skipped);
         assert_eq!(duplicate.reason.as_deref(), Some("dedupe"));
-        assert_eq!(fixture.status(NotificationChannel::Bark, &key), "failed");
+        assert_eq!(fixture.status(&key), "failed");
         assert_eq!(fixture.bark.count(), 3);
         let requests = fixture.bark.requests();
         let id = requests[0].body["id"].as_str().unwrap();
@@ -1024,8 +1020,8 @@ async fn a_successful_bark_retry_updates_the_existing_business_event() {
     .unwrap();
     retry_pending(&fixture.config, &reopened).await.unwrap();
     assert_eq!(fixture.bark.count(), 2);
-    assert_eq!(fixture.status(NotificationChannel::Bark, &key), "sent");
-    fixture.assert_payload_cleared(NotificationChannel::Bark, &key);
+    assert_eq!(fixture.status(&key), "sent");
+    fixture.assert_payload_cleared(&key);
     let (count, payload) = fixture
         .connection()
         .query_row(
@@ -1093,12 +1089,8 @@ async fn retry_rechecks_source_identity_fingerprint_provider_event_and_channel_s
         fixture.bark.reply(Reply::bark());
         retry_pending(&fixture.config, &fixture.db).await.unwrap();
         assert_eq!(fixture.bark.count(), 1, "{change}");
-        assert_eq!(
-            fixture.status(NotificationChannel::Bark, &key),
-            "skipped",
-            "{change}"
-        );
-        fixture.assert_payload_cleared(NotificationChannel::Bark, &key);
+        assert_eq!(fixture.status(&key), "skipped", "{change}");
+        fixture.assert_payload_cleared(&key);
     }
 }
 
@@ -1158,10 +1150,7 @@ async fn retry_batch_reloads_configuration_after_an_earlier_request_has_started(
         result.unwrap();
         assert_eq!(fixture.bark.count(), 3, "{change}");
         assert_eq!(replacement.count(), 0, "{change}");
-        let mut statuses: Vec<_> = keys
-            .iter()
-            .map(|key| fixture.status(NotificationChannel::Bark, key))
-            .collect();
+        let mut statuses: Vec<_> = keys.iter().map(|key| fixture.status(key)).collect();
         statuses.sort();
         assert_eq!(statuses, ["sent", "skipped"], "{change}");
     }
@@ -1208,7 +1197,7 @@ async fn first_delivery_reads_live_configuration_after_claiming_before_http() {
         assert!(outcome.skipped && !outcome.sent, "{change}");
         assert_eq!(fixture.bark.count(), 0, "{change}");
         assert_eq!(replacement.count(), 0, "{change}");
-        fixture.assert_payload_cleared(NotificationChannel::Bark, &key);
+        fixture.assert_payload_cleared(&key);
     }
 }
 
@@ -1235,7 +1224,6 @@ async fn retry_reloads_configuration_after_source_validation_before_sending() {
         assert!(fixture
             .db
             .stage_notification_delivery(
-                NotificationChannel::Bark,
                 &key,
                 candidate.event_ms,
                 &serde_json::to_value(&candidate).unwrap(),
@@ -1262,7 +1250,6 @@ async fn retry_reloads_configuration_after_source_validation_before_sending() {
             &load_config,
             &fixture.db,
             &key,
-            NotificationChannel::Bark,
             &candidate,
             REQUEST_TIMEOUT,
             true,
@@ -1273,8 +1260,8 @@ async fn retry_reloads_configuration_after_source_validation_before_sending() {
         assert_eq!(outcome.status.as_deref(), Some("skipped"), "{change}");
         assert_eq!(fixture.bark.count(), 0, "{change}");
         assert_eq!(replacement.count(), 0, "{change}");
-        assert_eq!(fixture.status(NotificationChannel::Bark, &key), "skipped");
-        fixture.assert_payload_cleared(NotificationChannel::Bark, &key);
+        assert_eq!(fixture.status(&key), "skipped");
+        fixture.assert_payload_cleared(&key);
     }
 }
 
@@ -1302,7 +1289,7 @@ async fn timeout_retries_only_the_unconfirmed_request_after_restart() {
     assert!(outcome.http_status.is_none());
     assert_eq!(outcome.request_count, 1);
     assert_eq!(fixture.bark.count(), 1);
-    assert_eq!(fixture.status(NotificationChannel::Bark, &key), "pending");
+    assert_eq!(fixture.status(&key), "pending");
     fixture.bark.reply(Reply::bark());
     fixture.due_now(&key);
     let reopened = PanelDb::open_with_secret_box(
@@ -1311,8 +1298,8 @@ async fn timeout_retries_only_the_unconfirmed_request_after_restart() {
     )
     .unwrap();
     retry_pending(&fixture.config, &reopened).await.unwrap();
-    assert_eq!(fixture.status(NotificationChannel::Bark, &key), "sent");
-    fixture.assert_payload_cleared(NotificationChannel::Bark, &key);
+    assert_eq!(fixture.status(&key), "sent");
+    fixture.assert_payload_cleared(&key);
     let requests = fixture.bark.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].body["id"], requests[1].body["id"]);
@@ -1358,8 +1345,8 @@ async fn permanent_http_and_apns_rejections_never_enter_retry_queue() {
         .unwrap();
         assert!(!outcome.sent && !outcome.skipped);
         assert_eq!(outcome.status.as_deref(), Some("failed"));
-        assert_eq!(fixture.status(NotificationChannel::Bark, &key), "failed");
-        fixture.assert_payload_cleared(NotificationChannel::Bark, &key);
+        assert_eq!(fixture.status(&key), "failed");
+        fixture.assert_payload_cleared(&key);
         let rendered = serde_json::to_string(&outcome).unwrap();
         assert!(!rendered.contains(TOKEN));
         assert!(!rendered.contains(&fixture.bark.url));
@@ -1585,8 +1572,8 @@ async fn invalid_acknowledgements_exhaust_to_unknown_and_do_not_replay() {
         retry_pending(&fixture.config, &fixture.db).await.unwrap();
         assert_eq!(fixture.bark.count(), attempt);
     }
-    assert_eq!(fixture.status(NotificationChannel::Bark, &key), "unknown");
-    fixture.assert_payload_cleared(NotificationChannel::Bark, &key);
+    assert_eq!(fixture.status(&key), "unknown");
+    fixture.assert_payload_cleared(&key);
     fixture.bark.reply(Reply::bark());
     fixture.due_now(&key);
     let reopened = PanelDb::open_with_secret_box(
@@ -1640,7 +1627,6 @@ async fn segmented_delivery_resumes_after_restart_without_repeating_confirmed_ch
     assert!(fixture
         .db
         .stage_notification_delivery(
-            NotificationChannel::Bark,
             &key,
             candidate.event_ms,
             &serde_json::to_value(&candidate).unwrap()
@@ -1658,7 +1644,7 @@ async fn segmented_delivery_resumes_after_restart_without_repeating_confirmed_ch
     retry_pending(&fixture.config, &reopened).await.unwrap();
     let first: ProbeBarkOutcome = serde_json::from_value(
         reopened
-            .notification_delivery_outcome(NotificationChannel::Bark, &key)
+            .notification_delivery_outcome(&key)
             .unwrap()
             .unwrap(),
     )
@@ -1675,7 +1661,7 @@ async fn segmented_delivery_resumes_after_restart_without_repeating_confirmed_ch
     .unwrap();
     retry_pending(&fixture.config, &reopened).await.unwrap();
     let outcome = reopened
-        .notification_delivery_outcome(NotificationChannel::Bark, &key)
+        .notification_delivery_outcome(&key)
         .unwrap()
         .unwrap();
     assert_eq!(outcome["status"], "sent");
@@ -1710,7 +1696,7 @@ async fn segmented_delivery_resumes_after_restart_without_repeating_confirmed_ch
         .map(|request| request.body["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids.len(), first.chunk_count);
-    fixture.assert_payload_cleared(NotificationChannel::Bark, &key);
+    fixture.assert_payload_cleared(&key);
 }
 
 #[tokio::test]
@@ -1745,7 +1731,7 @@ async fn unrelated_append_only_records_do_not_cancel_a_valid_retry() {
     fixture.due_now(&key);
     retry_pending(&fixture.config, &fixture.db).await.unwrap();
     assert_eq!(fixture.bark.count(), 2);
-    assert_eq!(fixture.status(NotificationChannel::Bark, &key), "sent");
+    assert_eq!(fixture.status(&key), "sent");
 }
 
 #[tokio::test]
@@ -1791,7 +1777,7 @@ async fn repeated_entrance_keeps_the_original_encrypted_message_and_identifier()
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].body["body"], BODY);
     assert_eq!(requests[0].body, requests[1].body);
-    assert_eq!(fixture.status(NotificationChannel::Bark, &key), "sent");
+    assert_eq!(fixture.status(&key), "sent");
 }
 
 #[tokio::test]
@@ -1827,7 +1813,7 @@ async fn concurrent_retry_workers_claim_one_http_attempt() {
     first.unwrap();
     second.unwrap();
     assert_eq!(fixture.bark.count(), 2);
-    assert_eq!(fixture.status(NotificationChannel::Bark, &key), "sent");
+    assert_eq!(fixture.status(&key), "sent");
 }
 
 #[tokio::test]
@@ -1932,7 +1918,7 @@ async fn github_ci_delivery_uses_run_link_and_deduplicates_after_restart() {
         .await
         .unwrap();
     assert_eq!(fixture.bark.count(), 1);
-    fixture.assert_payload_cleared(NotificationChannel::Bark, &event.key());
+    fixture.assert_payload_cleared(&event.key());
 }
 #[tokio::test]
 async fn github_ci_retry_stops_after_disable_account_switch_or_new_attempt() {
@@ -1964,7 +1950,7 @@ async fn github_ci_retry_stops_after_disable_account_switch_or_new_attempt() {
             .await
             .unwrap();
         assert_eq!(fixture.bark.count(), 1, "{change}");
-        fixture.assert_payload_cleared(NotificationChannel::Bark, &key);
+        fixture.assert_payload_cleared(&key);
     }
 }
 #[test]
@@ -2247,10 +2233,10 @@ async fn transient_rollout_permission_error_keeps_codex_source_pending_until_res
     fs::set_permissions(&rollout_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
     // EACCES must keep the retry pending as codex_source_pending rather than permanently skipping!
-    assert_eq!(fixture.status(NotificationChannel::Bark, &key), "pending");
+    assert_eq!(fixture.status(&key), "pending");
     let pending_outcome = fixture
         .db
-        .notification_delivery_outcome(NotificationChannel::Bark, &key)
+        .notification_delivery_outcome(&key)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -2262,7 +2248,7 @@ async fn transient_rollout_permission_error_keeps_codex_source_pending_until_res
     // Once directory permissions recover, the retry succeeds and sends Bark!
     fixture.due_now(&key);
     retry_pending(&fixture.config, &fixture.db).await.unwrap();
-    assert_eq!(fixture.status(NotificationChannel::Bark, &key), "sent");
+    assert_eq!(fixture.status(&key), "sent");
     assert_eq!(fixture.bark.count(), 2);
 }
 
@@ -2442,4 +2428,104 @@ async fn plan_notice_and_permission_request_send_once_in_either_order_and_tools_
     retry_claude_hooks(&fixture).await;
     assert_eq!(fixture.bark.count(), 5);
     sent(4, "需要授权", "Fixture permission notice");
+}
+
+fn held_event(fixture: &Fixture, event_ms: i64) -> ProbeBuiltEvent {
+    let mut event = fixture.event();
+    event.payload["feedback_completed_at_ms"] = json!(event_ms);
+    event.payload[CODEX_BACKGROUND_FIELD] = json!(true);
+    event
+}
+
+async fn deliver_codex(fixture: &Fixture, event: &ProbeBuiltEvent) -> ProbeBarkOutcome {
+    codex_with_claims(
+        &|| Ok(fixture.config.clone()),
+        &fixture.db,
+        event,
+        None,
+        false,
+        REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap()
+    .2
+}
+
+async fn monitor_tick(config: &Config, db: &PanelDb) {
+    review_held(db, &|| Ok(config.clone())).await.unwrap();
+    retry_pending(config, db).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_completion_with_background_work_is_held_until_its_cap_and_sent_once() {
+    let fixture = Fixture::new().await;
+    let now = Timestamp::now().as_millisecond();
+    let event = held_event(&fixture, now - native_probe::BACKGROUND_HOLD_CAP_MS - 1_000);
+    let key = codex_key(&event);
+    let outcome = deliver_codex(&fixture, &event).await;
+    assert_eq!(outcome.status.as_deref(), Some("held"));
+    assert!(!outcome.sent && !outcome.skipped);
+    assert_eq!(fixture.bark.count(), 0);
+    let repeated = deliver_codex(&fixture, &event).await;
+    assert!(!repeated.sent);
+    assert_eq!(fixture.status(&key), "held");
+
+    // The commands kept writing while the completion waited, past what the
+    // retry source check reads from an older proof.
+    let mut rollout = fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.rollout)
+        .unwrap();
+    let filler = json!({"type":"world_state","payload":{"state":{"note":"x".repeat(1024 * 1024)}}});
+    for _ in 0..3 {
+        writeln!(rollout, "{filler}").unwrap();
+    }
+    drop(rollout);
+    monitor_tick(&fixture.config, &fixture.db).await;
+    assert_eq!(fixture.status(&key), "sent");
+    assert_eq!(fixture.bark.count(), 1);
+    monitor_tick(&fixture.config, &fixture.db).await;
+    deliver_codex(&fixture, &event).await;
+    assert_eq!(fixture.bark.count(), 1);
+}
+
+#[tokio::test]
+async fn a_held_completion_never_reaches_a_changed_target_or_a_reenabled_switch() {
+    for change in ["target", "event", "provider"] {
+        let fixture = Fixture::new().await;
+        let event = held_event(&fixture, Timestamp::now().as_millisecond());
+        let key = codex_key(&event);
+        deliver_codex(&fixture, &event).await;
+        monitor_tick(&fixture.config, &fixture.db).await;
+        assert_eq!(fixture.status(&key), "held", "{change}");
+        let mut changed = fixture.config.clone();
+        let notifications = &mut changed.probe.notifications;
+        match change {
+            "target" => notifications.server_url = "https://bark.example.invalid".into(),
+            "event" => notifications.notify_completion = false,
+            _ => notifications.notify_codex = false,
+        }
+        monitor_tick(&changed, &fixture.db).await;
+        assert_eq!(fixture.status(&key), "skipped", "{change}");
+        fixture.assert_payload_cleared(&key);
+        monitor_tick(&fixture.config, &fixture.db).await;
+        assert_eq!(fixture.bark.count(), 0, "{change}");
+    }
+}
+
+#[tokio::test]
+async fn a_native_completion_with_background_work_is_held_while_other_kinds_are_sent() {
+    let fixture = Fixture::new().await;
+    let load_config = || Ok(fixture.config.clone());
+    let mut delivery = fixture.native_delivery(NativeProvider::Grok, "completion");
+    delivery.event.background = true;
+    delivery.event.timestamp_ms = Timestamp::now().as_millisecond();
+    let outcome = native(&load_config, &fixture.db, &delivery, REQUEST_TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(outcome.status.as_deref(), Some("held"));
+    monitor_tick(&fixture.config, &fixture.db).await;
+    let key = format!("native:{}", delivery.event_key);
+    assert_eq!(fixture.status(&key), "held");
+    assert_eq!(fixture.bark.count(), 0);
 }

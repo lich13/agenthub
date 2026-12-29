@@ -1529,6 +1529,7 @@ impl Parser {
                             kind: "authorization".into(),
                             body: crate::security::redact_output(&bounded(&body)),
                             timestamp_ms: ts,
+                            background: false,
                         },
                     );
                 }
@@ -1915,5 +1916,6 @@ fn finish(
             kind: kind.into(),
             body: crate::security::redact_output(&body),
             timestamp_ms: ts,
+            background: false,
         });
 }

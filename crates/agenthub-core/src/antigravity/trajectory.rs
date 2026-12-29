@@ -143,6 +143,7 @@ impl TurnWindow<'_> {
             kind: kind.into(),
             body,
             timestamp_ms,
+            background: false,
         })
     }
 

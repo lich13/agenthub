@@ -342,7 +342,6 @@ fn existing_schema_three_store_missing_performance_indexes_backfills_idempotentl
 
 #[test]
 fn corrupted_bark_ciphertext_is_quarantined_without_starving_valid_deliveries_beyond_limit_10() {
-    use crate::db::NotificationChannel;
     use rusqlite::params;
     use serde_json::json;
 
@@ -364,7 +363,6 @@ fn corrupted_bark_ciphertext_is_quarantined_without_starving_valid_deliveries_be
         let bad_key = format!("bad-{i:02}");
         assert!(db
             .stage_notification_delivery(
-                NotificationChannel::Bark,
                 &bad_key,
                 now_ms,
                 &json!({"title": bad_key, "chunks": ["broken"]}),
@@ -379,7 +377,6 @@ fn corrupted_bark_ciphertext_is_quarantined_without_starving_valid_deliveries_be
     }
     assert!(db
         .stage_notification_delivery(
-            NotificationChannel::Bark,
             "good-10",
             now_ms,
             &json!({"title": "valid-bark", "chunks": ["ok"]}),
@@ -403,10 +400,7 @@ fn corrupted_bark_ciphertext_is_quarantined_without_starving_valid_deliveries_be
     assert_eq!(due[0].event_key, "good-10");
     assert_eq!(due[0].payload["title"], "valid-bark");
 
-    let lease = db
-        .claim_notification_delivery(NotificationChannel::Bark, "good-10")
-        .unwrap()
-        .unwrap();
+    let lease = db.claim_notification_delivery("good-10").unwrap().unwrap();
     db.finish_notification_delivery(
         &lease,
         &json!({"sent": true, "skipped": false, "http_status": 200, "retryable": false, "uncertain": false}),
@@ -420,7 +414,7 @@ fn corrupted_bark_ciphertext_is_quarantined_without_starving_valid_deliveries_be
 
 #[test]
 fn claim_and_stage_codex_delivery_is_atomic_with_dedupe_and_marker() {
-    use crate::db::NotificationChannel;
+    use crate::db::CodexStage;
     use serde_json::json;
 
     let fixture = Fixture::new();
@@ -444,12 +438,12 @@ fn claim_and_stage_codex_delivery_is_atomic_with_dedupe_and_marker() {
             "probe_events",
             "codex:th-1:turn-1",
             3600,
-            Some((
-                NotificationChannel::Bark,
-                "codex:th-1:turn-1",
-                now_ms,
-                &payload,
-            )),
+            Some(CodexStage {
+                key: "codex:th-1:turn-1",
+                event_ms: now_ms,
+                payload: &payload,
+                held: false,
+            }),
         )
         .unwrap();
     assert_eq!(first, (true, true, true));
@@ -466,12 +460,12 @@ fn claim_and_stage_codex_delivery_is_atomic_with_dedupe_and_marker() {
             "probe_events",
             "codex:th-1:turn-1",
             3600,
-            Some((
-                NotificationChannel::Bark,
-                "codex:th-1:turn-1",
-                now_ms,
-                &payload,
-            )),
+            Some(CodexStage {
+                key: "codex:th-1:turn-1",
+                event_ms: now_ms,
+                payload: &payload,
+                held: false,
+            }),
         )
         .unwrap();
     assert_eq!(duplicate, (false, false, false));

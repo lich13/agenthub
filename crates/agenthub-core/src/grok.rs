@@ -14,6 +14,15 @@ use std::{
 
 mod activity;
 
+/// The background work the turn behind a held completion left running.
+pub(crate) fn background_work(
+    _session_key: &str,
+    _id: &str,
+    _event: &crate::native_probe::NativeTurnEvent,
+) -> anyhow::Result<crate::native_probe::BackgroundWork> {
+    Ok(crate::native_probe::BackgroundWork::Unknown)
+}
+
 #[cfg(test)]
 mod tests;
 

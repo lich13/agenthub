@@ -4,8 +4,8 @@ use agenthub_core::{
     claude::{ClaudeNotificationState, ClaudePermissionTarget},
     codex,
     config::Config,
-    db::{NativeDelivery, NotificationChannel, PanelDb},
-    native_probe,
+    db::{CodexStage, NativeDelivery, PanelDb},
+    native_probe::{self, BackgroundWork, HoldDecision},
     probe::ProbeBuiltEvent,
     services::{probe as probe_service, settings::PROBE_BARK_DEVICE_KEY_SETTING},
 };
@@ -163,6 +163,9 @@ fn queued_candidate(
     })
 }
 
+/// Payload field of a Codex completion whose turn left commands running.
+pub(crate) const CODEX_BACKGROUND_FIELD: &str = "background_work";
+
 pub(crate) fn codex_key(event: &ProbeBuiltEvent) -> String {
     async_question_monitor::delivery_key(event)
         .or_else(|| question_monitor::delivery_key(event))
@@ -203,7 +206,6 @@ pub(crate) async fn github_ci(
         config,
         db,
         &key,
-        NotificationChannel::Bark,
         &candidate,
         true,
         Duration::from_secs(8),
@@ -275,7 +277,7 @@ fn build_codex_candidate(
 
 fn existing_codex_outcome(db: &PanelDb, key: &str, enabled: bool) -> Result<ProbeBarkOutcome> {
     Ok(db
-        .notification_delivery_outcome(NotificationChannel::Bark, key)?
+        .notification_delivery_outcome(key)?
         .and_then(|v| serde_json::from_value(v).ok())
         .filter(|v: &ProbeBarkOutcome| !v.sent && !v.skipped)
         .unwrap_or_else(|| ProbeBarkOutcome::skipped("dedupe", enabled, true, true)))
@@ -291,7 +293,7 @@ pub(crate) async fn codex_with_claims(
 ) -> Result<(bool, bool, ProbeBarkOutcome)> {
     let config = &db.sync_notification_channels_from_config(&|| latest_config(load_config))?;
     let (key, mut candidate) = build_codex_candidate(config, db, event)?;
-    let enabled = NotificationChannel::Bark.enabled(config);
+    let enabled = config.probe.notifications.enabled;
     let switch_enabled = event_enabled(config, &candidate);
     if !enabled || !switch_enabled || passive_sent {
         let (feedback_claimed, dedupe_claimed, _) = db.claim_and_stage_codex_delivery(
@@ -353,17 +355,18 @@ pub(crate) async fn codex_with_claims(
         *fingerprint = proof;
     }
     let candidate_value = serde_json::to_value(&candidate)?;
+    let held = event.payload[CODEX_BACKGROUND_FIELD] == true;
     let (feedback_claimed, dedupe_claimed, staged) = db.claim_and_stage_codex_delivery(
         feedback_key,
         &event.dedupe_namespace,
         &event.dedupe_key,
         event.ttl_seconds,
-        Some((
-            NotificationChannel::Bark,
-            &key,
-            candidate.event_ms,
-            &candidate_value,
-        )),
+        Some(CodexStage {
+            key: &key,
+            event_ms: candidate.event_ms,
+            payload: &candidate_value,
+            held,
+        }),
     )?;
     if !(feedback_claimed && dedupe_claimed) {
         return Ok((
@@ -372,23 +375,14 @@ pub(crate) async fn codex_with_claims(
             ProbeBarkOutcome::skipped("dedupe", enabled, true, true),
         ));
     }
-    if !staged {
+    if held || !staged {
         return Ok((
             feedback_claimed,
             dedupe_claimed,
             existing_codex_outcome(db, &key, enabled)?,
         ));
     }
-    let bark = process(
-        load_config,
-        db,
-        &key,
-        NotificationChannel::Bark,
-        &candidate,
-        timeout,
-        false,
-    )
-    .await?;
+    let bark = process(load_config, db, &key, &candidate, timeout, false).await?;
     Ok((feedback_claimed, dedupe_claimed, bark))
 }
 
@@ -423,17 +417,7 @@ pub(crate) async fn native(
         delivery.event.timestamp_ms,
     )?;
     let key = format!("native:{}", delivery.event_key);
-    let bark = deliver(
-        load_config,
-        config,
-        db,
-        &key,
-        NotificationChannel::Bark,
-        &candidate,
-        true,
-        timeout,
-    )
-    .await?;
+    let bark = deliver(load_config, config, db, &key, &candidate, true, timeout).await?;
     Ok(bark)
 }
 
@@ -580,12 +564,7 @@ pub(super) async fn claude_hook(
         event_ms,
     )?;
     // Even a transcript that has not caught up is stored encrypted before resolution.
-    if db.stage_notification_delivery(
-        NotificationChannel::Bark,
-        &key,
-        event_ms,
-        &serde_json::to_value(&candidate)?,
-    )? {
+    if db.stage_notification_delivery(&key, event_ms, &serde_json::to_value(&candidate)?)? {
         process_claude_hook(load_config, db, &key, &candidate, timeout).await?;
     }
     Ok(())
@@ -604,7 +583,7 @@ async fn process_claude_hook(
     let Source::ClaudeHook { hook, proof, .. } = &candidate.source else {
         return Ok(());
     };
-    let Some(lease) = db.claim_notification_delivery(NotificationChannel::Bark, key)? else {
+    let Some(lease) = db.claim_notification_delivery(key)? else {
         return Ok(());
     };
     let started = Instant::now();
@@ -741,14 +720,15 @@ async fn process_claude_hook(
         instance_id: candidate.instance_id.clone(),
         target_fingerprint: candidate.target_fingerprint.clone(),
     };
+    let held = matches!(&candidate.source, Source::ClaudeHook { hook, .. } if hook.background);
     let config = &latest_config(load_config)?;
     let staged = if event_enabled(config, &candidate) {
         db.stage_notification_delivery_with_aliases(
-            NotificationChannel::Bark,
             &canonical,
             candidate.event_ms,
             &serde_json::to_value(&candidate)?,
             &aliases,
+            held,
         )?
     } else {
         false
@@ -765,13 +745,14 @@ async fn process_claude_hook(
             message: Some(&candidate.request.body),
             dedupe_key: Some(&canonical),
             source: "claude_hook",
-            payload: json!({"provider":"claude_code","notification_event_key":canonical,"body_source":"claude_hook","body_summary":candidate.request.body,"bark_status":"queued"}),
+            payload: json!({"provider":"claude_code","notification_event_key":canonical,"body_source":"claude_hook","body_summary":candidate.request.body,"bark_status":if held {"held"} else {"queued"}}),
         })?;
+    }
+    if staged && !held {
         process(
             load_config,
             db,
             &canonical,
-            NotificationChannel::Bark,
             &candidate,
             timeout
                 .saturating_sub(started.elapsed())
@@ -787,11 +768,10 @@ async fn process_claude_hook(
 /// so they are known before any source proof or queue entry is needed.
 fn skipped_before_staging(
     config: &Config,
-    channel: NotificationChannel,
     candidate: &Candidate,
     legacy_allowed: bool,
 ) -> Option<ProbeBarkOutcome> {
-    let enabled = channel.enabled(config);
+    let enabled = config.probe.notifications.enabled;
     if !enabled || !event_enabled(config, candidate) {
         return Some(ProbeBarkOutcome::skipped(
             if enabled {
@@ -813,31 +793,32 @@ async fn deliver(
     config: &Config,
     db: &PanelDb,
     key: &str,
-    channel: NotificationChannel,
     candidate: &Candidate,
     legacy_allowed: bool,
     timeout: Duration,
 ) -> Result<ProbeBarkOutcome> {
-    let enabled = channel.enabled(config);
-    if let Some(skipped) = skipped_before_staging(config, channel, candidate, legacy_allowed) {
+    let enabled = config.probe.notifications.enabled;
+    if let Some(skipped) = skipped_before_staging(config, candidate, legacy_allowed) {
         return Ok(skipped);
     }
     let aliases = claude_aliases(db, candidate)?;
+    let held =
+        matches!(&candidate.source, Source::Native { delivery } if delivery.event.background);
     let staged = db.stage_notification_delivery_with_aliases(
-        channel,
         key,
         candidate.event_ms,
         &serde_json::to_value(candidate)?,
         &aliases,
+        held,
     )?;
-    if !staged {
+    if held || !staged {
         return Ok(db
-            .notification_delivery_outcome(channel, key)?
+            .notification_delivery_outcome(key)?
             .and_then(|v| serde_json::from_value(v).ok())
             .filter(|v: &ProbeBarkOutcome| !v.sent && !v.skipped)
             .unwrap_or_else(|| ProbeBarkOutcome::skipped("dedupe", enabled, true, true)));
     }
-    process(load_config, db, key, channel, candidate, timeout, false).await
+    process(load_config, db, key, candidate, timeout, false).await
 }
 
 pub(super) type ConfigLoader<'a> = dyn Fn() -> Result<Config> + Sync + 'a;
@@ -851,7 +832,6 @@ async fn process(
     load_config: &ConfigLoader<'_>,
     db: &PanelDb,
     key: &str,
-    channel: NotificationChannel,
     candidate: &Candidate,
     timeout: Duration,
     revalidate: bool,
@@ -860,15 +840,15 @@ async fn process(
     let mut latest = None;
     loop {
         let checked_config = latest_config(load_config)?;
-        let Some(lease) = db.claim_notification_delivery(channel, key)? else {
+        let Some(lease) = db.claim_notification_delivery(key)? else {
             return Ok(db
-                .notification_delivery_outcome(channel, key)?
+                .notification_delivery_outcome(key)?
                 .and_then(|v| serde_json::from_value(v).ok())
                 .or(latest)
                 .unwrap_or_else(|| {
                     ProbeBarkOutcome::skipped(
                         "dedupe",
-                        channel.enabled(&checked_config),
+                        checked_config.probe.notifications.enabled,
                         true,
                         true,
                     )
@@ -896,7 +876,7 @@ async fn process(
         // Source checks can yield while a scan runs. Refresh again before any HTTP
         // request, including another segment of the same queued notification.
         let mut config = latest_config(load_config)?;
-        if channel.enabled(&config) != channel.enabled(&checked_config) {
+        if config.probe.notifications.enabled != checked_config.probe.notifications.enabled {
             config = db.sync_notification_channels_from_config(&|| latest_config(load_config))?;
         }
         let valid_source = valid_source
@@ -911,19 +891,24 @@ async fn process(
             .legacy_chunks
             .as_deref()
             .unwrap_or_else(|| std::slice::from_ref(&candidate.request.body));
-        let outcome = if !channel.enabled(config)
+        let outcome = if !config.probe.notifications.enabled
             || !event_enabled(config, candidate)
             || !valid_target
             || !valid_source
         {
             ProbeBarkOutcome::skipped(
                 "source_changed_or_disabled",
-                channel.enabled(config),
+                config.probe.notifications.enabled,
                 false,
                 !secret.is_empty(),
             )
         } else if secret.is_empty() {
-            ProbeBarkOutcome::skipped("device_key_missing", channel.enabled(config), true, false)
+            ProbeBarkOutcome::skipped(
+                "device_key_missing",
+                config.probe.notifications.enabled,
+                true,
+                false,
+            )
         } else if claude_state == Some(ClaudeNotificationState::Pending)
             || matches!(native_state, Some(Err(_)))
             || matches!(current_check, Some(Err(_)))
@@ -956,12 +941,12 @@ async fn process(
         } else if let Some(chunk) = parts.get(lease.chunk_index) {
             let Some(remaining_ms) = db.notification_delivery_lease_remaining_ms(&lease)? else {
                 return Ok(db
-                    .notification_delivery_outcome(channel, key)?
+                    .notification_delivery_outcome(key)?
                     .and_then(|value| serde_json::from_value(value).ok())
                     .unwrap_or_else(|| {
                         ProbeBarkOutcome::skipped(
                             "delivery_lease_expired",
-                            channel.enabled(config),
+                            config.probe.notifications.enabled,
                             true,
                             true,
                         )
@@ -989,7 +974,7 @@ async fn process(
         } else {
             ProbeBarkOutcome::skipped(
                 "invalid_retry_context",
-                channel.enabled(config),
+                config.probe.notifications.enabled,
                 false,
                 true,
             )
@@ -1001,12 +986,12 @@ async fn process(
         confirmation["uncertain"] = json!(outcome.uncertain);
         let Some(value) = db.finish_notification_delivery(&lease, &confirmation)? else {
             return Ok(db
-                .notification_delivery_outcome(channel, key)?
+                .notification_delivery_outcome(key)?
                 .and_then(|value| serde_json::from_value(value).ok())
                 .unwrap_or_else(|| {
                     ProbeBarkOutcome::skipped(
                         "delivery_lease_expired",
-                        channel.enabled(config),
+                        config.probe.notifications.enabled,
                         true,
                         true,
                     )
@@ -1047,7 +1032,6 @@ pub(crate) async fn test(config_path: &Path, db: &PanelDb) -> Result<ProbeBarkOu
         &config,
         db,
         &key,
-        NotificationChannel::Bark,
         &candidate,
         true,
         Duration::from_secs(8),
@@ -1064,7 +1048,7 @@ pub(crate) async fn test(config_path: &Path, db: &PanelDb) -> Result<ProbeBarkOu
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
         retry_pending_with_config(db, &load_config).await?;
-        if let Some(value) = db.notification_delivery_outcome(NotificationChannel::Bark, &key)? {
+        if let Some(value) = db.notification_delivery_outcome(&key)? {
             outcome = serde_json::from_value(value)?;
         }
     }
@@ -1449,6 +1433,115 @@ fn current_snapshot_state(config: &Config, db: &PanelDb, candidate: &Candidate) 
     }
 }
 
+/// Asks every held completion's session whether its background work is over.
+/// A released one is due at once; [`retry_pending_with_config`] sends it.
+pub(crate) async fn review_held(db: &PanelDb, load_config: &ConfigLoader<'_>) -> Result<()> {
+    let held = db.held_notification_deliveries()?;
+    if held.is_empty() {
+        return Ok(());
+    }
+    let config = latest_config(load_config)?;
+    let secret = db
+        .get_secret_setting_bytes(PROBE_BARK_DEVICE_KEY_SETTING)?
+        .unwrap_or_default();
+    let target = target_fingerprint(&config, &secret);
+    for job in held {
+        let Ok(mut candidate) = serde_json::from_value::<Candidate>(job.payload) else {
+            db.drop_held_notification(&job.event_key, "invalid_retry_context")?;
+            continue;
+        };
+        if !config.probe.notifications.enabled
+            || !event_enabled(&config, &candidate)
+            || candidate.target_fingerprint != target
+        {
+            db.drop_held_notification(&job.event_key, "source_changed_or_disabled")?;
+            continue;
+        }
+        let mut decision = hold_decision(&config, &candidate).await;
+        let mut proven = false;
+        if decision == HoldDecision::Release {
+            if let Source::Codex { event, .. } = &candidate.source {
+                // The rollout grew while the commands ran, so the send needs a
+                // proof of what it holds now. Deciding again after taking the
+                // proof keeps a turn that started in between out of it.
+                let (proof_config, proof_event) = (config.clone(), event.clone());
+                let proof = agenthub_core::read_tasks::spawn_blocking(move || {
+                    codex_fingerprint(&proof_config, &proof_event)
+                })
+                .await?;
+                if let (Some(proof), Source::Codex { fingerprint, .. }) =
+                    (proof, &mut candidate.source)
+                {
+                    *fingerprint = Some(proof);
+                    proven = true;
+                }
+                decision = hold_decision(&config, &candidate).await;
+            }
+        }
+        match decision {
+            HoldDecision::Keep => {}
+            HoldDecision::Drop => {
+                db.drop_held_notification(&job.event_key, "superseded_by_new_turn")?;
+            }
+            HoldDecision::Release => {
+                let payload = proven
+                    .then(|| serde_json::to_value(&candidate))
+                    .transpose()?;
+                db.release_held_notification(&job.event_key, payload.as_ref())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn hold_decision(config: &Config, candidate: &Candidate) -> HoldDecision {
+    let work = match &candidate.source {
+        Source::Native { delivery }
+            if delivery.provider == native_probe::NativeProvider::Antigravity =>
+        {
+            super::antigravity::background_work(delivery).await
+        }
+        Source::Native { delivery } => {
+            let delivery = delivery.clone();
+            blocking_background_work(move || {
+                native_probe::background_work(
+                    delivery.provider,
+                    &delivery.session_key,
+                    &delivery.thread_id,
+                    &delivery.event,
+                )
+            })
+            .await
+        }
+        Source::ClaudeHook { hook, .. } => {
+            let hook = hook.clone();
+            blocking_background_work(move || super::claude_hook::background_work(&hook)).await
+        }
+        Source::Codex { event, .. } => {
+            let (home, event) = (config.codex.home.clone(), event.clone());
+            blocking_background_work(move || {
+                let paths = codex::resolve_codex_paths(&home).codex_paths();
+                codex::background_work(
+                    &paths,
+                    event.thread_id.as_deref().unwrap_or_default(),
+                    event.turn_id.as_deref(),
+                )
+            })
+            .await
+        }
+        Source::Test | Source::GithubCi { .. } => Ok(BackgroundWork::Exited),
+    };
+    // A read error says nothing about the work; the cap still ends the hold.
+    work.unwrap_or(BackgroundWork::Unknown)
+        .decide(candidate.event_ms, Timestamp::now().as_millisecond())
+}
+
+async fn blocking_background_work(
+    read: impl FnOnce() -> Result<BackgroundWork> + Send + 'static,
+) -> Result<BackgroundWork> {
+    agenthub_core::read_tasks::spawn_blocking(read).await?
+}
+
 pub(crate) async fn retry_pending_with_config(
     db: &PanelDb,
     load_config: &ConfigLoader<'_>,
@@ -1458,7 +1551,7 @@ pub(crate) async fn retry_pending_with_config(
         let candidate = match serde_json::from_value::<Candidate>(job.payload) {
             Ok(candidate) => candidate,
             Err(_) => {
-                if let Some(lease) = db.claim_notification_delivery(job.channel, &job.event_key)? {
+                if let Some(lease) = db.claim_notification_delivery(&job.event_key)? {
                     db.finish_notification_delivery(
                         &lease,
                         &json!({"sent":false,"skipped":true,"reason":"invalid_retry_context"}),
@@ -1488,7 +1581,6 @@ pub(crate) async fn retry_pending_with_config(
             load_config,
             db,
             &job.event_key,
-            job.channel,
             &candidate,
             Duration::from_secs(8),
             true,

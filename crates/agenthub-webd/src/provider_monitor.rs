@@ -450,6 +450,7 @@ mod tests {
             body: "fixture".into(),
             timestamp_ms: 1000,
             prompt_id: Some("request".into()),
+            background: false,
         };
         let mut stream = agenthub_core::native_probe::NativeStreamSnapshot {
             provider: NativeProvider::GrokBot,
@@ -820,6 +821,7 @@ mod tests {
                     kind: "completion".into(),
                     body: "Unrelated completion stays pending".into(),
                     timestamp_ms: jiff::Timestamp::now().as_millisecond() + 1000,
+                    background: false,
                 }]
                 .into(),
             }],
@@ -896,6 +898,7 @@ mod tests {
                 kind: "completion".into(),
                 body: "Fixture completed".into(),
                 timestamp_ms: jiff::Timestamp::now().as_millisecond() + 1000,
+                background: false,
             }]
             .into(),
         };

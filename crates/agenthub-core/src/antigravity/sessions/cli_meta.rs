@@ -1734,6 +1734,7 @@ pub(crate) fn build_offline_stream_snapshot_with_raw_checked(
                                 kind: ws.kind.into(),
                                 body: safe_probe_text(&ws.body),
                                 timestamp_ms,
+                                background: false,
                             });
                         } else if let Some((pos, call_id, body, row_ts)) = &t.waiting_ask_question {
                             events.push(NativeTurnEvent {
@@ -1743,6 +1744,7 @@ pub(crate) fn build_offline_stream_snapshot_with_raw_checked(
                                 kind: "reply_needed".into(),
                                 body: body.clone(),
                                 timestamp_ms: row_ts.unwrap_or(timestamp_ms),
+                                background: false,
                             });
                         } else {
                             let pos = t.last_substantive_pos.unwrap_or(record_count);
@@ -1753,6 +1755,7 @@ pub(crate) fn build_offline_stream_snapshot_with_raw_checked(
                                 kind: "authorization".into(),
                                 body: "操作需要授权，请打开 Antigravity 处理。".into(),
                                 timestamp_ms,
+                                background: false,
                             });
                         }
                     }
@@ -1769,6 +1772,7 @@ pub(crate) fn build_offline_stream_snapshot_with_raw_checked(
                                     kind: "failure".into(),
                                     body: body.clone(),
                                     timestamp_ms,
+                                    background: false,
                                 });
                             }
                         }
@@ -1810,6 +1814,7 @@ pub(crate) fn build_offline_stream_snapshot_with_raw_checked(
                                     kind: kind.into(),
                                     body,
                                     timestamp_ms,
+                                    background: false,
                                 });
                             }
                         }
@@ -1867,6 +1872,7 @@ pub(crate) fn build_offline_stream_snapshot_with_raw_checked(
                         kind: ws.kind.into(),
                         body: safe_probe_text(&ws.body),
                         timestamp_ms,
+                        background: false,
                     });
                 } else {
                     events.push(NativeTurnEvent {
@@ -1876,6 +1882,7 @@ pub(crate) fn build_offline_stream_snapshot_with_raw_checked(
                         kind: "authorization".into(),
                         body: "操作需要授权，请打开 Antigravity 处理。".into(),
                         timestamp_ms,
+                        background: false,
                     });
                 }
             }
@@ -1891,6 +1898,7 @@ pub(crate) fn build_offline_stream_snapshot_with_raw_checked(
                         kind: "failure".into(),
                         body: db_turn.failed_body,
                         timestamp_ms,
+                        background: false,
                     });
                 }
             }
@@ -1923,6 +1931,7 @@ pub(crate) fn build_offline_stream_snapshot_with_raw_checked(
                         },
                         body,
                         timestamp_ms,
+                        background: false,
                     });
                 }
             }

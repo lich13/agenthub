@@ -374,6 +374,7 @@ fn terminal_event(
         kind: kind.into(),
         body,
         timestamp_ms: reply.timestamp_ms?,
+        background: false,
     })
 }
 
@@ -416,5 +417,6 @@ fn prompt_event(prompt: &RegisteredPrompt, entries: &[BranchEntry]) -> Option<Na
         .into(),
         body,
         timestamp_ms: prompt.started_at_ms,
+        background: false,
     })
 }

@@ -378,6 +378,15 @@ fn path_has_ancestor_inside_canonical_home(canonical_home: Option<&Path>, path: 
     false
 }
 
+/// The background work the turn behind a held completion left running.
+pub fn background_work(
+    _paths: &CodexPaths,
+    _thread_id: &str,
+    _turn_id: Option<&str>,
+) -> Result<crate::native_probe::BackgroundWork> {
+    Ok(crate::native_probe::BackgroundWork::Unknown)
+}
+
 pub fn enrich_thread_from_rollout(row: &mut ThreadSummary) -> Result<bool> {
     enrich_thread_from_rollout_inner(row, None, None, false, false).map(|(sub, _)| sub)
 }

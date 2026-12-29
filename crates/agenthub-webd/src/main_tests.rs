@@ -3250,7 +3250,6 @@ async fn question_monitors_sync_channels_from_fresh_config_without_wiping_newly_
     let now_ms = jiff::Timestamp::now().as_millisecond();
     assert!(db
         .stage_notification_delivery(
-            agenthub_core::db::NotificationChannel::Bark,
             "mid-tick:newly-queued",
             now_ms,
             &json!({"title": "New Alert", "body": "Must survive monitor sync"}),

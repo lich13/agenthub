@@ -959,7 +959,7 @@ async fn load_trajectory_with_context(
     let recent_activity = root_mod_ms == 0
         || root_mod_ms
             .max(max_sub_mod_ms)
-            .ge(&now_ms.saturating_sub(antigravity::ACTIVE_BACKGROUND_TASK_CAP_MS));
+            .ge(&now_ms.saturating_sub(agenthub_core::native_probe::BACKGROUND_HOLD_CAP_MS));
     if inspect_background && recent_activity {
         if let Some(steps) = response["trajectory"]["steps"].as_array() {
             let summary_traj_id = summary["trajectoryId"].as_str().unwrap_or("");
@@ -1148,6 +1148,13 @@ pub(crate) async fn diagnose(cascade_id: &str, db: &agenthub_core::db::PanelDb) 
         "eventsCount": stream.events.len(),
     }))
 }
+/// The background work the turn behind a held completion left running.
+pub(crate) async fn background_work(
+    _delivery: &agenthub_core::db::NativeDelivery,
+) -> Result<agenthub_core::native_probe::BackgroundWork> {
+    Ok(agenthub_core::native_probe::BackgroundWork::Unknown)
+}
+
 pub(crate) async fn source_current(delivery: &agenthub_core::db::NativeDelivery) -> Result<bool> {
     if delivery.event.turn_id.starts_with("cli-")
         || antigravity::sessions::AntigravityPaths::is_cli_only_session_default(&delivery.thread_id)

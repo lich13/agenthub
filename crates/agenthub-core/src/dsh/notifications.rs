@@ -130,6 +130,7 @@ impl State {
                 body,
                 timestamp_ms: native_probe::timestamp(&row["time"])
                     .context("missing DSH event time")?,
+                background: false,
             })
         };
         match kind {
@@ -567,6 +568,15 @@ pub(super) fn scan_directories(
     }
     scan.streams.retain(|s| !duplicates.contains(&s.id));
     scan
+}
+
+/// The background work the turn behind a held completion left running.
+pub(crate) fn background_work(
+    _session_key: &str,
+    _id: &str,
+    _event: &crate::native_probe::NativeTurnEvent,
+) -> anyhow::Result<crate::native_probe::BackgroundWork> {
+    Ok(crate::native_probe::BackgroundWork::Unknown)
 }
 
 #[cfg(test)]

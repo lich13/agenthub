@@ -20,7 +20,7 @@ mod native_probe;
 mod notification_channels;
 pub use native_probe::{NativeDelivery, NativeStaged};
 pub use notification_channels::{
-    notification_retry_delay_ms, NotificationChannel, NotificationDelivery, NotificationLease,
+    notification_retry_delay_ms, CodexStage, NotificationDelivery, NotificationLease,
     NOTIFICATION_LIFETIME_MS,
 };
 

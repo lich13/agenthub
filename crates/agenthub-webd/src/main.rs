@@ -1344,6 +1344,12 @@ async fn run_probe_error_monitor_once(
     native_scans: &mut provider_monitor::ScanSchedule,
 ) -> Result<ProbeErrorMonitorRunOutcome> {
     let _guard = PROBE_ERROR_MONITOR_LOCK.lock().await;
+    if let Err(error) = notification_delivery::review_held(db, load_config).await {
+        tracing::warn!(
+            "held notification review failed: {}",
+            safe_probe_monitor_error(&error.to_string())
+        );
+    }
     if let Err(error) = notification_delivery::retry_pending_with_config(db, load_config).await {
         tracing::warn!(
             "pending notification retry failed: {}",

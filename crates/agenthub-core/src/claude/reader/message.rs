@@ -403,6 +403,7 @@ impl Parser {
                             kind: "reply_needed".into(),
                             body: crate::security::redact_output(&bounded(&body)),
                             timestamp_ms: ts,
+                            background: false,
                         },
                     );
                 }
@@ -433,6 +434,7 @@ impl Parser {
                             kind: "reply_needed".into(),
                             body: crate::security::redact_output(&bounded(body)),
                             timestamp_ms: ts,
+                            background: false,
                         },
                     );
                 }
