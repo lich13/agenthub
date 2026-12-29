@@ -108,6 +108,19 @@ final class RuntimeProbeAndOpsParitySuiteTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testMainMenuOffersAboutSettingsAndCloseWindow() throws {
+        let delegate = AgentHubAppDelegate()
+        let menu = delegate.makeMainMenu()
+        let items = menu.items.compactMap(\.submenu).flatMap(\.items)
+        let settings = try XCTUnwrap(items.first { $0.keyEquivalent == "," })
+        XCTAssertEqual(settings.title, "设置…")
+        XCTAssertTrue(settings.target === delegate)
+        let close = try XCTUnwrap(items.first { $0.keyEquivalent == "w" })
+        XCTAssertEqual(close.action, #selector(NSWindow.performClose(_:)))
+        XCTAssertTrue(items.contains { $0.action == #selector(NSApplication.orderFrontStandardAboutPanel(_:)) })
+    }
+
     // MARK: - 2. WorkspaceSplitShell.test.tsx (1 case)
 
     func testPorted_workspaceSplitShell() throws {
