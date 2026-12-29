@@ -31,13 +31,11 @@ impl CodexPaths {
         canonical_home: &Path,
         path: &Path,
     ) -> bool {
-        if is_macos_network_volume_path(path) {
+        // A network volume is never touched. A link into one fails the prefix check.
+        if cfg!(target_os = "macos") && path.starts_with("/Volumes") {
             return false;
         }
-        let Ok(candidate) = fs::canonicalize(path) else {
-            return false;
-        };
-        candidate.starts_with(canonical_home)
+        fs::canonicalize(path).is_ok_and(|candidate| candidate.starts_with(canonical_home))
     }
 
     pub fn state_db(&self) -> PathBuf {

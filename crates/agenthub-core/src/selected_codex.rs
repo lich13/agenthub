@@ -2,6 +2,7 @@
 use crate::codex::{
     rollout_file, rollout_has_confirmed_inactive_state, rollout_has_running_signal, CodexPaths,
 };
+use crate::file_stamp::FileStamp;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,23 @@ fn is_active_status(status: &str) -> bool {
     ACTIVE_STATUSES
         .iter()
         .any(|s| s.eq_ignore_ascii_case(status))
+}
+
+/// Whether the thread's own row names a turn or job that has not ended.
+fn has_active_work(row: &Value) -> bool {
+    [
+        "active_turn_id",
+        "activeTurnId",
+        "active_job_id",
+        "activeJobId",
+        "running_job_id",
+        "runningJobId",
+    ]
+    .iter()
+    .any(|field| {
+        !row.get(field)
+            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+    })
 }
 
 fn has_active_job(conn: &Connection, table: &str, key: &str, id: &str) -> rusqlite::Result<bool> {
@@ -73,6 +91,7 @@ pub(crate) fn open(paths: &CodexPaths, writable: bool) -> Result<Connection> {
 }
 
 struct ArchiveInventory {
+    canonical_home: PathBuf,
     columns: HashSet<String>,
     job_tables: Vec<(&'static str, &'static str)>,
     index_rows: Vec<Value>,
@@ -84,16 +103,6 @@ struct ArchiveInventory {
 impl ArchiveInventory {
     fn read(paths: &CodexPaths, conn: &Connection) -> Result<Self> {
         let columns = crate::archive::table_columns(conn, "threads")?;
-        let mut job_tables = Vec::new();
-        for (table, key) in [
-            ("jobs", "thread_id"),
-            ("agent_job_items", "assigned_thread_id"),
-        ] {
-            let fields = crate::archive::table_columns(conn, table)?;
-            if fields.contains(key) && fields.contains("status") {
-                job_tables.push((table, key));
-            }
-        }
         let index_rows: Vec<Value> = read_index(paths)?
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
@@ -126,10 +135,7 @@ impl ArchiveInventory {
                 }
             }
         }
-        let canonical_home = (!fs::symlink_metadata(&paths.home)?.file_type().is_symlink())
-            .then(|| fs::canonicalize(&paths.home))
-            .transpose()?
-            .context("Codex 数据目录不能是符号链接")?;
+        let canonical_home = canonical_root(&paths.home)?;
         let mut files = Vec::new();
         for root in [paths.sessions_dir(), paths.home.join("archived_sessions")] {
             if !root.exists() {
@@ -144,8 +150,9 @@ impl ArchiveInventory {
             }
         }
         Ok(Self {
+            canonical_home,
             columns,
-            job_tables,
+            job_tables: tree::active_job_tables(conn)?,
             index_rows,
             files,
             database_owners,
@@ -185,20 +192,7 @@ fn snapshot_from_inventory(
             "线程归档状态与操作不匹配，请刷新列表"
         );
     }
-    for field in [
-        "active_turn_id",
-        "activeTurnId",
-        "active_job_id",
-        "activeJobId",
-        "running_job_id",
-        "runningJobId",
-    ] {
-        ensure!(
-            row.get(field)
-                .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())),
-            "线程仍有活动任务，暂不能归档或恢复"
-        );
-    }
+    ensure!(!has_active_work(&row), "线程仍有活动任务，暂不能归档或恢复");
     for field in ["status", "state"] {
         if let Some(status) = row.get(field).and_then(Value::as_str) {
             ensure!(!is_active_status(status), "线程仍在运行，暂不能归档或恢复");
@@ -269,18 +263,15 @@ fn snapshot_from_inventory(
             digest.update(serde_json::to_vec(entry)?);
         }
     }
-    let canonical_home = (!fs::symlink_metadata(&paths.home)?.file_type().is_symlink())
-        .then(|| fs::canonicalize(&paths.home))
-        .transpose()?
-        .context("Codex 数据目录不能是符号链接")?;
     for file in &files {
         ensure!(
             file.starts_with(paths.sessions_dir())
                 || file.starts_with(paths.home.join("archived_sessions")),
             "线程文件超出原生会话目录"
         );
-        let actual = ensure_safe_path_with_canonical_root(&paths.home, &canonical_home, file)?;
-
+        let actual =
+            ensure_safe_path_with_canonical_root(&paths.home, &inventory.canonical_home, file)?;
+        let stamp = FileStamp::of_nofollow(file).context("线程目标不是普通文件")?;
         ensure!(
             session_header_id(file)?.as_deref() == Some(id),
             "线程文件身份与选中 ID 不一致"
@@ -307,42 +298,21 @@ fn snapshot_from_inventory(
                 .is_none_or(|owners| owners.iter().all(|owner| owner.as_deref() == Some(id))),
             "文件仍被其他线程索引引用"
         );
-        let metadata = fs::metadata(file)?;
-        ensure!(metadata.is_file(), "线程目标不是普通文件");
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             ensure!(
-                metadata.nlink() == 1,
+                fs::symlink_metadata(file)?.nlink() == 1,
                 "线程文件有其他硬链接，暂不能归档或恢复"
             );
-            digest.update(metadata.ino().to_le_bytes());
-            digest.update(metadata.dev().to_le_bytes());
-            digest.update(metadata.ctime().to_le_bytes());
-            digest.update(metadata.ctime_nsec().to_le_bytes());
         }
-        digest.update(file.as_os_str().as_encoded_bytes());
-        let hash = content_hash(file)?;
-        let after = fs::metadata(file)?;
         ensure!(
-            metadata.len() == after.len() && metadata.modified()? == after.modified()?,
+            FileStamp::of_nofollow(file) == Some(stamp),
             "线程文件在扫描期间变化，请重新扫描"
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(
-                (
-                    metadata.dev(),
-                    metadata.ino(),
-                    metadata.ctime(),
-                    metadata.ctime_nsec()
-                ) == (after.dev(), after.ino(), after.ctime(), after.ctime_nsec()),
-                "线程文件在扫描期间变化，请重新扫描"
-            );
-        }
-        digest.update(hash);
-        bytes += metadata.len();
+        digest.update(file.as_os_str().as_encoded_bytes());
+        digest.update(format!("{stamp:?}"));
+        bytes += stamp.len;
     }
     Ok(SelectedCodexPreview {
         id: id.to_string(),
@@ -366,23 +336,31 @@ pub fn set_thread_archived(paths: &CodexPaths, id: &str, archived: bool) -> Resu
     let mut conn = open(paths, true)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let columns = crate::db::table_columns(&tx, "threads")?;
-    ensure!(
-        columns.contains("archived_at"),
-        "threads.archived_at column not found"
-    );
-    let archived_at = archived.then(|| jiff::Timestamp::now().as_second());
-    if columns.contains("archived") {
-        tx.execute(
-            "UPDATE threads SET archived=?2, archived_at=?3 WHERE id=?1",
-            rusqlite::params![id, i32::from(archived), archived_at],
-        )?;
-    } else {
-        tx.execute(
-            "UPDATE threads SET archived_at=?2 WHERE id=?1",
-            rusqlite::params![id, archived_at],
-        )?;
-    }
+    write_archived(&tx, &columns, id, archived)?;
     tx.commit()?;
+    Ok(())
+}
+
+fn write_archived(
+    conn: &Connection,
+    columns: &HashSet<String>,
+    id: &str,
+    archived: bool,
+) -> Result<()> {
+    ensure!(columns.contains("archived_at"), "原生归档字段不可用");
+    let at = archived.then(|| jiff::Timestamp::now().as_second());
+    let changed = if columns.contains("archived") {
+        conn.execute(
+            "UPDATE threads SET archived=?2,archived_at=?3 WHERE id=?1",
+            rusqlite::params![id, archived, at],
+        )?
+    } else {
+        conn.execute(
+            "UPDATE threads SET archived_at=?2 WHERE id=?1",
+            rusqlite::params![id, at],
+        )?
+    };
+    ensure!(changed == 1, "线程已不存在，请刷新列表");
     Ok(())
 }
 
@@ -446,41 +424,11 @@ pub fn execute_archives(
                     == fingerprint,
                 "线程或文件已变化，请重新预览"
             );
-            ensure!(
-                inventory.columns.contains("archived_at"),
-                "原生归档字段不可用"
-            );
-            let at = archive.then(|| jiff::Timestamp::now().as_second());
-            let changed = if inventory.columns.contains("archived") {
-                tx.execute(
-                    "UPDATE threads SET archived=?2,archived_at=?3 WHERE id=?1",
-                    rusqlite::params![id, archive, at],
-                )?
-            } else {
-                tx.execute(
-                    "UPDATE threads SET archived_at=?2 WHERE id=?1",
-                    rusqlite::params![id, at],
-                )?
-            };
-            ensure!(changed == 1, "线程身份已变化");
+            write_archived(&tx, &inventory.columns, id, archive)?;
             tx.commit()?;
             Ok(())
         })
         .collect()
-}
-
-fn content_hash(path: &Path) -> Result<Vec<u8>> {
-    let mut reader = fs::File::open(path)?;
-    let mut buffer = [0; 65536];
-    let mut digest = Sha256::new();
-    loop {
-        let n = reader.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        digest.update(&buffer[..n]);
-    }
-    Ok(digest.finalize().to_vec())
 }
 
 fn session_header_id(path: &Path) -> Result<Option<String>> {
@@ -499,13 +447,16 @@ fn session_header_id(path: &Path) -> Result<Option<String>> {
         .map(str::to_string))
 }
 
-fn ensure_safe_path(root: &Path, path: &Path) -> Result<()> {
+fn canonical_root(root: &Path) -> Result<PathBuf> {
     ensure!(
         !fs::symlink_metadata(root)?.file_type().is_symlink(),
         "Codex 数据目录不能是符号链接"
     );
-    let canonical_root = fs::canonicalize(root)?;
-    let _ = ensure_safe_path_with_canonical_root(root, &canonical_root, path)?;
+    Ok(fs::canonicalize(root)?)
+}
+
+fn ensure_safe_path(root: &Path, path: &Path) -> Result<()> {
+    ensure_safe_path_with_canonical_root(root, &canonical_root(root)?, path)?;
     Ok(())
 }
 
@@ -684,6 +635,37 @@ mod tests {
         )
         .unwrap();
         assert!(format!("{:#}", preview(&id, true).unwrap_err()).contains("文件仍被其他线程引用"));
+        drop(conn);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn single_archive_fails_when_the_native_thread_is_already_gone() {
+        let home =
+            std::env::temp_dir().join(format!("agenthub-archive-gone-{}", uuid::Uuid::new_v4()));
+        let paths = CodexPaths::new(&home);
+        fs::create_dir_all(&home).unwrap();
+        let conn = Connection::open(paths.state_db()).unwrap();
+        for schema in [
+            "CREATE TABLE threads(id TEXT PRIMARY KEY,archived INTEGER,archived_at INTEGER)",
+            "CREATE TABLE threads(id TEXT PRIMARY KEY,archived_at INTEGER)",
+        ] {
+            conn.execute_batch(&format!("DROP TABLE IF EXISTS threads; {schema};"))
+                .unwrap();
+            conn.execute("INSERT INTO threads(id) VALUES('kept')", [])
+                .unwrap();
+            for archived in [true, false] {
+                set_thread_archived(&paths, "kept", archived).unwrap();
+                assert_eq!(
+                    conn.query_row("SELECT archived_at FROM threads", [], |row| row
+                        .get::<_, Option<i64>>(0))
+                        .unwrap()
+                        .is_some(),
+                    archived
+                );
+                assert!(set_thread_archived(&paths, "deleted", archived).is_err());
+            }
+        }
         drop(conn);
         fs::remove_dir_all(home).unwrap();
     }

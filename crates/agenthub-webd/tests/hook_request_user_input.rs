@@ -46,12 +46,6 @@ fn hook_request_user_input_accepts_official_pre_tool_use_stdin_with_empty_stdout
         events[0].payload["transcript_path"],
         transcript.to_string_lossy().as_ref()
     );
-    assert_eq!(
-        events[0].payload["question_confirmation_strategy"],
-        "rollout_unresolved_after_grace"
-    );
-    assert_eq!(events[0].payload["question_confirmation_delay_ms"], 1000);
-    assert_eq!(events[0].payload["question_confirmed_pending"], true);
     assert_eq!(events[0].title.as_deref(), Some("thread-hook"));
     assert_eq!(events[0].payload["bark"]["title"], "等待回复：thread-hook");
     assert!(events[0].payload["body_summary"]

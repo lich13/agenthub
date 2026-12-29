@@ -32,16 +32,6 @@ pub struct HistoryChange {
     pub reset: bool,
 }
 
-pub(crate) fn open_regular(path: &Path) -> Result<File> {
-    let before = FileStamp::read_regular_nofollow(path, "会话必须是普通文件")?;
-    let file = open_regular_nofollow(path)?;
-    ensure!(
-        FileStamp::from_open_file(&file) == Some(before),
-        "会话文件身份已变化，请重试"
-    );
-    Ok(file)
-}
-
 pub(crate) fn file_anchor(file: &mut File, offset: u64) -> std::io::Result<[u8; 32]> {
     let mut digest = Sha256::new();
     let mut bytes = vec![0; offset.min(4096) as usize];
@@ -61,8 +51,6 @@ fn anchor(file: &mut File, offset: u64) -> Result<[u8; 32]> {
 pub(crate) struct ReadInfo<'a> {
     pub epoch: &'a str,
     pub offset: u64,
-    pub stamp: FileStamp,
-    pub anchor: [u8; 32],
     #[cfg(test)]
     pub lines: usize,
     pub partial: bool,
@@ -512,8 +500,6 @@ impl<S: Default> JsonlCache<S> {
             let info = ReadInfo {
                 epoch: &snapshot.epoch,
                 offset: snapshot.offset,
-                stamp: snapshot.stamp,
-                anchor: snapshot.anchor,
                 #[cfg(test)]
                 lines: snapshot.lines,
                 partial: snapshot.partial,
@@ -573,27 +559,13 @@ impl<S: Default> JsonlCache<S> {
         let Ok(mut entries) = self.entries.lock() else {
             return 0;
         };
-        let before = entries.len();
         let now_ms = monotonic_ms();
         let max_idle_ms = max_idle.as_millis() as u64;
-        entries.retain(|entry| {
+        crate::lru::retain(&mut entries, |entry| {
             Arc::strong_count(entry) > 1
                 || now_ms.saturating_sub(entry.last_accessed_ms.load(Ordering::Relaxed))
                     < max_idle_ms
-        });
-        let evicted = before - entries.len();
-        if evicted > 0 {
-            if entries.capacity() > entries.len().saturating_mul(4).max(16) {
-                entries.shrink_to_fit();
-            }
-            if let Ok(mut lineage) = self.lineage.lock() {
-                if lineage.capacity() > lineage.len().saturating_mul(4).max(32) {
-                    lineage.shrink_to_fit();
-                }
-            }
-            crate::note_cache_eviction();
-        }
-        evicted
+        })
     }
 }
 

@@ -1,12 +1,12 @@
 //! Native structured questions. An asynchronous acknowledgement is not an answer.
 use super::{
     rollout_events::{
-        event_call_id, event_turn_id, normalize_canonical_turn, parse_raw_message_event,
+        event_call_id, event_time_ms, event_turn_id, parse_raw_message_event, read_async_questions,
         rollout_event_type,
     },
     PendingElicitation, UserInputOption, UserInputQuestion,
 };
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::Path};
@@ -237,11 +237,7 @@ impl AsyncQuestionTracker {
                 questions,
                 content_hash,
                 line,
-                created_at_ms: value
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .and_then(|v| (v).parse::<jiff::Timestamp>().ok())
-                    .map(|v| v.as_millisecond()),
+                created_at_ms: event_time_ms(value),
                 answered: HashSet::new(),
                 cancelled: false,
             });
@@ -329,67 +325,21 @@ fn native_question_answers(text: &str) -> Option<Vec<(String, usize)>> {
         .collect()
 }
 
-#[derive(Default)]
-struct QuestionState {
-    tracker: AsyncQuestionTracker,
-    turn: Option<String>,
-}
-
-static QUESTION_CACHE: crate::jsonl_cache::JsonlCache<QuestionState> =
-    crate::jsonl_cache::JsonlCache::new(crate::resource_limits::CODEX_QUESTION_CACHE_BYTES);
-
-pub(crate) fn evict_idle_question_cache(max_idle: std::time::Duration) {
-    QUESTION_CACHE.evict_idle(max_idle);
-}
-
 pub fn rollout_async_questions(path: &Path) -> Result<Vec<AsyncQuestionCall>> {
-    read_question_state(path, |state| state.tracker.calls.clone())
+    read_async_questions(path, |tracker| tracker.calls.clone())
 }
 
 pub fn rollout_pending_async_questions_since(
     path: &Path,
     since_ms: i64,
 ) -> Result<Vec<AsyncQuestionCall>> {
-    read_question_state(path, |state| {
-        state
-            .tracker
-            .calls
-            .iter()
-            .filter(|call| {
-                call.created_at_ms.is_some_and(|created| created > since_ms)
-                    && call.pending().is_some()
-            })
+    read_async_questions(path, |tracker| {
+        tracker
+            .pending()
+            .filter(|call| call.created_at_ms.is_some_and(|created| created > since_ms))
             .cloned()
             .collect()
     })
-}
-
-fn read_question_state<R>(path: &Path, project: impl FnOnce(&QuestionState) -> R) -> Result<R> {
-    super::rollout_file::read_cached(
-        &QUESTION_CACHE,
-        path,
-        true,
-        |state, line, index, _| {
-            if !line.iter().all(u8::is_ascii_whitespace) {
-                let mut value: Value = serde_json::from_slice(line)?;
-                normalize_canonical_turn(&mut value, &mut state.turn);
-                state.tracker.push(&value, index);
-            }
-            Ok(())
-        },
-        |state, info| {
-            ensure!(
-                !info.partial,
-                "question transcript has an incomplete record"
-            );
-            Ok(project(state))
-        },
-        |state| {
-            std::mem::size_of::<QuestionState>() as u64
-                + state.turn.as_ref().map_or(0, String::capacity) as u64
-                + state.tracker.heap_bytes()
-        },
-    )
 }
 
 #[cfg(test)]

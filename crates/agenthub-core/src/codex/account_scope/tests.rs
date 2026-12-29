@@ -50,6 +50,8 @@ impl Home {
         path
     }
 
+    /// Release it with `unlock`: a child another test is spawning may still hold a copy of the
+    /// descriptor, which would keep a merely dropped lock alive.
     fn lock(&self, relative: &str) -> File {
         let path = self.root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -318,10 +320,10 @@ fn compressed_rollout_is_left_alone_while_codex_may_use_it() {
     assert!(!home.root.join("thread-writer-locks").exists());
 
     let coordination = home.lock("thread-writer-locks/.coordination.lock");
-    drop(coordination);
+    coordination.unlock().unwrap();
     let writer = home.lock(&format!("thread-writer-locks/{THREAD}.lock"));
     unchanged(CodexAccountScopeReason::Busy);
-    drop(writer);
+    writer.unlock().unwrap();
 
     // A plain sibling means Codex already materialized the thread; the archive copy is stale.
     let plain = home.plain(THREAD, THREAD, false);
@@ -348,7 +350,7 @@ fn maintenance_in_progress_rejects_the_pass() {
         .contains("正在维护"));
     assert_eq!(clear_thread_tree(&home.paths, THREAD).unwrap(), 0);
     assert_eq!(fs::read_to_string(&path).unwrap(), body(THREAD, true));
-    drop(maintenance);
+    maintenance.unlock().unwrap();
     assert_eq!(clear(&home.paths).unwrap().cleared_files, 1);
 }
 

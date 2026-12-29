@@ -287,10 +287,12 @@ async fn failed_delivery_is_persisted_without_claiming_success_or_retrying_on_re
 #[test]
 fn hook_accepts_async_title_string_options_and_free_text_questions() {
     let payload = json!({"hook_event_name":"PreToolUse","session_id":"main","turn_id":"turn-a","tool_name":"request_user_input_async","tool_use_id":"call-a","tool_input":{"questions":[{"title":"请确认。","options":["通过","失败"]},{"title":"请补充信息。"}]}});
-    assert!(crate::validate_hook_request_user_input_payload(&payload).is_ok());
+    let (config, _identity) =
+        crate::notification_accuracy_tests::test_notification_config(&["main"]);
+    assert!(crate::hook_question(&config, &payload).unwrap().is_some());
     let mut invalid = payload;
     invalid["tool_input"]["questions"][1]["title"] = json!("");
-    assert!(crate::validate_hook_request_user_input_payload(&invalid).is_err());
+    assert!(crate::hook_question(&config, &invalid).is_err());
 }
 
 #[tokio::test]
@@ -334,7 +336,7 @@ async fn save_enable_then_immediate_question_survives_first_poll_and_stale_sourc
             .unwrap(),
         baseline
     );
-    run_with_threads(&|| Config::load(&path), &fixture.db, None)
+    run_with_loader(&|| Config::load(&path), &fixture.db)
         .await
         .unwrap();
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
@@ -349,9 +351,39 @@ async fn save_enable_then_immediate_question_survives_first_poll_and_stale_sourc
         None
     );
     fixture.config = save(true);
-    run_with_threads(&|| Config::load(&path), &fixture.db, None)
+    run_with_loader(&|| Config::load(&path), &fixture.db)
         .await
         .unwrap();
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_malformed_transcript_releases_markers_while_an_unfinished_tail_keeps_them() {
+    let fixture = Fixture::new(StatusCode::OK).await;
+    fixture.question("call-a");
+    run(&fixture.config, &fixture.db).await.unwrap();
+    let markers = || {
+        fixture
+            .db
+            .get_setting("probe_active_unresolved_markers:async_question")
+            .unwrap()
+            .unwrap()
+    };
+    let key = delivery_key(&fixture.event("call-a")).unwrap();
+    let append = |bytes: &[u8]| {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(fixture.path())
+            .unwrap()
+            .write_all(bytes)
+            .unwrap()
+    };
+    append(b"{\"type\":");
+    run(&fixture.config, &fixture.db).await.unwrap();
+    assert!(markers().contains(&key));
+    append(b"\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"turn-a\"}}\n");
+    run(&fixture.config, &fixture.db).await.unwrap();
+    assert_eq!(markers(), "[]");
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
 }
 

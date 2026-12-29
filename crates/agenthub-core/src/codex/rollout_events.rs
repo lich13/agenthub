@@ -6,12 +6,13 @@ pub use activity::*;
 use message_builder::{compact_chat_history, MessageBlockBuilder, PendingToolCall};
 pub use pagination::*;
 
-use anyhow::{Context, Result};
+use crate::file_stamp::FileStamp;
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Seek, SeekFrom},
     path::Path,
     sync::Arc,
 };
@@ -893,7 +894,6 @@ fn update_turn_state(value: &Value, scan: &mut RolloutScan) {
     let turn_id = event_turn_id(value);
     if matches!(event_type, "task_started" | "turn_started" | "turn/started") {
         scan.active_turn_id = turn_id.clone();
-        scan.running = true;
     }
     if is_turn_terminal_event(event_type) && (turn_id.is_none() || scan.active_turn_id == turn_id) {
         scan.active_turn_id = None;
@@ -916,6 +916,11 @@ fn event_time(value: &Value) -> Option<String> {
         .or_else(|| value.get("created_at"))
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+pub(super) fn event_time_ms(value: &Value) -> Option<i64> {
+    let time: jiff::Timestamp = value.get("timestamp")?.as_str()?.parse().ok()?;
+    Some(time.as_millisecond())
 }
 
 fn role_for_kind(kind: &str) -> &'static str {

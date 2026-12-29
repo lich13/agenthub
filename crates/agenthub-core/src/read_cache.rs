@@ -172,6 +172,19 @@ impl<T> ReadCache<T> {
         )
     }
 
+    /// An entry whose source changed is dropped rather than returned.
+    fn cached(&self, path: &Path, stamp: Option<&SourceStamp>) -> Option<Arc<T>> {
+        let mut entries = self.entries.lock().ok()?;
+        let mut entry = crate::lru::take_first(&mut entries, |entry| entry.path == path)?;
+        if Some(&entry.stamp) != stamp {
+            return None;
+        }
+        entry.last_accessed = std::time::Instant::now();
+        let value = entry.value.clone();
+        entries.push_back(entry);
+        Some(value)
+    }
+
     fn read_stamped(
         &self,
         path: &Path,
@@ -179,19 +192,8 @@ impl<T> ReadCache<T> {
         weight: impl Fn(&T, u64) -> u64,
         load: impl FnOnce() -> Result<T>,
     ) -> Result<Arc<T>> {
-        let before = stamp();
-        if let Ok(mut entries) = self.entries.lock() {
-            if let Some(mut entry) =
-                crate::lru::take_first(&mut entries, |entry| entry.path == path)
-            {
-                if Some(&entry.stamp) == before.as_ref() {
-                    entry.last_accessed = std::time::Instant::now();
-                    let value = entry.value.clone();
-                    entries.push_back(entry);
-                    drop(entries);
-                    return Ok(value);
-                }
-            }
+        if let Some(value) = self.cached(path, stamp().as_ref()) {
+            return Ok(value);
         }
         let flight = self
             .inflight
@@ -233,18 +235,8 @@ impl<T> ReadCache<T> {
         };
         let _flight_guard = cleanup.flight.lock().unwrap_or_else(|e| e.into_inner());
         let before = stamp();
-        if let Ok(mut entries) = self.entries.lock() {
-            if let Some(mut entry) =
-                crate::lru::take_first(&mut entries, |entry| entry.path == path)
-            {
-                if Some(&entry.stamp) == before.as_ref() {
-                    entry.last_accessed = std::time::Instant::now();
-                    let value = entry.value.clone();
-                    entries.push_back(entry);
-                    drop(entries);
-                    return Ok(value);
-                }
-            }
+        if let Some(value) = self.cached(path, before.as_ref()) {
+            return Ok(value);
         }
         let value = Arc::new(load()?);
         // Never publish a snapshot while its source is being appended or replaced.
@@ -297,21 +289,12 @@ impl<T> ReadCache<T> {
     }
 
     pub(crate) fn evict_idle(&self, max_idle: std::time::Duration) -> usize {
-        if let Ok(mut entries) = self.entries.lock() {
-            let before = entries.len();
-            let now = std::time::Instant::now();
-            entries.retain(|entry| now.saturating_duration_since(entry.last_accessed) < max_idle);
-            let evicted = before - entries.len();
-            if evicted > 0 {
-                if entries.capacity() > entries.len().saturating_mul(4).max(16) {
-                    entries.shrink_to_fit();
-                }
-                crate::note_cache_eviction();
-            }
-            evicted
-        } else {
-            0
-        }
+        let now = std::time::Instant::now();
+        self.entries.lock().map_or(0, |mut entries| {
+            crate::lru::retain(&mut entries, |entry| {
+                now.saturating_duration_since(entry.last_accessed) < max_idle
+            })
+        })
     }
 }
 

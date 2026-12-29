@@ -86,9 +86,9 @@ fn provider_history_serialization_matches_refactor_snapshots() {
         "a malformed rollout row is counted but must not abort later history"
     );
     assert!(codex_full
-        .messages
+        .blocks
         .iter()
-        .any(|message| message.role == "assistant" && message.text == "Confirmed."));
+        .any(|block| block.role == "assistant" && block.text.as_deref() == Some("Confirmed.")));
     assert!(codex_full.blocks.iter().any(|block| {
         block.call_id.as_deref() == Some("codex-call-read")
             && block.status.as_deref() == Some("completed")

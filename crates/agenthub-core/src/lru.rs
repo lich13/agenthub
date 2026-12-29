@@ -32,12 +32,27 @@ pub(crate) fn trim<T>(
         evicted = true;
     }
     if evicted {
-        if entries.capacity() > entries.len().saturating_mul(4).max(16) {
-            entries.shrink_to_fit();
-        }
-        crate::note_cache_eviction();
+        release_evicted(entries);
     }
     bytes
+}
+
+/// Returns how many entries were dropped.
+pub(crate) fn retain<T>(entries: &mut VecDeque<T>, keep: impl FnMut(&T) -> bool) -> usize {
+    let before = entries.len();
+    entries.retain(keep);
+    let evicted = before - entries.len();
+    if evicted > 0 {
+        release_evicted(entries);
+    }
+    evicted
+}
+
+fn release_evicted<T>(entries: &mut VecDeque<T>) {
+    if entries.capacity() > entries.len().saturating_mul(4).max(16) {
+        entries.shrink_to_fit();
+    }
+    crate::note_cache_eviction();
 }
 
 pub(crate) struct ByteBoundedLru<V> {
@@ -111,25 +126,14 @@ impl<V> ByteBoundedLru<V> {
             return 0;
         };
         let (entries, bytes) = &mut *guard;
-        let before = entries.len();
         let now = Instant::now();
-        let mut removed_bytes = 0u64;
-        entries.retain(|entry| {
+        retain(entries, |entry| {
             let keep = now.saturating_duration_since(last_accessed(entry)) < max_idle;
             if !keep {
-                removed_bytes = removed_bytes.saturating_add(weight(entry));
+                *bytes = bytes.saturating_sub(weight(entry));
             }
             keep
-        });
-        *bytes = bytes.saturating_sub(removed_bytes);
-        let evicted = before - entries.len();
-        if evicted > 0 {
-            if entries.capacity() > entries.len().saturating_mul(4).max(16) {
-                entries.shrink_to_fit();
-            }
-            crate::note_cache_eviction();
-        }
-        evicted
+        })
     }
 }
 

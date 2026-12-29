@@ -405,21 +405,7 @@ pub(crate) fn ensure_ids_not_running_with_job_tables(
     };
     for id in tree_ids {
         if let Some(row) = row_value(conn, "threads", "id", id)? {
-            for field in [
-                "active_turn_id",
-                "activeTurnId",
-                "active_job_id",
-                "activeJobId",
-                "running_job_id",
-                "runningJobId",
-            ] {
-                ensure!(
-                    row.get(field).is_none_or(|v| {
-                        v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
-                    }),
-                    "线程 {id} 仍有活动任务，无法清理"
-                );
-            }
+            ensure!(!has_active_work(&row), "线程 {id} 仍有活动任务，无法清理");
             for field in ["status", "state"] {
                 ensure!(
                     !row.get(field)

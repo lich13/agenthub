@@ -1,7 +1,7 @@
 //! Background detection and final validation of native asynchronous questions.
-use super::{build_probe_event, record_probe_event_with_bark};
+use super::{build_probe_event, question_monitor::CodexThread, record_probe_event_with_bark};
 use agenthub_core::{
-    codex::{self, AsyncQuestionCall, CodexTaskIdentity, ThreadSummary},
+    codex::{self, AsyncQuestionCall, ThreadSummary},
     config::Config,
     db::PanelDb,
     probe::{ProbeBuiltEvent, ProbeEventInput},
@@ -10,14 +10,6 @@ use agenthub_core::{
 use anyhow::Result;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-
-pub(super) fn is_enabled(config: &Config) -> bool {
-    enabled(config)
-}
-
-fn enabled(config: &Config) -> bool {
-    config.probe.codex_questions_enabled()
-}
 
 fn event_for(
     config: &Config,
@@ -128,7 +120,7 @@ pub(crate) fn prepare_event(
     }
     let since = db
         .current_notification_baseline("probe_async_question_baseline")?
-        .filter(|_| enabled(config));
+        .filter(|_| config.probe.codex_questions_enabled());
     let eligible = since
         .zip(call.created_at_ms)
         .is_some_and(|(since, created)| {
@@ -155,46 +147,33 @@ pub(crate) fn prepare_event(
 
 #[cfg(test)]
 pub(crate) async fn run(config: &Config, db: &PanelDb) -> Result<()> {
-    run_with_threads(&|| Ok(config.clone()), db, None).await
+    run_with_loader(&|| Ok(config.clone()), db).await
 }
 
 #[cfg(test)]
-pub(crate) async fn run_with_threads(
+async fn run_with_loader(
     load_config: &super::notification_delivery::ConfigLoader<'_>,
     db: &PanelDb,
-    preloaded_sorted: Option<&[(ThreadSummary, CodexTaskIdentity)]>,
 ) -> Result<()> {
-    run_with_threads_and_fresh_loader(load_config, load_config, db, preloaded_sorted).await
+    let threads = super::question_monitor::load_threads(&load_config()?).await?;
+    run_with_threads(load_config, load_config, db, &threads).await
 }
 
-pub(crate) async fn run_with_threads_and_fresh_loader(
+pub(crate) async fn run_with_threads(
     tick_config: &super::notification_delivery::ConfigLoader<'_>,
     fresh_config: &super::notification_delivery::ConfigLoader<'_>,
     db: &PanelDb,
-    preloaded_sorted: Option<&[(ThreadSummary, CodexTaskIdentity)]>,
+    threads: &[CodexThread],
 ) -> Result<()> {
     let synced_config = db.sync_notification_channels_from_config(fresh_config)?;
     let config = &tick_config()?;
     let Some(since) = db
         .current_notification_baseline("probe_async_question_baseline")?
-        .filter(|_| enabled(config) && enabled(&synced_config))
+        .filter(|_| {
+            config.probe.codex_questions_enabled() && synced_config.probe.codex_questions_enabled()
+        })
     else {
         return Ok(());
-    };
-    let owned_threads;
-    let threads: &[(ThreadSummary, CodexTaskIdentity)] = match preloaded_sorted {
-        Some(slice) => slice,
-        None => {
-            let paths = codex::resolve_codex_paths(&config.codex.home).codex_paths();
-            owned_threads = agenthub_core::read_tasks::spawn_blocking(move || {
-                let mut loaded = codex::notification_thread_headers_with_identities(&paths)?;
-                loaded.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
-                Ok::<_, anyhow::Error>(loaded)
-            })
-            .await
-            .map_err(|err| anyhow::anyhow!("question header scan join failed: {err}"))??;
-            &owned_threads
-        }
     };
     let now_ms = jiff::Timestamp::now().as_millisecond();
     const PASSIVE_ASYNC_QUESTION_MAX_AGE_MS: i64 = 6 * 86_400_000;
@@ -217,6 +196,8 @@ pub(crate) async fn run_with_threads_and_fresh_loader(
                 match codex::rollout_pending_async_questions_since(&path, since) {
                     Ok(pending) if !pending.is_empty() => found.push((idx, pending)),
                     Ok(_) => {}
+                    // Waiting never repairs a malformed record, so its markers must not outlive it.
+                    Err(err) if err.is::<codex::CorruptRollout>() => {}
                     Err(err) => {
                         let is_not_found = err
                             .downcast_ref::<std::io::Error>()

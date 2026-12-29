@@ -745,38 +745,6 @@
         "reset": false,
         "revision": "runtime-epoch-3:2491"
       },
-      "messages": [
-        {
-          "created_at": "2026-01-02T03:04:06Z",
-          "kind": "message",
-          "role": "user",
-          "text": "Inspect the synthetic sample."
-        },
-        {
-          "created_at": "2026-01-02T03:04:07Z",
-          "kind": "message",
-          "role": "assistant",
-          "text": "I will inspect the sample."
-        },
-        {
-          "created_at": "2026-01-02T03:04:12Z",
-          "kind": "message",
-          "role": "assistant",
-          "text": "The sample result is retained."
-        },
-        {
-          "created_at": "2026-01-02T03:04:13Z",
-          "kind": "message",
-          "role": "user",
-          "text": "Confirm the final state."
-        },
-        {
-          "created_at": "2026-01-02T03:04:14Z",
-          "kind": "message",
-          "role": "assistant",
-          "text": "Confirmed."
-        }
-      ],
       "raw_event_count": 13,
       "summary": {
         "active_job_id": null,
@@ -894,7 +862,6 @@
         "reset": false,
         "revision": "runtime-epoch-3:2491"
       },
-      "messages": [],
       "raw_event_count": 13,
       "summary": {
         "active_job_id": null,
@@ -1059,7 +1026,6 @@
         "reset": false,
         "revision": "runtime-epoch-3:2491"
       },
-      "messages": [],
       "raw_event_count": 13,
       "summary": {
         "active_job_id": null,

@@ -1088,7 +1088,6 @@ fn detail_pagination_preserves_order_cursors_and_bounded_limits() {
     assert_eq!(latest.blocks[4].call_id.as_deref(), Some("page-tool-504"));
     assert!(latest.has_more_blocks);
     assert_eq!(latest.before_cursor.as_deref(), Some("b:500"));
-    assert!(latest.messages.is_empty());
     let older = read_page(Some(5), latest.before_cursor.as_deref());
     assert_eq!(older.blocks[0].call_id.as_deref(), Some("page-tool-495"));
     assert_eq!(older.blocks[4].call_id.as_deref(), Some("page-tool-499"));

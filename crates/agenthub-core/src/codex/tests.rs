@@ -19,10 +19,8 @@ fn resolved_codex_paths_prefers_valid_configured_home_before_auto_candidates() {
     let root = unique_temp_dir("resolved-codex-configured");
     let configured = root.join("configured/.codex");
     let env_home = root.join("env/.codex");
-    let socket_home = root.join("socket/.codex");
     mark_codex_home(&configured);
     mark_codex_home(&env_home);
-    mark_codex_home(&socket_home);
     let options = CodexPathDiscoveryOptions {
         env_codex_home: Some(env_home.clone()),
         current_user_home: None,
@@ -78,76 +76,6 @@ fn resolved_codex_paths_treats_auto_and_empty_config_as_discovery() {
     let _ = fs::remove_dir_all(root);
 }
 
-#[test]
-fn resolved_codex_paths_ignores_app_server_socket_for_home_discovery() {
-    let root = unique_temp_dir("resolved-codex-no-socket-discovery");
-    let socket_home = root.join("socket-owner/.codex");
-    let current_home = root.join("current-user");
-    mark_codex_home(&socket_home);
-    mark_codex_home(&current_home.join(".codex"));
-    let resolved = resolve_codex_paths_with_options(
-        Path::new("auto"),
-        &CodexPathDiscoveryOptions {
-            env_codex_home: None,
-            current_user_home: Some(current_home.clone()),
-            root_codex_home: fallback_codex_home(&root),
-            ubuntu_codex_home: root.join("ubuntu/.codex"),
-            home_scan_root: root.join("home"),
-            fallback_codex_home: fallback_codex_home(&root),
-            fallback_codex_home_source: "fallback_root",
-            current_account_only: false,
-        },
-    );
-
-    assert_eq!(resolved.home, current_home.join(".codex"));
-    assert_eq!(resolved.codex_home_source, "current_user");
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn resolved_codex_paths_does_not_synthesize_app_server_socket() {
-    let root = unique_temp_dir("resolved-codex-no-synthetic-socket");
-    let env_home = root.join("env/.codex");
-    mark_codex_home(&env_home);
-    let options = CodexPathDiscoveryOptions {
-        env_codex_home: Some(env_home.clone()),
-        current_user_home: None,
-        root_codex_home: fallback_codex_home(&root),
-        ubuntu_codex_home: root.join("ubuntu/.codex"),
-        home_scan_root: root.join("home"),
-        fallback_codex_home: fallback_codex_home(&root),
-        fallback_codex_home_source: "fallback_root",
-        current_account_only: false,
-    };
-
-    let resolved = resolve_codex_paths_with_options(Path::new("auto"), &options);
-
-    assert_eq!(resolved.home, env_home);
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn resolved_codex_paths_keeps_app_server_socket_empty_without_config() {
-    let root = unique_temp_dir("resolved-codex-no-synth-socket");
-    let env_home = root.join("env/.codex");
-    mark_codex_home(&env_home);
-    let options = CodexPathDiscoveryOptions {
-        env_codex_home: Some(env_home.clone()),
-        current_user_home: None,
-        root_codex_home: fallback_codex_home(&root),
-        ubuntu_codex_home: root.join("ubuntu/.codex"),
-        home_scan_root: root.join("home"),
-        fallback_codex_home: fallback_codex_home(&root),
-        fallback_codex_home_source: "fallback_root",
-        current_account_only: false,
-    };
-
-    let resolved = resolve_codex_paths_with_options(Path::new("auto"), &options);
-
-    assert_eq!(resolved.home, env_home);
-    let _ = fs::remove_dir_all(root);
-}
-
 #[cfg(target_os = "macos")]
 #[test]
 fn default_discovery_options_do_not_probe_linux_autofs_homes_on_macos() {
@@ -159,7 +87,7 @@ fn default_discovery_options_do_not_probe_linux_autofs_homes_on_macos() {
 }
 
 #[test]
-fn resolved_codex_paths_uses_current_root_ubuntu_and_home_scan_without_socket() {
+fn resolved_codex_paths_uses_current_root_ubuntu_and_home_scan() {
     let root = unique_temp_dir("resolved-codex-order");
     let invalid_config = root.join("missing/.codex");
     let current_home = root.join("current-user");
@@ -260,28 +188,6 @@ fn resolved_codex_paths_keeps_linux_root_fallback_source_name() {
 
     assert_eq!(resolved.home, root_home);
     assert_eq!(resolved.codex_home_source, "fallback_root");
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn resolved_codex_paths_ignores_configured_socket_outside_resolved_home() {
-    let root = unique_temp_dir("resolved-codex-custom-socket");
-    let env_home = root.join("env/.codex");
-    mark_codex_home(&env_home);
-    let options = CodexPathDiscoveryOptions {
-        env_codex_home: Some(env_home.clone()),
-        current_user_home: None,
-        root_codex_home: fallback_codex_home(&root),
-        ubuntu_codex_home: root.join("ubuntu/.codex"),
-        home_scan_root: root.join("home"),
-        fallback_codex_home: fallback_codex_home(&root),
-        fallback_codex_home_source: "fallback_root",
-        current_account_only: false,
-    };
-
-    let resolved = resolve_codex_paths_with_options(Path::new("auto"), &options);
-
-    assert_eq!(resolved.home, env_home);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -1099,7 +1005,6 @@ fn internal_roles_and_reasoning_protocol_blocks_are_filtered() {
     ]);
 
     assert_eq!(detail.blocks.len(), 2);
-    assert_eq!(detail.messages.len(), 2);
     assert_eq!(detail.blocks[0].text.as_deref(), Some("visible user"));
     assert_eq!(detail.blocks[1].text.as_deref(), Some("visible assistant"));
 }
@@ -1287,6 +1192,11 @@ fn scan_rollout_ignores_subagent_notifications_for_latest_message() {
 
     assert_eq!(scan.message_count, 1);
     assert_eq!(scan.latest_message.as_deref(), Some("真实回复"));
+
+    let progress = scan_fixture(&[
+        json!({"type":"event_msg","payload":{"type":"agent_message","message":"继续处理中","phase":"commentary"}}),
+    ]);
+    assert_eq!(progress.latest_message.as_deref(), Some("继续处理中"));
 }
 
 #[test]
@@ -1313,7 +1223,7 @@ fn rollout_latest_assistant_message_reads_last_visible_assistant_message() {
     .unwrap();
 
     assert_eq!(
-        scan_rollout(&path, 1).unwrap().latest_message.as_deref(),
+        scan_rollout(&path).unwrap().latest_message.as_deref(),
         Some("final answer")
     );
     let _ = fs::remove_file(path);
@@ -1479,8 +1389,7 @@ fn rollout_completion_does_not_fallback_to_old_turn_when_current_turn_has_no_bod
     )
     .unwrap();
 
-    let message =
-        super::rollout_completion_last_agent_message_selection(&path, Some("turn-live")).unwrap();
+    let message = super::rollout_hook_stop_message_selection(&path, Some("turn-live")).unwrap();
 
     assert!(
         message.is_none(),
@@ -1514,10 +1423,9 @@ fn rollout_completion_associates_unscoped_final_answer_with_current_turn_context
     )
     .unwrap();
 
-    let selection =
-        super::rollout_completion_last_agent_message_selection(&path, Some("turn-live"))
-            .unwrap()
-            .unwrap();
+    let selection = super::rollout_hook_stop_message_selection(&path, Some("turn-live"))
+        .unwrap()
+        .unwrap();
 
     assert_eq!(selection.source, "task_complete.last_agent_message");
     assert_eq!(selection.message, final_answer);
@@ -1858,226 +1766,69 @@ fn db_first_user_message_titles_list_and_detail_when_db_title_is_unusable() {
 }
 
 #[test]
-fn session_index_metadata_title_or_first_user_message_titles_db_row_without_rollout_path() {
-    let root = unique_temp_dir("session-index-metadata-title");
-    fs::create_dir_all(&root).unwrap();
-    let conn = Connection::open(root.join("state_5.sqlite")).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE threads(
-            id TEXT PRIMARY KEY,
-            rollout_path TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            source TEXT NOT NULL,
-            cwd TEXT NOT NULL,
-            title TEXT NOT NULL,
-            preview TEXT NOT NULL DEFAULT ''
-        );",
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO threads(id, rollout_path, created_at, updated_at, source, cwd, title, preview)
-         VALUES('index-title-thread', '', 1, 2, 'codex', '/tmp', 'Untitled', '')",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO threads(id, rollout_path, created_at, updated_at, source, cwd, title, preview)
-         VALUES('index-user-thread', '', 1, 1, 'codex', '/tmp', 'Untitled', '')",
-        [],
-    )
-    .unwrap();
-    fs::write(
-        root.join("session_index.jsonl"),
-        [
-            json!({"id":"index-title-thread","title":"session index 标题"}).to_string(),
-            json!({"id":"index-user-thread","first_user_message":"用 session index 首条用户消息作为标题"}).to_string(),
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-
-    let rows = list_threads(&CodexPaths::new(&root), false, None, 10).unwrap();
-    let by_id = rows
-        .iter()
-        .map(|row| (row.id.as_str(), row.title.as_str()))
-        .collect::<HashMap<_, _>>();
-
-    assert_eq!(by_id.get("index-title-thread"), Some(&"session index 标题"));
-    assert_eq!(
-        by_id.get("index-user-thread"),
-        Some(&"用 session index 首条用户消息作为标题")
-    );
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn session_index_thread_name_titles_db_row_without_rollout_path() {
-    let root = unique_temp_dir("session-index-thread-name-title");
-    fs::create_dir_all(&root).unwrap();
-    let conn = Connection::open(root.join("state_5.sqlite")).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE threads(
-            id TEXT PRIMARY KEY,
-            rollout_path TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            source TEXT NOT NULL,
-            cwd TEXT NOT NULL,
-            title TEXT NOT NULL,
-            preview TEXT NOT NULL DEFAULT ''
-        );",
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO threads(id, rollout_path, created_at, updated_at, source, cwd, title, preview)
-         VALUES('thread-name-thread', '', 1, 1, 'codex', '/tmp', 'Untitled', '')",
-        [],
-    )
-    .unwrap();
-    fs::write(
-        root.join("session_index.jsonl"),
-        json!({"id":"thread-name-thread","thread_name":"更新"}).to_string(),
-    )
-    .unwrap();
-
-    let rows = list_threads(&CodexPaths::new(&root), false, None, 10).unwrap();
-    let row = rows
-        .iter()
-        .find(|thread| thread.id == "thread-name-thread")
+fn session_index_titles_threads_whose_database_title_is_unusable() {
+    let copied = "接手这个线程的工作 00000000-0000-4000-8000-000000000101，检查示例工作区中各模块的职责边界与调用流程，我打算继续处理线上问题";
+    for (name, db_title, first_user_message, index, expected) in [
+        (
+            "index title",
+            "Untitled",
+            "",
+            vec![json!({"id":"thread-a","title":"session index 标题"})],
+            "session index 标题",
+        ),
+        (
+            "index first user message",
+            "Untitled",
+            "",
+            vec![
+                json!({"id":"thread-a","first_user_message":"用 session index 首条用户消息作为标题"}),
+            ],
+            "用 session index 首条用户消息作为标题",
+        ),
+        (
+            "latest thread name",
+            copied,
+            copied,
+            vec![
+                json!({"id":"thread-a","thread_name":"梳理脚本"}),
+                json!({"id":"thread-a","thread_name":"example_task"}),
+            ],
+            "example_task",
+        ),
+        (
+            "thread name over the first user message",
+            "Untitled",
+            "请根据上面的计划修复所有线上问题，并完整验收。",
+            vec![json!({"id":"thread-a","thread_name":"更新"})],
+            "更新",
+        ),
+    ] {
+        let root = unique_temp_dir("session-index-title");
+        fs::create_dir_all(&root).unwrap();
+        let conn = Connection::open(root.join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads(
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT NOT NULL,
+                source TEXT NOT NULL,
+                title TEXT NOT NULL,
+                first_user_message TEXT NOT NULL
+            );",
+        )
         .unwrap();
-
-    assert_eq!(row.title, "更新");
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn session_index_uses_latest_thread_name_for_repeated_thread_records() {
-    let root = unique_temp_dir("session-index-latest-thread-name");
-    fs::create_dir_all(&root).unwrap();
-    let conn = Connection::open(root.join("state_5.sqlite")).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE threads(
-            id TEXT PRIMARY KEY,
-            rollout_path TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            source TEXT NOT NULL,
-            cwd TEXT NOT NULL,
-            title TEXT NOT NULL,
-            first_user_message TEXT NOT NULL,
-            preview TEXT NOT NULL DEFAULT ''
-        );",
-    )
-    .unwrap();
-    let copied_title = "接手这个线程的工作 00000000-0000-4000-8000-000000000101，检查示例工作区中各模块的职责边界与调用流程，我打算继续处理线上问题";
-    conn.execute(
-        "INSERT INTO threads(id, rollout_path, created_at, updated_at, source, cwd, title, first_user_message, preview)
-         VALUES('thread-name-thread', '', 1, 1, 'codex', '/tmp', ?1, ?1, '')",
-        [copied_title],
-    )
-    .unwrap();
-    fs::write(
-        root.join("session_index.jsonl"),
-        [
-            json!({"id":"thread-name-thread","thread_name":"梳理脚本"}).to_string(),
-            json!({"id":"thread-name-thread","thread_name":"example_task"}).to_string(),
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-
-    let row = list_threads(&CodexPaths::new(&root), false, None, 10)
-        .unwrap()
-        .into_iter()
-        .find(|thread| thread.id == "thread-name-thread")
+        conn.execute(
+            "INSERT INTO threads VALUES('thread-a', '', 'codex', ?1, ?2)",
+            [db_title, first_user_message],
+        )
         .unwrap();
+        let lines: String = index.iter().map(|entry| format!("{entry}\n")).collect();
+        fs::write(root.join("session_index.jsonl"), lines).unwrap();
 
-    assert_eq!(row.title, "example_task");
-    let _ = fs::remove_dir_all(root);
-}
+        let rows = list_threads(&CodexPaths::new(&root), false, None, 10).unwrap();
 
-#[test]
-fn session_index_thread_name_repairs_first_user_message_title_from_old_db() {
-    let root = unique_temp_dir("session-index-thread-name-repairs-db-title");
-    fs::create_dir_all(&root).unwrap();
-    let conn = Connection::open(root.join("state_5.sqlite")).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE threads(
-            id TEXT PRIMARY KEY,
-            rollout_path TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            source TEXT NOT NULL,
-            cwd TEXT NOT NULL,
-            title TEXT NOT NULL,
-            first_user_message TEXT NOT NULL,
-            preview TEXT NOT NULL DEFAULT ''
-        );",
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO threads(id, rollout_path, created_at, updated_at, source, cwd, title, first_user_message, preview)
-         VALUES('thread-name-thread', '', 1, 1, 'codex', '/tmp', 'Untitled', '请根据上面的计划修复所有线上问题，并完整验收。', '')",
-        [],
-    )
-    .unwrap();
-    fs::write(
-        root.join("session_index.jsonl"),
-        json!({"id":"thread-name-thread","thread_name":"更新"}).to_string(),
-    )
-    .unwrap();
-
-    let row = list_threads(&CodexPaths::new(&root), false, None, 10)
-        .unwrap()
-        .into_iter()
-        .find(|thread| thread.id == "thread-name-thread")
-        .unwrap();
-
-    assert_eq!(row.title, "更新");
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn session_index_thread_name_repairs_db_title_copied_from_first_user_message() {
-    let root = unique_temp_dir("session-index-thread-name-repairs-copied-title");
-    fs::create_dir_all(&root).unwrap();
-    let conn = Connection::open(root.join("state_5.sqlite")).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE threads(
-            id TEXT PRIMARY KEY,
-            rollout_path TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            source TEXT NOT NULL,
-            cwd TEXT NOT NULL,
-            title TEXT NOT NULL,
-            first_user_message TEXT NOT NULL,
-            preview TEXT NOT NULL DEFAULT ''
-        );",
-    )
-    .unwrap();
-    let copied_title = "接手这个线程的工作 00000000-0000-4000-8000-000000000102，检查示例工作区中各模块的职责边界与调用流程，有没有模块间的标准调用约定部分";
-    conn.execute(
-        "INSERT INTO threads(id, rollout_path, created_at, updated_at, source, cwd, title, first_user_message, preview)
-         VALUES('thread-name-thread', '', 1, 1, 'codex', '/tmp', ?1, ?1, '')",
-        [copied_title],
-    )
-    .unwrap();
-    fs::write(
-        root.join("session_index.jsonl"),
-        json!({"id":"thread-name-thread","thread_name":"更新"}).to_string(),
-    )
-    .unwrap();
-
-    let row = list_threads(&CodexPaths::new(&root), false, None, 10)
-        .unwrap()
-        .into_iter()
-        .find(|thread| thread.id == "thread-name-thread")
-        .unwrap();
-
-    assert_eq!(row.title, "更新");
-    let _ = fs::remove_dir_all(root);
+        assert_eq!(rows[0].title, expected, "{name}");
+        let _ = fs::remove_dir_all(root);
+    }
 }
 
 #[test]
@@ -2654,7 +2405,6 @@ fn thread_detail_page_returns_latest_window_with_cursor() {
     assert_eq!(window.total_blocks, 6);
     assert!(window.has_more_blocks);
     assert_eq!(window.before_cursor.as_deref(), Some("b:4"));
-    assert!(window.messages.is_empty());
     assert_eq!(window.blocks.len(), 2);
     assert_eq!(window.blocks[0].text.as_deref(), Some("message-4"));
     assert_eq!(window.blocks[1].text.as_deref(), Some("message-5"));
@@ -2685,7 +2435,6 @@ fn thread_detail_page_returns_empty_at_start_cursor() {
     assert_eq!(window.total_blocks, 3);
     assert!(!window.has_more_blocks);
     assert_eq!(window.before_cursor, None);
-    assert!(window.messages.is_empty());
     assert!(window.blocks.is_empty());
 }
 
@@ -2954,395 +2703,317 @@ fn list_threads_full_fetch_keeps_running_thread_beyond_small_page() {
 }
 
 #[test]
-fn scan_rollout_running_when_turn_started_without_completion() {
-    let scan = scan_fixture(&[
-        json!({"type":"turn_started","turn_id":"turn-running"}),
-        json!({"type":"response_item","turn_id":"turn-running","payload":{"type":"message","role":"assistant","content":[{"text":"working"}]}}),
-    ]);
-
-    assert!(scan.running);
-    assert_eq!(scan.active_turn_id.as_deref(), Some("turn-running"));
-}
-
-#[test]
-fn scan_rollout_running_when_event_msg_task_started_without_turn_started() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_complete"}}),
-        json!({"type":"event_msg","payload":{"type":"task_started"}}),
-        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"continue"}]}}),
-    ]);
-
-    assert!(scan.running);
-    assert!(scan.active_turn_id.is_none());
-}
-
-#[test]
-fn scan_rollout_event_msg_task_started_uses_payload_turn_id_as_active_turn() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":"done"}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live"}}),
-        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"working"}]}}),
-    ]);
-
-    assert!(scan.running);
-    assert_eq!(scan.active_turn_id.as_deref(), Some("turn-live"));
-}
-
-#[test]
-fn scan_rollout_task_complete_for_prior_turn_does_not_clear_newer_task() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live"}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":"done"}}),
-        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"still working"}]}}),
-    ]);
-
-    assert!(scan.running);
-    assert_eq!(scan.active_turn_id.as_deref(), Some("turn-live"));
-}
-
-#[test]
-fn scan_rollout_latest_task_complete_clears_stale_older_task() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-stale"}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-latest"}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-latest","last_agent_message":"done"}}),
-    ]);
-
-    assert!(!scan.running);
-    assert!(scan.active_turn_id.is_none());
-}
-
-#[test]
-fn scan_rollout_named_task_complete_clears_prior_anonymous_task_started() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started"}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live"}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-live","last_agent_message":"done"}}),
-    ]);
-
-    assert!(!scan.running);
-    assert!(scan.active_turn_id.is_none());
-}
-
-#[test]
-fn scan_rollout_prior_named_task_complete_preserves_newer_anonymous_task_started() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
-        json!({"type":"event_msg","payload":{"type":"task_started"}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":"done"}}),
-    ]);
-
-    assert!(scan.running);
-    assert!(scan.active_turn_id.is_none());
-}
-
-#[test]
-fn scan_rollout_turn_completed_for_prior_turn_does_not_clear_active_turn() {
-    let scan = scan_fixture(&[
-        json!({"type":"turn_started","turn_id":"turn-live"}),
-        json!({"type":"turn_completed","turn_id":"turn-old"}),
-        json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"message","role":"assistant","content":[{"text":"still working"}]}}),
-    ]);
-
-    assert!(scan.running);
-    assert_eq!(scan.active_turn_id.as_deref(), Some("turn-live"));
-}
-
-#[test]
-fn scan_rollout_example_task_style_live_task_stays_running_after_completed_tools() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":null}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live","model_context_window":258400}}),
-        json!({"type":"turn_context","payload":{"turn_id":"turn-live","cwd":"/home/ubuntu/codex-workspace","model":"gpt-5.5"}}),
-        json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"custom_tool_call","status":"completed","call_id":"call-edit","name":"apply_patch","input":"*** Begin Patch"}}),
-        json!({"type":"event_msg","payload":{"type":"patch_apply_end","turn_id":"turn-live","call_id":"call-edit","success":true}}),
-        json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"custom_tool_call_output","call_id":"call-edit","output":"Success"}}),
-        json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"function_call","name":"exec_command","call_id":"call-test","arguments":{"cmd":"python3 -m unittest"}}}),
-        json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"function_call_output","call_id":"call-test","output":"OK"}}),
-        json!({"type":"event_msg","payload":{"type":"agent_message","message":"继续处理中","phase":"commentary"}}),
-    ]);
-
-    assert!(scan.running);
-    assert_eq!(scan.active_turn_id.as_deref(), Some("turn-live"));
-    assert_eq!(scan.latest_message.as_deref(), Some("继续处理中"));
-}
-
-#[test]
-fn scan_rollout_later_active_turn_suppresses_old_null_completion_recoverable() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","status":"interrupted","last_agent_message":null}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live"}}),
-        json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"function_call","name":"exec_command","call_id":"call-live","arguments":{"cmd":"cargo test"}}}),
-    ]);
-
-    assert!(scan.running);
-    assert!(!scan.recoverable);
-    assert_eq!(scan.active_turn_id.as_deref(), Some("turn-live"));
-}
-
-#[test]
-fn scan_rollout_anonymous_task_complete_does_not_clear_explicit_active_turn() {
-    let scan = scan_fixture(&[
-        json!({"type":"turn_started","turn_id":"turn-live"}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"old done"}}),
-        json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"message","role":"assistant","content":[{"text":"still working"}]}}),
-    ]);
-
-    assert!(scan.running);
-    assert_eq!(scan.active_turn_id.as_deref(), Some("turn-live"));
-}
-
-#[test]
-fn scan_rollout_nested_event_msg_payload_paths_provide_task_turn_id() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"event":{"type":"task_started","turnId":"turn-live"}}}),
-        json!({"type":"event_msg","payload":{"event_type":"token_count","payload":{"turn_id":"turn-live"}}}),
-    ]);
-
-    assert!(scan.running);
-    assert_eq!(scan.active_turn_id.as_deref(), Some("turn-live"));
-}
-
-#[test]
-fn scan_rollout_external_example_task_fixture_when_provided() {
-    let Ok(path) = env::var("XIANBAO_ROLLOUT_FIXTURE") else {
-        return;
-    };
-    let scan = scan_rollout(Path::new(&path), 80).unwrap();
-
-    assert!(
-        scan.running,
-        "expected external example_task fixture to be running"
-    );
-    assert_eq!(
-        scan.active_turn_id.as_deref(),
-        Some("00000000-0000-4000-8000-000000000103")
-    );
-}
-
-#[test]
-fn scan_rollout_external_ld_fixture_when_provided() {
-    let Ok(path) = env::var("LD_ROLLOUT_FIXTURE") else {
-        return;
-    };
-    let scan = scan_rollout(Path::new(&path), 80).unwrap();
-
-    assert!(
-        !scan.running,
-        "expected external LD fixture to be completed"
-    );
-    assert!(
-        !scan.recoverable,
-        "expected external LD fixture to end with a successful task_complete"
-    );
-    assert_eq!(scan.active_turn_id, None);
-    assert!(scan.pending_elicitation.is_none());
-}
-
-#[test]
-fn scan_rollout_later_successful_task_complete_clears_stale_recoverable() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":null}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-latest"}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-latest","last_agent_message":"done"}}),
-    ]);
-
-    assert!(!scan.running);
-    assert!(!scan.recoverable);
-    assert!(scan.active_turn_id.is_none());
-}
-
-#[test]
-fn scan_rollout_event_msg_task_complete_clears_task_started_running() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started"}}),
-        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"working"}]}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"done"}}),
-    ]);
-
-    assert!(!scan.running);
-    assert!(scan.active_turn_id.is_none());
-}
-
-#[test]
-fn scan_rollout_event_msg_turn_aborted_clears_task_started_running() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-abort"}}),
-        json!({"type":"turn_started","turn_id":"turn-abort"}),
-        json!({"type":"response_item","turn_id":"turn-abort","payload":{"type":"function_call","name":"exec_command","call_id":"call-abort","arguments":{"cmd":"sleep 10"}}}),
-        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<turn_aborted>"}]}}),
-        json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-abort","reason":"interrupted"}}),
-    ]);
-
-    assert!(!scan.running);
-    assert!(scan.active_turn_id.is_none());
-}
-
-#[test]
-fn scan_rollout_slash_turn_aborted_clears_running() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-abort"}}),
-        json!({"type":"turn_started","turn_id":"turn-abort"}),
-        json!({"type":"turn/aborted","turn_id":"turn-abort","reason":"interrupted"}),
-    ]);
-
-    assert!(!scan.running);
-    assert!(scan.active_turn_id.is_none());
-}
-
-#[test]
-fn scan_rollout_running_when_tool_call_has_no_output_without_turn_started() {
-    let scan = scan_fixture(&[
-        json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"function_call","name":"exec_command","call_id":"call-live","arguments":{"cmd":"sleep 10"}}}),
-    ]);
-
-    assert!(scan.running);
-    assert_eq!(scan.active_turn_id.as_deref(), Some("turn-live"));
-}
-
-#[test]
-fn scan_rollout_task_complete_clears_wait_agent_pending_tool_for_same_turn() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-main"}}),
-        json!({"type":"response_item","turn_id":"turn-main","payload":{"type":"function_call","name":"wait_agent","call_id":"wait-agent-1","arguments":{"targets":["agent-1"]}}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-main","last_agent_message":"主线程完成。"}}),
-    ]);
-
-    assert!(!scan.running);
-    assert_eq!(scan.active_turn_id, None);
-    assert!(!scan.recoverable);
-}
-
-#[test]
-fn scan_rollout_latest_task_complete_retires_prior_pending_tools() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old-a"}}),
-        json!({"type":"response_item","turn_id":"turn-old-a","payload":{"type":"function_call","name":"wait","call_id":"wait-old-a","arguments":{"cell_id":"cell-old-a"}}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old-b"}}),
-        json!({"type":"response_item","turn_id":"turn-old-b","payload":{"type":"function_call","name":"exec_command","call_id":"exec-old-b","arguments":{"cmd":"sleep 10"}}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-latest"}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-latest","last_agent_message":"最新 turn 已完成。"}}),
-    ]);
-
-    assert!(!scan.running);
-    assert_eq!(scan.active_turn_id, None);
-    assert!(!scan.recoverable);
-}
-
-#[test]
-fn scan_rollout_latest_turn_completed_retires_prior_pending_tools() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
-        json!({"type":"response_item","turn_id":"turn-old","payload":{"type":"function_call","name":"wait","call_id":"wait-old","arguments":{"cell_id":"cell-old"}}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-latest"}}),
-        json!({"type":"turn_completed","turn_id":"turn-latest"}),
-    ]);
-
-    assert!(!scan.running);
-    assert_eq!(scan.active_turn_id, None);
-}
-
-#[test]
-fn scan_rollout_latest_turn_aborted_retires_prior_pending_tools() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
-        json!({"type":"response_item","turn_id":"turn-old","payload":{"type":"function_call","name":"wait","call_id":"wait-old","arguments":{"cell_id":"cell-old"}}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-latest"}}),
-        json!({"type":"turn_aborted","turn_id":"turn-latest","reason":"interrupted"}),
-    ]);
-
-    assert!(!scan.running);
-    assert_eq!(scan.active_turn_id, None);
-}
-
-#[test]
-fn scan_rollout_unmatched_named_terminal_preserves_anonymous_pending_tool() {
-    let scan = scan_fixture(&[
-        json!({"type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"wait-anonymous","arguments":{"cell_id":"cell-anonymous"}}}),
-        json!({"type":"turn_completed","turn_id":"turn-not-active"}),
-    ]);
-
-    assert!(scan.running);
-    assert_eq!(scan.active_turn_id, None);
-}
-
-#[test]
-fn scan_rollout_anonymous_terminal_conservatively_clears_pending_tools() {
-    let scan = scan_fixture(&[
-        json!({"type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"wait-anonymous","arguments":{"cell_id":"cell-anonymous"}}}),
-        json!({"type":"turn_completed"}),
-    ]);
-
-    assert!(!scan.running);
-    assert_eq!(scan.active_turn_id, None);
-}
-
-#[test]
-fn scan_rollout_task_complete_clears_anonymous_wait_agent_pending_tool_for_same_turn() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-main"}}),
-        json!({"type":"response_item","payload":{"type":"function_call","name":"wait_agent","call_id":"wait-agent-1","arguments":{"targets":["agent-1"]}}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-main","last_agent_message":"主线程完成。"}}),
-    ]);
-
-    assert!(!scan.running);
-    assert_eq!(scan.active_turn_id, None);
-    assert!(!scan.recoverable);
-}
-
-#[test]
-fn scan_rollout_turn_completed_clears_wait_agent_pending_tool_for_same_turn() {
-    let scan = scan_fixture(&[
-        json!({"type":"turn_started","turn_id":"turn-main"}),
-        json!({"type":"response_item","turn_id":"turn-main","payload":{"type":"function_call","name":"wait_agent","call_id":"wait-agent-1","arguments":{"targets":["agent-1"]}}}),
-        json!({"type":"turn_completed","turn_id":"turn-main"}),
-    ]);
-
-    assert!(!scan.running);
-    assert_eq!(scan.active_turn_id, None);
-}
-
-#[test]
-fn scan_rollout_turn_completed_clears_anonymous_custom_tool_pending_for_same_turn() {
-    let scan = scan_fixture(&[
-        json!({"type":"turn_started","turn_id":"turn-main"}),
-        json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"custom-1","input":"*** Begin Patch"}}),
-        json!({"type":"turn_completed","turn_id":"turn-main"}),
-    ]);
-
-    assert!(!scan.running);
-    assert_eq!(scan.active_turn_id, None);
-}
-
-#[test]
-fn scan_rollout_task_complete_does_not_clear_newer_running_turn() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live"}}),
-        json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"function_call","name":"wait_agent","call_id":"wait-agent-live","arguments":{"targets":["agent-live"]}}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":"旧 turn 完成。"}}),
-    ]);
-
-    assert!(scan.running);
-    assert_eq!(scan.active_turn_id.as_deref(), Some("turn-live"));
-}
-
-#[test]
-fn scan_rollout_old_turn_completed_preserves_newer_pending_tool() {
-    let scan = scan_fixture(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
-        json!({"type":"response_item","turn_id":"turn-old","payload":{"type":"function_call","name":"wait","call_id":"wait-old","arguments":{"cell_id":"cell-old"}}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live"}}),
-        json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"function_call","name":"wait","call_id":"wait-live","arguments":{"cell_id":"cell-live"}}}),
-        json!({"type":"turn_completed","turn_id":"turn-old"}),
-    ]);
-
-    assert!(scan.running);
-    assert_eq!(scan.active_turn_id.as_deref(), Some("turn-live"));
+fn scan_rollout_tracks_the_active_turn_and_its_pending_tools() {
+    for (name, running, active_turn, events) in [
+        (
+            "running when turn started without completion",
+            true,
+            Some("turn-running"),
+            vec![
+                json!({"type":"turn_started","turn_id":"turn-running"}),
+                json!({"type":"response_item","turn_id":"turn-running","payload":{"type":"message","role":"assistant","content":[{"text":"working"}]}}),
+            ],
+        ),
+        (
+            "running when event msg task started without turn started",
+            true,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_complete"}}),
+                json!({"type":"event_msg","payload":{"type":"task_started"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"continue"}]}}),
+            ],
+        ),
+        (
+            "event msg task started uses payload turn id as active turn",
+            true,
+            Some("turn-live"),
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":"done"}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"working"}]}}),
+            ],
+        ),
+        (
+            "task complete for prior turn does not clear newer task",
+            true,
+            Some("turn-live"),
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live"}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":"done"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"still working"}]}}),
+            ],
+        ),
+        (
+            "latest task complete clears stale older task",
+            false,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-stale"}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-latest"}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-latest","last_agent_message":"done"}}),
+            ],
+        ),
+        (
+            "named task complete clears prior anonymous task started",
+            false,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started"}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live"}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-live","last_agent_message":"done"}}),
+            ],
+        ),
+        (
+            "prior named task complete preserves newer anonymous task started",
+            true,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
+                json!({"type":"event_msg","payload":{"type":"task_started"}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":"done"}}),
+            ],
+        ),
+        (
+            "turn completed for prior turn does not clear active turn",
+            true,
+            Some("turn-live"),
+            vec![
+                json!({"type":"turn_started","turn_id":"turn-live"}),
+                json!({"type":"turn_completed","turn_id":"turn-old"}),
+                json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"message","role":"assistant","content":[{"text":"still working"}]}}),
+            ],
+        ),
+        (
+            "live task stays running after completed tools",
+            true,
+            Some("turn-live"),
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":null}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live","model_context_window":258400}}),
+                json!({"type":"turn_context","payload":{"turn_id":"turn-live","cwd":"/home/ubuntu/codex-workspace","model":"gpt-5.5"}}),
+                json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"custom_tool_call","status":"completed","call_id":"call-edit","name":"apply_patch","input":"*** Begin Patch"}}),
+                json!({"type":"event_msg","payload":{"type":"patch_apply_end","turn_id":"turn-live","call_id":"call-edit","success":true}}),
+                json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"custom_tool_call_output","call_id":"call-edit","output":"Success"}}),
+                json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"function_call","name":"exec_command","call_id":"call-test","arguments":{"cmd":"python3 -m unittest"}}}),
+                json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"function_call_output","call_id":"call-test","output":"OK"}}),
+                json!({"type":"event_msg","payload":{"type":"agent_message","message":"继续处理中","phase":"commentary"}}),
+            ],
+        ),
+        (
+            "later active turn suppresses old null completion recoverable",
+            true,
+            Some("turn-live"),
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","status":"interrupted","last_agent_message":null}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live"}}),
+                json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"function_call","name":"exec_command","call_id":"call-live","arguments":{"cmd":"cargo test"}}}),
+            ],
+        ),
+        (
+            "anonymous task complete does not clear explicit active turn",
+            true,
+            Some("turn-live"),
+            vec![
+                json!({"type":"turn_started","turn_id":"turn-live"}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"old done"}}),
+                json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"message","role":"assistant","content":[{"text":"still working"}]}}),
+            ],
+        ),
+        (
+            "nested event msg payload paths provide task turn id",
+            true,
+            Some("turn-live"),
+            vec![
+                json!({"type":"event_msg","payload":{"event":{"type":"task_started","turnId":"turn-live"}}}),
+                json!({"type":"event_msg","payload":{"event_type":"token_count","payload":{"turn_id":"turn-live"}}}),
+            ],
+        ),
+        (
+            "later successful task complete clears stale recoverable",
+            false,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":null}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-latest"}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-latest","last_agent_message":"done"}}),
+            ],
+        ),
+        (
+            "event msg task complete clears task started running",
+            false,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"working"}]}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"done"}}),
+            ],
+        ),
+        (
+            "event msg turn aborted clears task started running",
+            false,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-abort"}}),
+                json!({"type":"turn_started","turn_id":"turn-abort"}),
+                json!({"type":"response_item","turn_id":"turn-abort","payload":{"type":"function_call","name":"exec_command","call_id":"call-abort","arguments":{"cmd":"sleep 10"}}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<turn_aborted>"}]}}),
+                json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-abort","reason":"interrupted"}}),
+            ],
+        ),
+        (
+            "slash turn aborted clears running",
+            false,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-abort"}}),
+                json!({"type":"turn_started","turn_id":"turn-abort"}),
+                json!({"type":"turn/aborted","turn_id":"turn-abort","reason":"interrupted"}),
+            ],
+        ),
+        (
+            "running when tool call has no output without turn started",
+            true,
+            Some("turn-live"),
+            vec![
+                json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"function_call","name":"exec_command","call_id":"call-live","arguments":{"cmd":"sleep 10"}}}),
+            ],
+        ),
+        (
+            "task complete clears wait agent pending tool for same turn",
+            false,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-main"}}),
+                json!({"type":"response_item","turn_id":"turn-main","payload":{"type":"function_call","name":"wait_agent","call_id":"wait-agent-1","arguments":{"targets":["agent-1"]}}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-main","last_agent_message":"主线程完成。"}}),
+            ],
+        ),
+        (
+            "latest task complete retires prior pending tools",
+            false,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old-a"}}),
+                json!({"type":"response_item","turn_id":"turn-old-a","payload":{"type":"function_call","name":"wait","call_id":"wait-old-a","arguments":{"cell_id":"cell-old-a"}}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old-b"}}),
+                json!({"type":"response_item","turn_id":"turn-old-b","payload":{"type":"function_call","name":"exec_command","call_id":"exec-old-b","arguments":{"cmd":"sleep 10"}}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-latest"}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-latest","last_agent_message":"最新 turn 已完成。"}}),
+            ],
+        ),
+        (
+            "latest turn completed retires prior pending tools",
+            false,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
+                json!({"type":"response_item","turn_id":"turn-old","payload":{"type":"function_call","name":"wait","call_id":"wait-old","arguments":{"cell_id":"cell-old"}}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-latest"}}),
+                json!({"type":"turn_completed","turn_id":"turn-latest"}),
+            ],
+        ),
+        (
+            "latest turn aborted retires prior pending tools",
+            false,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
+                json!({"type":"response_item","turn_id":"turn-old","payload":{"type":"function_call","name":"wait","call_id":"wait-old","arguments":{"cell_id":"cell-old"}}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-latest"}}),
+                json!({"type":"turn_aborted","turn_id":"turn-latest","reason":"interrupted"}),
+            ],
+        ),
+        (
+            "unmatched named terminal preserves anonymous pending tool",
+            true,
+            None,
+            vec![
+                json!({"type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"wait-anonymous","arguments":{"cell_id":"cell-anonymous"}}}),
+                json!({"type":"turn_completed","turn_id":"turn-not-active"}),
+            ],
+        ),
+        (
+            "anonymous terminal conservatively clears pending tools",
+            false,
+            None,
+            vec![
+                json!({"type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"wait-anonymous","arguments":{"cell_id":"cell-anonymous"}}}),
+                json!({"type":"turn_completed"}),
+            ],
+        ),
+        (
+            "task complete clears anonymous wait agent pending tool for same turn",
+            false,
+            None,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-main"}}),
+                json!({"type":"response_item","payload":{"type":"function_call","name":"wait_agent","call_id":"wait-agent-1","arguments":{"targets":["agent-1"]}}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-main","last_agent_message":"主线程完成。"}}),
+            ],
+        ),
+        (
+            "turn completed clears wait agent pending tool for same turn",
+            false,
+            None,
+            vec![
+                json!({"type":"turn_started","turn_id":"turn-main"}),
+                json!({"type":"response_item","turn_id":"turn-main","payload":{"type":"function_call","name":"wait_agent","call_id":"wait-agent-1","arguments":{"targets":["agent-1"]}}}),
+                json!({"type":"turn_completed","turn_id":"turn-main"}),
+            ],
+        ),
+        (
+            "turn completed clears anonymous custom tool pending for same turn",
+            false,
+            None,
+            vec![
+                json!({"type":"turn_started","turn_id":"turn-main"}),
+                json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"custom-1","input":"*** Begin Patch"}}),
+                json!({"type":"turn_completed","turn_id":"turn-main"}),
+            ],
+        ),
+        (
+            "task complete does not clear newer running turn",
+            true,
+            Some("turn-live"),
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live"}}),
+                json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"function_call","name":"wait_agent","call_id":"wait-agent-live","arguments":{"targets":["agent-live"]}}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":"旧 turn 完成。"}}),
+            ],
+        ),
+        (
+            "old turn completed preserves newer pending tool",
+            true,
+            Some("turn-live"),
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-old"}}),
+                json!({"type":"response_item","turn_id":"turn-old","payload":{"type":"function_call","name":"wait","call_id":"wait-old","arguments":{"cell_id":"cell-old"}}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-live"}}),
+                json!({"type":"response_item","turn_id":"turn-live","payload":{"type":"function_call","name":"wait","call_id":"wait-live","arguments":{"cell_id":"cell-live"}}}),
+                json!({"type":"turn_completed","turn_id":"turn-old"}),
+            ],
+        ),
+        (
+            "completed tool call without turn started is recent",
+            false,
+            None,
+            vec![
+                json!({"type":"response_item","turn_id":"turn-done","payload":{"type":"function_call","name":"exec_command","call_id":"call-done","arguments":{"cmd":"pwd"}}}),
+                json!({"type":"response_item","turn_id":"turn-done","payload":{"type":"function_call_output","call_id":"call-done","output":"/tmp"}}),
+            ],
+        ),
+    ] {
+        let scan = scan_fixture(&events);
+        assert_eq!(scan.running, running, "{name}");
+        assert_eq!(scan.active_turn_id.as_deref(), active_turn, "{name}");
+        assert!(!scan.recoverable, "{name}");
+    }
 }
 
 #[test]
@@ -3365,17 +3036,6 @@ fn scan_rollout_request_user_input_still_reply_needed_until_cleared() {
     assert!(!cleared.reply_needed);
     assert!(cleared.pending_elicitation.is_none());
     assert!(!cleared.running);
-}
-
-#[test]
-fn scan_rollout_completed_tool_call_without_turn_started_is_recent() {
-    let scan = scan_fixture(&[
-        json!({"type":"response_item","turn_id":"turn-done","payload":{"type":"function_call","name":"exec_command","call_id":"call-done","arguments":{"cmd":"pwd"}}}),
-        json!({"type":"response_item","turn_id":"turn-done","payload":{"type":"function_call_output","call_id":"call-done","output":"/tmp"}}),
-    ]);
-
-    assert!(!scan.running);
-    assert!(scan.active_turn_id.is_none());
 }
 
 #[tokio::test]
@@ -3443,7 +3103,7 @@ fn scan_fixture(events: &[serde_json::Value]) -> super::RolloutScan {
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(&path, text).unwrap();
-    let scan = scan_rollout(&path, 80).unwrap();
+    let scan = scan_rollout(&path).unwrap();
     let _ = fs::remove_file(path);
     scan
 }
@@ -3910,10 +3570,10 @@ fn compressed_rollout_supports_questions_completion_feedback_and_header_fallback
     );
 
     // 3. Completion selection on .jsonl.zst
-    let sel = super::rollout_completion_last_agent_message_selection(&zst_path, Some("turn-q"))
+    let sel = super::rollout_hook_stop_message_selection(&zst_path, Some("turn-q"))
         .unwrap()
         .unwrap();
-    assert_eq!(sel.strategy, "unresolved_async_question");
+    assert_eq!(sel.source, "request_user_input");
 
     // 4. Plain-feedback turn on .jsonl.zst (no interactive tools in turn-fb)
     let fb_lines = [
@@ -4097,163 +3757,17 @@ fn writer_lock_and_codex_worker_classification_handle_truncated_comm_and_managed
 }
 
 #[test]
-fn full_detail_legacy_messages_and_tail_forward_cursor_stay_snapshot_consistent_without_panic() {
-    let home = std::env::temp_dir().join(format!(
-        "agenthub-codex-snapshot-consistency-{}",
-        uuid::Uuid::new_v4()
-    ));
-    let id = "44444444-4444-4444-8444-444444444444";
-    let sessions_dir = home.join("sessions");
-    fs::create_dir_all(&sessions_dir).unwrap();
-    let rollout = sessions_dir.join(format!("rollout-2026-11-28T00-00-00-{id}.jsonl"));
-    let initial_lines = [
-        format!(
-            r#"{{"timestamp":"2026-11-28T00:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/workspace/example.invalid","source":"cli"}}}}"#
-        ),
-        r#"{"timestamp":"2026-11-28T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user","id":"u-1","content":[{"type":"input_text","text":"First prompt"}]}}"#.to_owned(),
-        r#"{"timestamp":"2026-11-28T00:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","id":"a-1","content":[{"type":"output_text","text":"First answer"}]}}"#.to_owned(),
-    ];
-    fs::write(&rollout, initial_lines.join("\n") + "\n").unwrap();
-
-    let summary = super::ThreadSummary {
-        activity_updated_at: None,
-        storage_size: None,
-        id: id.to_owned(),
-        title: "Snapshot Consistency".to_owned(),
-        status: ThreadStatus::Recent,
-        updated_at: Some("2026-11-28T00:00:02Z".to_owned()),
-        archived_at: None,
-        message_count: 2,
-        latest_message: Some("First answer".to_owned()),
-        cwd: Some("/workspace/example.invalid".to_owned()),
-        workspace_root: None,
-        model: None,
-        rollout_path: Some(rollout.clone()),
-        active_turn_id: None,
-        active_job_id: None,
-        pending_elicitation: None,
-        last_event_kind: None,
-    };
-
-    // (a) Concurrent append right before `messages` is loaded on `limit: None` must obey snapshot end offset.
-    super::rollout_events::set_test_before_legacy_messages_hook(|path| {
-        use std::io::Write;
-        let mut f = fs::OpenOptions::new().append(true).open(path).unwrap();
-        writeln!(
-            f,
-            r#"{{"timestamp":"2026-11-28T00:00:03Z","type":"response_item","payload":{{"type":"message","role":"user","id":"u-2","content":[{{"type":"input_text","text":"Appended mid-read"}}]}}}}"#
-        )
-        .unwrap();
-    });
-    let detail_during_append =
-        super::thread_detail_page_from_summary(summary.clone(), false, None, None, None).unwrap();
-    assert_eq!(detail_during_append.blocks.len(), 2);
-    assert_eq!(
-        detail_during_append.messages.len(),
-        2,
-        "legacy messages must stop at DetailState snapshot offset without including concurrent append"
-    );
-
-    // Subsequent read sees all 3 messages and 3 blocks together.
-    let detail_after_append =
-        super::thread_detail_page_from_summary(summary.clone(), false, None, None, None).unwrap();
-    assert_eq!(detail_after_append.blocks.len(), 3);
-    assert_eq!(detail_after_append.messages.len(), 3);
-
-    // (b) Forward cursor `n:<last_block_id>` must return empty tail page without panicking.
-    let last_block_id = detail_after_append.blocks.last().unwrap().id.clone();
-    let tail_page = super::thread_detail_page_from_summary(
-        summary.clone(),
-        false,
-        Some(50),
-        Some(&format!("n:{last_block_id}")),
-        None,
-    )
-    .unwrap();
-    assert!(tail_page.blocks.is_empty());
-    assert!(!tail_page.has_more_blocks);
-    assert_eq!(tail_page.before_cursor, None);
-    assert_eq!(tail_page.after_cursor, None);
-
-    // (c) Concurrent atomic replacement right before `messages` load retries from the new inode cleanly.
-    let id_copy = id.to_owned();
-    super::rollout_events::set_test_before_legacy_messages_hook(move |path| {
-        let tmp = path.with_extension("replaced.tmp");
-        let replaced_lines = [
-            format!(
-                r#"{{"timestamp":"2026-11-28T00:01:00Z","type":"session_meta","payload":{{"id":"{id_copy}","cwd":"/workspace/example.invalid","source":"cli"}}}}"#
-            ),
-            r#"{"timestamp":"2026-11-28T00:01:01Z","type":"response_item","payload":{"type":"message","role":"user","id":"u-replaced","content":[{"type":"input_text","text":"Replaced file prompt"}]}}"#.to_owned(),
-        ];
-        fs::write(&tmp, replaced_lines.join("\n") + "\n").unwrap();
-        fs::rename(&tmp, path).unwrap();
-    });
-    let detail_after_replace =
-        super::thread_detail_page_from_summary(summary, false, None, None, None).unwrap();
-    assert_eq!(detail_after_replace.blocks.len(), 1);
-    assert_eq!(detail_after_replace.messages.len(), 1);
-    assert_eq!(
-        detail_after_replace.messages[0].text,
-        "Replaced file prompt"
-    );
-
-    // (d) Compressed `.jsonl.zst` atomic replacement mid-read retries cleanly without mixing snapshots.
-    let zst_id = "55555555-5555-4555-8555-555555555555";
-    let zst_rollout = sessions_dir.join(format!("rollout-2026-11-28T00-02-00-{zst_id}.jsonl.zst"));
-    let write_zst = |dest: &Path, lines: &[String]| {
-        let payload = lines.join("\n") + "\n";
-        let encoded = zstd::stream::encode_all(payload.as_bytes(), 1).unwrap();
-        fs::write(dest, encoded).unwrap();
-    };
-    write_zst(
-        &zst_rollout,
-        &[
-            format!(
-                r#"{{"timestamp":"2026-11-28T00:02:00Z","type":"session_meta","payload":{{"id":"{zst_id}","cwd":"/workspace/example.invalid","source":"cli"}}}}"#
-            ),
-            r#"{"timestamp":"2026-11-28T00:02:01Z","type":"response_item","payload":{"type":"message","role":"user","id":"z-u1","content":[{"type":"input_text","text":"Initial zst prompt"}]}}"#.to_owned(),
-            r#"{"timestamp":"2026-11-28T00:02:02Z","type":"response_item","payload":{"type":"message","role":"assistant","id":"z-a1","content":[{"type":"output_text","text":"Initial zst reply"}]}}"#.to_owned(),
-        ],
-    );
-    let zst_summary = super::ThreadSummary {
-        activity_updated_at: None,
-        storage_size: None,
-        id: zst_id.to_owned(),
-        title: "Compressed Snapshot Consistency".to_owned(),
-        status: ThreadStatus::Recent,
-        updated_at: Some("2026-11-28T00:02:02Z".to_owned()),
-        archived_at: None,
-        message_count: 2,
-        latest_message: Some("Initial zst reply".to_owned()),
-        cwd: Some("/workspace/example.invalid".to_owned()),
-        workspace_root: None,
-        model: None,
-        rollout_path: Some(zst_rollout.clone()),
-        active_turn_id: None,
-        active_job_id: None,
-        pending_elicitation: None,
-        last_event_kind: None,
-    };
-    super::rollout_events::set_test_before_legacy_messages_hook(move |path| {
-        let tmp = path.with_extension("zst.tmp");
-        let replaced = [
-            format!(
-                r#"{{"timestamp":"2026-11-28T00:03:00Z","type":"session_meta","payload":{{"id":"{zst_id}","cwd":"/workspace/example.invalid","source":"cli"}}}}"#
-            ),
-            r#"{"timestamp":"2026-11-28T00:03:01Z","type":"response_item","payload":{"type":"message","role":"user","id":"z-u2","content":[{"type":"input_text","text":"Replaced zst prompt"}]}}"#.to_owned(),
-        ];
-        let payload = replaced.join("\n") + "\n";
-        let encoded = zstd::stream::encode_all(payload.as_bytes(), 1).unwrap();
-        fs::write(&tmp, encoded).unwrap();
-        fs::rename(&tmp, path).unwrap();
-    });
-    let zst_detail =
-        super::thread_detail_page_from_summary(zst_summary, false, None, None, None).unwrap();
-    assert_eq!(zst_detail.blocks.len(), 1);
-    assert_eq!(zst_detail.messages.len(), 1);
-    assert_eq!(zst_detail.messages[0].text, "Replaced zst prompt");
-
-    let _ = fs::remove_dir_all(home);
+fn a_forward_cursor_at_the_last_block_returns_an_empty_page() {
+    let fixture = ThreadDetailPageFixture::new(&[
+        json!({"type":"response_item","payload":{"type":"message","role":"user","id":"u-1","content":[{"type":"input_text","text":"First prompt"}]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","id":"a-1","content":[{"type":"output_text","text":"First answer"}]}}),
+    ]);
+    let last = fixture.read(false, None, None).blocks.pop().unwrap().id;
+    let tail = fixture.read(false, Some(50), Some(&format!("n:{last}")));
+    assert!(tail.blocks.is_empty());
+    assert!(!tail.has_more_blocks);
+    assert_eq!(tail.before_cursor, None);
+    assert_eq!(tail.after_cursor, None);
 }
 
 #[cfg(unix)]

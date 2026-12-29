@@ -1551,7 +1551,7 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Codex via notify_completion_context + record_probe_event_with_bark
+        // 1. Codex via hook_stop_event_input + record_probe_event_with_bark
         let (codex_config, _codex_identity) =
             crate::notification_accuracy_tests::test_notification_config(&[
                 "codex-self-test-thread",
@@ -1572,7 +1572,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let codex_input = crate::notify_completion_context(
+        let codex_input = crate::hook_stop_event_input(
             &codex_config,
             Some(&serde_json::json!({
                 "thread_id": "codex-self-test-thread",
@@ -1581,6 +1581,7 @@ mod tests {
             })),
             None,
             None,
+            "hook-stop",
         )
         .unwrap();
         let codex_event = crate::build_probe_event(&codex_config, codex_input);
