@@ -1,23 +1,5 @@
 use super::*;
 
-fn fixture_paths(root: &std::path::Path) -> UnifiedCleanupPaths {
-    UnifiedCleanupPaths {
-        codex: CodexPaths::new(root.join("codex")),
-        antigravity: crate::antigravity::sessions::AntigravityPaths::offline(root.join("ag")),
-        dsh: crate::dsh::DshPaths {
-            home: root.join("dsh"),
-        },
-        claude: crate::claude::ClaudePaths {
-            config: root.join("claude"),
-            projects: root.join("claude/projects"),
-        },
-        grok: crate::grok::GrokPaths {
-            home: root.join("grok"),
-        },
-        pi: crate::pi::PiPaths::at(root.join("pi")),
-    }
-}
-
 fn execute(
     paths: &UnifiedCleanupPaths,
     request: UnifiedCleanupExecuteRequest,
@@ -32,7 +14,7 @@ fn unified_cleanup_recomputes_targets_preserves_non_empty_and_continues_after_fa
         std::env::temp_dir().join(format!("agenthub-unified-cleanup-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&tmp).unwrap();
 
-    let paths = fixture_paths(&tmp);
+    let paths = UnifiedCleanupPaths::isolated(&tmp);
     let (claude, grok) = (&paths.claude, &paths.grok);
     for directory in [
         paths.codex.home.clone(),
@@ -372,7 +354,7 @@ fn grok_cleanup_reports_unknown_ownership_as_failure() {
         "agenthub-cleanup-ownership-{}",
         uuid::Uuid::new_v4()
     ));
-    let paths = fixture_paths(&root);
+    let paths = UnifiedCleanupPaths::isolated(&root);
     let grok = &paths.grok;
     let id = "11111111-1111-4111-8111-111111111111";
     let session = grok.sessions().join("fixture").join(id);
@@ -467,7 +449,7 @@ fn linux_unified_cleanup_supports_archived_antigravity_cli_sessions() {
 
     let paths = UnifiedCleanupPaths {
         antigravity: ag,
-        ..fixture_paths(&tmp)
+        ..UnifiedCleanupPaths::isolated(&tmp)
     };
     let plan = dry_run_unified_with_capability(&paths, &Default::default()).unwrap();
     let ag_scope = plan
@@ -591,7 +573,7 @@ fn antigravity_unified_cleanup_includes_verified_orphan_subagents_and_skips_lock
     .unwrap();
     drop(conn);
 
-    let paths = fixture_paths(&tmp);
+    let paths = UnifiedCleanupPaths::isolated(&tmp);
     let plan = dry_run_unified_with_capability(&paths, &Default::default()).unwrap();
     let ag_scope = plan
         .scopes
@@ -650,7 +632,7 @@ fn antigravity_unified_cleanup_includes_verified_orphan_subagents_and_skips_lock
 fn pi_empty_cleanup_deletes_only_previewed_unoccupied_empty_sessions() {
     use std::fs;
     let tmp = std::env::temp_dir().join(format!("agenthub-pi-cleanup-{}", uuid::Uuid::new_v4()));
-    let paths = fixture_paths(&tmp);
+    let paths = UnifiedCleanupPaths::isolated(&tmp);
     let cwd = "/Users/example/project";
     let empty_key = "--Users-example-project--/empty.jsonl";
     let talked_key = "--Users-example-project--/talked.jsonl";

@@ -13,9 +13,9 @@ use std::{
 };
 
 use super::{
-    directory, ensure_no_running_dsh_process, file_stamp, leaf_first, read_bounded, registry,
-    regular_file, remove_cache, remove_references, remove_session, save_registry, standard_layout,
-    valid_id, DshPaths, HEADER_LIMIT, RESUME_PINS,
+    directory, ensure_no_running_dsh_process, file_stamp, leaf_first, once_a_second, read_bounded,
+    registry, regular_file, remove_cache, remove_references, remove_session, save_registry,
+    standard_layout, valid_id, DshPaths, BATCH_TTL, HEADER_LIMIT, RESUME_PINS,
 };
 use crate::{
     provider_sessions::{
@@ -498,10 +498,7 @@ fn try_read_projcache(paths: &DshPaths, session: &DiscoveredSession) -> Option<F
         cwd,
         updated_at_ms,
         message_count,
-        open_turn: false,
-        last_turn_failed: false,
-        waiting_approval: false,
-        waiting_question: false,
+        ..Default::default()
     })
 }
 
@@ -689,22 +686,11 @@ fn build_summary(
     archived_set: &BTreeSet<String>,
 ) -> ProviderSessionSummary {
     let locked = probe_session_locked_readonly(&session.dir).unwrap_or(false);
-    let folded: std::sync::Arc<FoldedMetadata> = if locked {
-        fold_log_metadata(session).unwrap_or_default()
-    } else if let Some(mut proj) = try_read_projcache(paths, session) {
-        if let Ok(log_folded) = fold_log_metadata(session) {
-            proj.waiting_question = log_folded.waiting_question;
-            proj.last_turn_failed = log_folded.last_turn_failed;
-            if let (Some(log_ts), Some(proj_ts)) = (log_folded.updated_at_ms, proj.updated_at_ms) {
-                proj.updated_at_ms = Some(proj_ts.max(log_ts));
-            } else if proj.updated_at_ms.is_none() {
-                proj.updated_at_ms = log_folded.updated_at_ms;
-            }
-        }
-        std::sync::Arc::new(proj)
-    } else {
-        fold_log_metadata(session).unwrap_or_default()
-    };
+    let folded = fold_log_metadata(session).unwrap_or_else(|_| {
+        // DSH's own projection still names a session whose log is too long
+        // or too damaged to read.
+        std::sync::Arc::new(try_read_projcache(paths, session).unwrap_or_default())
+    });
     let archived = archived_set.contains(&session.id);
     let running = !archived && locked && folded.open_turn;
     let title = folded
@@ -1703,17 +1689,6 @@ fn collect_owned_paths_for_ids(
     target_paths
 }
 
-pub fn preview_batch_item(
-    paths: &DshPaths,
-    key: &str,
-    operation: SessionOperation,
-    include_descendants: bool,
-) -> Result<SessionBatchItem> {
-    preview_batch_item_checked(paths, key, operation, include_descendants, || {
-        check_host_dsh_stopped_for(paths)
-    })
-}
-
 fn record_remaining_dsh_residuals(
     paths: &DshPaths,
     all: &[DiscoveredSession],
@@ -1727,44 +1702,34 @@ fn record_remaining_dsh_residuals(
     }
 }
 
-pub fn preview_batch_item_checked(
+pub fn preview_batch(
     paths: &DshPaths,
-    key: &str,
+    keys: &[String],
+    operation: SessionOperation,
+    include_descendants: bool,
+) -> Vec<Result<SessionBatchItem>> {
+    preview_batch_checked(paths, keys, operation, include_descendants, || {
+        check_host_dsh_stopped_for(paths)
+    })
+}
+
+fn preview_batch_checked(
+    paths: &DshPaths,
+    keys: &[String],
     operation: SessionOperation,
     include_descendants: bool,
     check_stopped: impl Fn() -> Result<()>,
-) -> Result<SessionBatchItem> {
-    check_stopped()?;
-    let archived = registry(paths)?
-        .map(|index| index.archived)
-        .unwrap_or_default();
-    let root = find_root_session(paths, key)?;
-    let all = if operation == SessionOperation::Delete {
-        discover_all_sessions(paths)?
-    } else {
-        vec![root.clone()]
-    };
-    preview_from_sessions(
-        paths,
-        &root,
-        &archived,
-        &all,
-        operation,
-        include_descendants,
-    )
-}
-
-pub fn preview_delete_batch(
-    paths: &DshPaths,
-    keys: &[String],
-    include_descendants: bool,
 ) -> Vec<Result<SessionBatchItem>> {
     let context = (|| -> Result<_> {
-        check_host_dsh_stopped_for(paths)?;
+        check_stopped()?;
         let archived = registry(paths)?
             .map(|index| index.archived)
             .unwrap_or_default();
-        Ok((archived, discover_all_sessions(paths)?))
+        // Only a deletion has to know every other session.
+        let all = (operation == SessionOperation::Delete)
+            .then(|| discover_all_sessions(paths))
+            .transpose()?;
+        Ok((archived, all))
     })();
     keys.iter()
         .map(|key| {
@@ -1772,18 +1737,16 @@ pub fn preview_delete_batch(
                 .as_ref()
                 .map_err(|error| anyhow::anyhow!("{error:#}"))?;
             valid_id(key)?;
+            let Some(all) = all else {
+                let root = find_root_session(paths, key)?;
+                let all = std::slice::from_ref(&root);
+                return preview_from_sessions(paths, &root, archived, all, operation, false);
+            };
             let root = all
                 .iter()
                 .find(|session| session.id == *key && !session.is_subagent())
                 .with_context(|| format!("未找到 DeepSeek Harness 会话：{key}"))?;
-            preview_from_sessions(
-                paths,
-                root,
-                archived,
-                all,
-                SessionOperation::Delete,
-                include_descendants,
-            )
+            preview_from_sessions(paths, root, archived, all, operation, include_descendants)
         })
         .collect()
 }
@@ -1870,143 +1833,157 @@ fn preview_from_sessions(
     })
 }
 
-pub fn execute_batch_item(
-    paths: &DshPaths,
-    key: &str,
-    operation: SessionOperation,
-    descendants: &[String],
-    include_descendants: bool,
-) -> Result<SessionBatchItemResult> {
-    execute_batch_item_checked(
-        paths,
-        key,
-        operation,
-        descendants,
-        include_descendants,
-        || check_host_dsh_stopped_for(paths),
-    )
+/// Executes the items of one confirmed batch. They share a session list and a
+/// check that DSH is stopped, each at most a second old, instead of reading
+/// every session header and the process table per item. Locks, ownership of
+/// the descendants and results stay with each item.
+pub struct Batch<'a> {
+    paths: &'a DshPaths,
+    check_stopped: Box<dyn Fn() -> Result<()> + 'a>,
+    sessions: Option<(Vec<DiscoveredSession>, std::time::Instant)>,
 }
 
-pub fn execute_batch_item_checked(
-    paths: &DshPaths,
-    key: &str,
-    operation: SessionOperation,
-    descendants: &[String],
-    include_descendants: bool,
-    check_stopped: impl Fn() -> Result<()>,
-) -> Result<SessionBatchItemResult> {
-    valid_id(key)?;
-    match operation {
-        SessionOperation::Archive => {
-            set_archived_checked(paths, key, true, check_stopped)?;
-            Ok(SessionBatchItemResult {
-                session_key: key.to_owned(),
-                status: "succeeded".into(),
-                message: None,
-                deleted_ids: Vec::new(),
-                residuals: Vec::new(),
-            })
+impl<'a> Batch<'a> {
+    pub fn new(paths: &'a DshPaths) -> Self {
+        Self::with_check(paths, once_a_second(|| check_host_dsh_stopped_for(paths)))
+    }
+
+    fn with_check(paths: &'a DshPaths, check_stopped: impl Fn() -> Result<()> + 'a) -> Self {
+        Self {
+            paths,
+            check_stopped: Box::new(check_stopped),
+            sessions: None,
         }
-        SessionOperation::Restore => {
-            set_archived_checked(paths, key, false, check_stopped)?;
-            Ok(SessionBatchItemResult {
-                session_key: key.to_owned(),
-                status: "succeeded".into(),
-                message: None,
-                deleted_ids: Vec::new(),
-                residuals: Vec::new(),
-            })
+    }
+
+    pub fn execute(
+        &mut self,
+        key: &str,
+        operation: SessionOperation,
+        descendants: &[String],
+        include_descendants: bool,
+    ) -> Result<SessionBatchItemResult> {
+        valid_id(key)?;
+        if operation == SessionOperation::Delete {
+            return self.delete(key, descendants, include_descendants);
         }
-        SessionOperation::Delete => {
-            check_stopped()?;
-            let index = registry(paths)?;
-            let all = discover_all_sessions(paths)?;
+        let archive = operation == SessionOperation::Archive;
+        set_archived_checked(self.paths, key, archive, &self.check_stopped)?;
+        Ok(SessionBatchItemResult {
+            session_key: key.to_owned(),
+            status: "succeeded".into(),
+            message: None,
+            deleted_ids: Vec::new(),
+            residuals: Vec::new(),
+        })
+    }
+
+    fn delete(
+        &mut self,
+        key: &str,
+        descendants: &[String],
+        include_descendants: bool,
+    ) -> Result<SessionBatchItemResult> {
+        let paths = self.paths;
+        (self.check_stopped)()?;
+        let index = registry(paths)?;
+        // A session the shared list does not know yet gets one fresh look.
+        let known = self.sessions.as_ref().is_some_and(|(all, at)| {
+            at.elapsed() < BATCH_TTL && all.iter().any(|session| session.id == key)
+        });
+        if !known {
+            self.sessions = None;
+        }
+        let (all, _) = match &mut self.sessions {
+            Some(shared) => shared,
+            none => none.insert((discover_all_sessions(paths)?, std::time::Instant::now())),
+        };
+        all.iter()
+            .find(|s| s.id == key && !s.is_subagent())
+            .with_context(|| format!("未找到 DeepSeek Harness 会话：{key}"))?;
+        let verified_descendants = find_subagent_descendants(all, key);
+        let verified_set: BTreeSet<&str> =
+            verified_descendants.iter().map(String::as_str).collect();
+        for child in descendants {
+            valid_id(child)?;
+            ensure!(
+                include_descendants && verified_set.contains(child.as_str()),
+                "子会话 {child} 不属于当前主会话，拒绝删除"
+            );
+        }
+        let mut ordered_ids = descendants.to_vec();
+        leaf_first(&mut ordered_ids, |id| {
             all.iter()
-                .find(|s| s.id == key && !s.is_subagent())
-                .with_context(|| format!("未找到 DeepSeek Harness 会话：{key}"))?;
-            let verified_descendants = find_subagent_descendants(&all, key);
-            let verified_set: BTreeSet<&str> =
-                verified_descendants.iter().map(String::as_str).collect();
-            for child in descendants {
-                valid_id(child)?;
-                ensure!(
-                    include_descendants && verified_set.contains(child.as_str()),
-                    "子会话 {child} 不属于当前主会话，拒绝删除"
-                );
-            }
-            let mut ordered_ids = descendants.to_vec();
-            leaf_first(&mut ordered_ids, |id| {
-                all.iter()
-                    .find(|s| s.id == id)
-                    .and_then(|s| s.parent_subagent_of.as_deref())
-            });
-            ordered_ids.dedup();
-            ordered_ids.push(key.to_owned());
+                .find(|s| s.id == id)
+                .and_then(|s| s.parent_subagent_of.as_deref())
+        });
+        ordered_ids.dedup();
+        ordered_ids.push(key.to_owned());
 
-            let mut leases = Vec::new();
-            for id in &ordered_ids {
-                for s in all.iter().filter(|s| &s.id == id) {
-                    let Some(lease) = try_acquire_session_lease(&s.dir)? else {
-                        bail!("会话或子会话正在 DeepSeek Harness 中运行，请先退出后再删除");
-                    };
-                    leases.push(lease);
-                }
+        let mut leases = Vec::new();
+        for id in &ordered_ids {
+            for s in all.iter().filter(|s| &s.id == id) {
+                let Some(lease) = try_acquire_session_lease(&s.dir)? else {
+                    bail!("会话或子会话正在 DeepSeek Harness 中运行，请先退出后再删除");
+                };
+                leases.push(lease);
             }
-
-            let mut outcome = Outcome::default();
-            let mut deleted_ids = Vec::new();
-            let mut parent_project_dirs = BTreeSet::new();
-            for (idx, id) in ordered_ids.iter().enumerate() {
-                let directories = all.iter().filter(|s| &s.id == id).map(|s| s.dir.as_path());
-                parent_project_dirs.extend(
-                    directories
-                        .clone()
-                        .filter_map(Path::parent)
-                        .map(Path::to_path_buf),
-                );
-                if !remove_session(paths, id, directories, &mut outcome) {
-                    record_remaining_dsh_residuals(paths, &all, &ordered_ids[idx..], &mut outcome);
-                    break;
-                }
-                deleted_ids.push(id.clone());
-            }
-            drop(leases);
-
-            for pdir in parent_project_dirs {
-                if pdir.is_dir()
-                    && fs::read_dir(&pdir)
-                        .ok()
-                        .is_some_and(|mut it| it.next().is_none())
-                {
-                    let _ = fs::remove_dir(&pdir);
-                }
-            }
-
-            if !deleted_ids.is_empty() {
-                if let Some(reg) = index {
-                    let deleted_set: BTreeSet<String> = deleted_ids.iter().cloned().collect();
-                    let mut value = reg.value.clone();
-                    remove_references(&mut value, &deleted_set);
-                    if let Err(err) = save_registry(&reg, &value, &check_stopped) {
-                        outcome.residuals.push(format!("工作区索引：{err}"));
-                    }
-                }
-            }
-            outcome.finish();
-            Ok(SessionBatchItemResult {
-                session_key: key.to_owned(),
-                status: if outcome.residuals.is_empty() {
-                    "succeeded"
-                } else {
-                    "failed"
-                }
-                .into(),
-                message: (!outcome.residuals.is_empty())
-                    .then(|| "部分 DSH 会话未完成删除，已停止后续删除".into()),
-                deleted_ids,
-                residuals: outcome.residuals,
-            })
         }
+
+        let mut outcome = Outcome::default();
+        let mut deleted_ids = Vec::new();
+        let mut parent_project_dirs = BTreeSet::new();
+        for (idx, id) in ordered_ids.iter().enumerate() {
+            let directories = all.iter().filter(|s| &s.id == id).map(|s| s.dir.as_path());
+            parent_project_dirs.extend(
+                directories
+                    .clone()
+                    .filter_map(Path::parent)
+                    .map(Path::to_path_buf),
+            );
+            if !remove_session(paths, id, directories, &mut outcome) {
+                record_remaining_dsh_residuals(paths, all, &ordered_ids[idx..], &mut outcome);
+                break;
+            }
+            deleted_ids.push(id.clone());
+        }
+        drop(leases);
+
+        for pdir in parent_project_dirs {
+            if pdir.is_dir()
+                && fs::read_dir(&pdir)
+                    .ok()
+                    .is_some_and(|mut it| it.next().is_none())
+            {
+                let _ = fs::remove_dir(&pdir);
+            }
+        }
+
+        if !deleted_ids.is_empty() {
+            if let Some(reg) = index {
+                let deleted_set: BTreeSet<String> = deleted_ids.iter().cloned().collect();
+                let mut value = reg.value.clone();
+                remove_references(&mut value, &deleted_set);
+                if let Err(err) = save_registry(&reg, &value, &self.check_stopped) {
+                    outcome.residuals.push(format!("工作区索引：{err}"));
+                }
+            }
+        }
+        outcome.finish();
+        all.retain(|session| !deleted_ids.contains(&session.id));
+        Ok(SessionBatchItemResult {
+            session_key: key.to_owned(),
+            status: if outcome.residuals.is_empty() {
+                "succeeded"
+            } else {
+                "failed"
+            }
+            .into(),
+            message: (!outcome.residuals.is_empty())
+                .then(|| "部分 DSH 会话未完成删除，已停止后续删除".into()),
+            deleted_ids,
+            residuals: outcome.residuals,
+        })
     }
 }
 
@@ -2014,8 +1991,35 @@ pub fn execute_batch_item_checked(
 mod tests {
     use super::*;
 
+    fn preview_batch_item_checked(
+        paths: &DshPaths,
+        key: &str,
+        operation: SessionOperation,
+        include_descendants: bool,
+        check_stopped: impl Fn() -> Result<()>,
+    ) -> Result<SessionBatchItem> {
+        let keys = [key.to_owned()];
+        preview_batch_checked(paths, &keys, operation, include_descendants, check_stopped).remove(0)
+    }
+
+    fn execute_batch_item_checked(
+        paths: &DshPaths,
+        key: &str,
+        operation: SessionOperation,
+        descendants: &[String],
+        include_descendants: bool,
+        check_stopped: impl Fn() -> Result<()>,
+    ) -> Result<SessionBatchItemResult> {
+        Batch::with_check(paths, check_stopped).execute(
+            key,
+            operation,
+            descendants,
+            include_descendants,
+        )
+    }
+
     #[test]
-    fn delete_batch_matches_single_previews_and_keeps_child_locks() {
+    fn delete_batch_judges_items_on_their_own_and_keeps_child_locks() {
         let home =
             std::env::temp_dir().join(format!("agenthub-dsh-batch-{}", uuid::Uuid::new_v4()));
         let paths = DshPaths { home: home.clone() };
@@ -2025,35 +2029,64 @@ mod tests {
             fs::write(dir.join("session.v4.jsonl"),format!("{}\n",json!({"type":"session","version":4,"id":id,"origin":if parent.is_some(){"subagent"}else{"user"},"parentSession":parent,"cwd":"/workspace/fixture"}))).unwrap();
         }
         let keys = vec!["root".into(), "other".into(), "missing".into()];
-        let results = preview_delete_batch(&paths, &keys, true);
-        for (key, result) in keys[..2].iter().zip(&results) {
-            assert_eq!(
-                serde_json::to_value(result.as_ref().unwrap()).unwrap(),
-                serde_json::to_value(
-                    preview_batch_item_checked(&paths, key, SessionOperation::Delete, true, || Ok(
-                        ()
-                    ))
-                    .unwrap()
-                )
-                .unwrap()
-            );
-        }
+        let preview = || preview_batch(&paths, &keys, SessionOperation::Delete, true);
+        let results = preview();
         assert_eq!(results[0].as_ref().unwrap().descendants, vec!["child"]);
-        assert!(results[2].is_err());
+        assert!(results[1].is_ok() && results[2].is_err());
         let root = find_root_session(&paths, "root").unwrap();
         assert!(!probe_session_locked_readonly(&root.dir).unwrap());
         let lock = try_acquire_session_lease(&home.join("sessions/project/child"))
             .unwrap()
             .unwrap();
-        let locked = preview_delete_batch(&paths, &keys, true);
+        let locked = preview();
         assert!(locked[0].is_err());
         assert!(locked[1].is_ok());
+
+        // One batch: an item that fails leaves the others alone, and a
+        // session created meanwhile is found as well.
+        let checks = std::cell::Cell::new(0);
+        let mut batch = Batch::with_check(
+            &paths,
+            super::once_a_second(|| {
+                checks.set(checks.get() + 1);
+                Ok(())
+            }),
+        );
+        let mut delete = |key: &str, children: &[String]| {
+            batch.execute(key, SessionOperation::Delete, children, true)
+        };
+        let children = ["child".to_owned()];
+        assert!(delete("root", &children).is_err());
+        assert_eq!(delete("other", &[]).unwrap().deleted_ids, ["other"]);
         drop(lock);
+        let late = home.join("sessions/project/late");
+        fs::create_dir_all(&late).unwrap();
+        fs::write(
+            late.join("session.v4.jsonl"),
+            "{\"type\":\"session\",\"version\":4,\"id\":\"late\"}\n",
+        )
+        .unwrap();
+        assert_eq!(delete("late", &[]).unwrap().deleted_ids, ["late"]);
+        assert_eq!(
+            delete("root", &children).unwrap().deleted_ids,
+            ["child", "root"]
+        );
+        assert!(delete("root", &children).is_err(), "already deleted");
+        drop(batch);
+        assert_eq!(checks.get(), 1);
+
+        let refused = std::cell::Cell::new(0);
+        let check = super::once_a_second(|| {
+            refused.set(refused.get() + 1);
+            bail!("running")
+        });
+        assert!(check().is_err() && check().is_err());
+        assert_eq!(refused.get(), 2, "a refusal is checked again");
         fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
-    fn projection_title_uses_first_prompt_and_keeps_the_last_preview() {
+    fn a_log_too_long_to_read_keeps_the_title_of_its_projection() {
         let home =
             std::env::temp_dir().join(format!("agenthub-dsh-outline-{}", uuid::Uuid::new_v4()));
         let paths = DshPaths { home: home.clone() };
@@ -2061,37 +2094,31 @@ mod tests {
         let cache = home.join("storages/session_projcache/sessions/session-outline.json");
         fs::create_dir_all(&dir).unwrap();
         fs::create_dir_all(cache.parent().unwrap()).unwrap();
-        let header = json!({"type":"session","version":4,"id":"session-outline","createdAt":1,"cwd":"/fixture"});
-        let log_path = dir.join("session.v4.jsonl");
+        let log = dir.join("session.v4.jsonl");
         let rows = [
-            header.clone(),
-            json!({"type":"user/message","data":{"content":[{"type":"text","text":"First prompt"}]}}),
-            json!({"type":"user/message","data":{"content":[{"type":"text","text":"Last prompt"}]}}),
+            json!({"type":"session","version":4,"id":"session-outline","createdAt":1,"cwd":"/fixture"}),
+            json!({"type":"session/title","data":{"title":"From the log"}}),
+            json!({"type":"user/message","data":{"content":[{"type":"text","text":"Prompt"}]}}),
         ];
-        fs::write(
-            &log_path,
-            rows.iter()
-                .map(|row| format!("{row}\n"))
-                .collect::<String>(),
-        )
-        .unwrap();
-        let session = DiscoveredSession {
-            id: "session-outline".into(),
-            project_key: "fixture".into(),
-            dir,
-            log_path,
-            version: 4,
-            compressed: false,
-            header,
-            parent_subagent_of: None,
-        };
-        fs::write(&cache, json!({"version":7,"record":{"identity":{"createdAt":1},"rows":{"turnOutline":{"val":[{"prompt":"First prompt"},{"prompt":"Last prompt"}]}}}}).to_string()).unwrap();
-        let projected = try_read_projcache(&paths, &session).unwrap();
-        assert_eq!(projected.first_prompt.as_deref(), Some("First prompt"));
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&log, text).unwrap();
+        fs::write(&cache, json!({"version":7,"record":{"identity":{"createdAt":1},"rows":{"title":{"val":"From the projection"},"turnOutline":{"val":[{"prompt":"First prompt"},{"prompt":"Last prompt"}]}}}}).to_string()).unwrap();
+        let summary = || session_summary(&paths, "session-outline").unwrap();
+        let read = summary();
+        assert_eq!(
+            (read.title.as_str(), read.message_count),
+            ("From the log", 1)
+        );
+
+        let file = OpenOptions::new().write(true).open(&log).unwrap();
+        file.set_len(LOG_FILE_LIMIT + 1).unwrap();
+        File::open(&cache)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
+            .unwrap();
+        let projected = summary();
+        assert_eq!(projected.title, "From the projection");
         assert_eq!(projected.last_message.as_deref(), Some("Last prompt"));
-        let raw = fold_log_metadata_uncached(&session).unwrap();
-        assert_eq!(projected.first_prompt, raw.first_prompt);
-        assert_eq!(projected.last_message, raw.last_message);
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -3330,18 +3357,16 @@ mod tests {
     }
 
     #[test]
-    fn offline_projcache_preserves_reply_needed_and_failed_turn_statuses() {
+    fn unlocked_sessions_report_reply_needed_and_failed_turns() {
         let home =
             std::env::temp_dir().join(format!("agenthub-dsh-proj-status-{}", uuid::Uuid::new_v4()));
         let paths = DshPaths { home: home.clone() };
         let proj = home.join("sessions/fixture");
-        let cache_dir = home.join("storages/session_projcache/sessions");
         let reply_id = "66666666-7777-4888-8999-000000000001";
         let fail_id = "66666666-7777-4888-8999-000000000002";
         for id in [reply_id, fail_id] {
             fs::create_dir_all(proj.join(id)).unwrap();
         }
-        fs::create_dir_all(&cache_dir).unwrap();
 
         write_zstd_frames(
             &proj.join(reply_id).join("session.v4.jsonl.zstd"),
@@ -3363,36 +3388,10 @@ mod tests {
                 json!({"type":"turn/end","seq":3,"time":23,"data":{"turn":1,"reason":{"kind":"max-tokens"}}}),
             ],
         );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        for (id, created, title) in [
-            (reply_id, 10, "待回复缓存会话"),
-            (fail_id, 20, "超限失败会话"),
-        ] {
-            fs::write(
-                cache_dir.join(format!("{id}.json")),
-                json!({
-                    "version": 7,
-                    "record": {
-                        "identity": { "createdAt": created, "cwd": "/workspace/dsh" },
-                        "rows": {
-                            "title": { "val": title },
-                            "workingDirectory": { "val": "/workspace/dsh" },
-                            "sessionListMetadata": { "val": { "lastPromptAt": 30 } },
-                            "turnOutline": { "val": [{ "prompt": "执行任务" }] }
-                        }
-                    }
-                })
-                .to_string(),
-            )
-            .unwrap();
-        }
-
         let listed = list_sessions(&paths, &ProviderListRequest::default()).unwrap();
         let reply_row = listed.iter().find(|s| s.id == reply_id).unwrap();
-        assert_eq!(reply_row.title, "待回复缓存会话");
         assert_eq!(reply_row.status, "reply_needed");
         let fail_row = listed.iter().find(|s| s.id == fail_id).unwrap();
-        assert_eq!(fail_row.title, "超限失败会话");
         assert_eq!(fail_row.status, "failed");
 
         fs::remove_dir_all(home).unwrap();

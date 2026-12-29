@@ -24,6 +24,10 @@ const HEADER_LIMIT: u64 = 1024 * 1024;
 /// Shared directory next to the project directories, not a project itself.
 const RESUME_PINS: &str = "resume-pins";
 
+/// How long an observation of sessions or processes serves the items of a
+/// batch before it is made again.
+const BATCH_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[derive(Clone, Debug)]
 pub struct DshPaths {
     pub home: PathBuf,
@@ -458,6 +462,20 @@ pub(crate) fn preview_with_bytes(
     Ok((inv.plan, sizes))
 }
 
+/// Repeats `check` only once its last success is a second old. A failure is
+/// never remembered.
+fn once_a_second(check: impl Fn() -> Result<()>) -> impl Fn() -> Result<()> {
+    let passed = std::cell::Cell::new(None::<std::time::Instant>);
+    move || {
+        if passed.get().is_some_and(|at| at.elapsed() < BATCH_TTL) {
+            return Ok(());
+        }
+        check()?;
+        passed.set(Some(std::time::Instant::now()));
+        Ok(())
+    }
+}
+
 fn dsh_command(command: &str) -> bool {
     let command = command.trim();
     let mut words = command.split_whitespace();
@@ -706,7 +724,7 @@ pub fn execute(
     paths: &DshPaths,
     request: DshArchiveDeleteRequest,
 ) -> Result<DshArchiveDeleteResult> {
-    execute_checked(paths, request, require_stopped)
+    execute_checked(paths, request, once_a_second(require_stopped))
 }
 
 fn execute_checked(

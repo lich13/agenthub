@@ -96,6 +96,26 @@ impl UnifiedCleanupPaths {
             pi: crate::pi::PiPaths::default_for_user()?,
         })
     }
+
+    /// Every provider root below `root`.
+    #[cfg(test)]
+    pub(crate) fn isolated(root: &std::path::Path) -> Self {
+        Self {
+            codex: CodexPaths::new(root.join("codex")),
+            antigravity: crate::antigravity::sessions::AntigravityPaths::offline(root.join("ag")),
+            dsh: crate::dsh::DshPaths {
+                home: root.join("dsh"),
+            },
+            claude: crate::claude::ClaudePaths {
+                config: root.join("claude"),
+                projects: root.join("claude/projects"),
+            },
+            grok: crate::grok::GrokPaths {
+                home: root.join("grok"),
+            },
+            pi: crate::pi::PiPaths::at(root.join("pi")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
