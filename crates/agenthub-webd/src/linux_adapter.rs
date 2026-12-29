@@ -48,10 +48,9 @@ pub(crate) fn start_probe_action_plan(
         json!({"args": spec.args, "action": action.as_rpc_action()}),
     )?;
     let process = probe_service::probe_process_command(state.platform(), config_path, action);
-    let group = spec.exclusive_group.as_deref().unwrap_or(&spec.kind);
     state
         .jobs
-        .start_exclusive_process_job(&spec.kind, &spec.title, process, group)
+        .start_exclusive_process_job(&spec.kind, &spec.title, process, &spec.exclusive_group)
 }
 
 pub(crate) async fn apply_thread_state_action_plan(
@@ -108,7 +107,7 @@ pub(crate) fn start_update_action_plan(
     let spec = plan
         .linux_job
         .ok_or_else(|| anyhow!("Linux update job is unavailable"))?;
-    let process = spec.process_command()?;
+    let process = spec.process;
     // RPC tests must never start an installed updater or prune real backups.
     #[cfg(test)]
     let process = {
@@ -124,13 +123,7 @@ pub(crate) fn start_update_action_plan(
             json!({ "action": format!("{action:?}") }),
         )?;
     }
-    if let Some(group) = spec.exclusive_group.as_deref() {
-        state
-            .jobs
-            .start_exclusive_process_job(&spec.kind, &spec.title, process, group)
-    } else {
-        state
-            .jobs
-            .start_process_job(&spec.kind, &spec.title, process)
-    }
+    state
+        .jobs
+        .start_exclusive_process_job(&spec.kind, &spec.title, process, &spec.exclusive_group)
 }

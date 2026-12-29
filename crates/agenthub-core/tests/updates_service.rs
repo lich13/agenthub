@@ -2,8 +2,8 @@ use agenthub_core::{
     jobs::ProcessCommand,
     platform::PlatformPaths,
     services::updates::{
-        linux_update_job_spec, macos_updater_job_spec, macos_updater_no_update_output,
-        macos_updater_update_available_output, update_job_plan, update_status,
+        macos_updater_job_spec, macos_updater_no_update_output,
+        macos_updater_update_available_output, plan_update_action, update_status,
         update_status_with_recent_check_job, UpdateAction, UpdateExecutionMethod, UpdateState,
         MACOS_UPDATER_CHECKING_OUTPUT,
     },
@@ -64,75 +64,42 @@ fn macos_update_status_uses_app_updater_without_linux_leakage() {
 }
 
 #[test]
-fn update_action_plans_are_shared_and_platform_scoped_without_shell_commands() {
-    let linux_platform = PlatformPaths::linux_server();
-
-    let start = update_job_plan(&linux_platform, UpdateAction::Install);
-    assert_eq!(start.action, UpdateAction::Install);
-    assert_eq!(start.method, UpdateExecutionMethod::LinuxSystemdJob);
-    assert!(start.exclusive);
-
-    let mac_home = temp_dir("agenthub-updates-macos-job");
-    std::fs::create_dir_all(&mac_home).unwrap();
-    let mac_platform = PlatformPaths::macos(&mac_home);
-
-    let mac_plan = update_job_plan(&mac_platform, UpdateAction::Install);
-    assert_eq!(mac_plan.method, UpdateExecutionMethod::MacosAppUpdater);
-    assert!(!mac_plan.exclusive);
-    std::fs::remove_dir_all(mac_home).unwrap();
-}
-
-#[test]
-fn linux_update_job_specs_are_planned_in_core_service() {
+fn linux_update_jobs_run_fixed_programs_one_at_a_time() {
     let platform = PlatformPaths::linux_server();
+    let job = |action| {
+        let plan = plan_update_action(&platform, action).unwrap();
+        assert!(plan.macos_job.is_none());
+        let job = plan.linux_job.unwrap();
+        assert_eq!(job.exclusive_group, "agenthub-webd-update");
+        job
+    };
 
-    let precheck = linux_update_job_spec(update_job_plan(&platform, UpdateAction::Check));
+    let precheck = job(UpdateAction::Check);
     assert_eq!(precheck.kind, "agenthub_update_check");
     assert_eq!(precheck.title, "AgentHub update precheck");
     assert_eq!(
-        precheck.command,
-        "/usr/local/bin/agenthub-webd-update --precheck"
-    );
-    assert_eq!(
-        precheck.exclusive_group.as_deref(),
-        Some("agenthub-webd-update")
-    );
-    assert_eq!(
-        precheck.process_command().unwrap(),
+        precheck.process,
         ProcessCommand::new("/usr/local/bin/agenthub-webd-update", ["--precheck"])
     );
 
-    let install = linux_update_job_spec(update_job_plan(&platform, UpdateAction::Install));
+    let install = job(UpdateAction::Install);
     assert_eq!(install.kind, "agenthub_update_install");
     assert_eq!(
-        install.command,
-        "/usr/local/bin/agenthub-webd-update --repo lich13/agenthub --version latest"
-    );
-    assert_eq!(
-        install.process_command().unwrap(),
+        install.process,
         ProcessCommand::new(
             "/usr/local/bin/agenthub-webd-update",
             ["--repo", "lich13/agenthub", "--version", "latest"]
         )
     );
 
-    let prune = linux_update_job_spec(update_job_plan(&platform, UpdateAction::Prune));
+    let prune = job(UpdateAction::Prune);
     assert_eq!(prune.kind, "agenthub_update_prune");
-    assert!(prune.command.contains("release update backups"));
-    let prune_process = prune.process_command().unwrap();
-    assert_eq!(prune_process.program, std::path::PathBuf::from("python3"));
-    assert_eq!(prune_process.args.len(), 2);
-    assert_eq!(prune_process.args[0].to_string_lossy(), "-c");
-    assert_eq!(
-        prune_process.args[1].to_string_lossy(),
-        agenthub_core::update::PANEL_PRUNE_SCRIPT
-    );
-
-    let mac = PlatformPaths::macos("/fixture/home");
-    let plan =
-        agenthub_core::services::updates::plan_update_action(&mac, UpdateAction::Check).unwrap();
-    assert!(plan.linux_job.is_none());
-    assert!(plan.macos_job.is_some());
+    assert_eq!(prune.process.program, std::path::PathBuf::from("python3"));
+    assert_eq!(prune.process.args.len(), 2);
+    assert_eq!(prune.process.args[0], "-c");
+    let script = prune.process.args[1].to_string_lossy();
+    assert!(script.contains("/var/lib/agenthub-webd/backups/release-updates"));
+    assert!(script.contains("backups[:-3]"));
 }
 
 #[test]

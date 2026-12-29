@@ -66,7 +66,7 @@ fn probe_actions_parse_string_aliases_and_plan_fixed_jobs_in_core() {
         bark.job.args,
         vec!["probe".to_string(), "bark-test".to_string()]
     );
-    assert_eq!(bark.job.exclusive_group.as_deref(), Some("probe_bark"));
+    assert_eq!(bark.job.exclusive_group, "probe_bark");
 
     assert!(probe_action("logsDbDryRun").is_err());
     assert!(probe_action("logs-db-execute").is_err());

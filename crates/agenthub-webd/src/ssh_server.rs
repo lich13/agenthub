@@ -272,10 +272,11 @@ mod tests {
         assert_eq!(ids, vec![7, 8]);
         let job = state
             .jobs
-            .start_process_job(
+            .start_exclusive_process_job(
                 "fixture",
                 "fixture",
                 ProcessCommand::new("/bin/sh", ["-c", "sleep 0.05; printf 'complete\\n'"]),
+                "fixture",
             )
             .unwrap();
         drop(client);

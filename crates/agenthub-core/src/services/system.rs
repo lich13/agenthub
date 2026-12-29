@@ -1,7 +1,7 @@
 use crate::platform::{PlatformKind, PlatformPaths};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::fmt;
 
 pub const API_VERSION: u32 = 2;
 
@@ -43,18 +43,6 @@ impl HostSurface {
 impl fmt::Display for HostSurface {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
-    }
-}
-
-impl FromStr for HostSurface {
-    type Err = String;
-
-    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        match value.trim().replace('-', "_").as_str() {
-            "linux_server_api" => Ok(Self::LinuxServerApi),
-            "desktop_embedded_tauri" => Ok(Self::DesktopEmbedded),
-            other => Err(format!("unsupported host surface: {other}")),
-        }
     }
 }
 
@@ -231,6 +219,5 @@ mod tests {
         ] {
             assert!(json.get(key).is_none());
         }
-        assert!("linux_server_webui".parse::<HostSurface>().is_err());
     }
 }

@@ -101,7 +101,7 @@ pub struct ProbeFixedJobSpec {
     pub kind: String,
     pub title: String,
     pub args: Vec<String>,
-    pub exclusive_group: Option<String>,
+    pub exclusive_group: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1093,7 +1093,7 @@ fn probe_fixed_job_spec(action: ProbeAction) -> ProbeFixedJobSpec {
         kind: kind.to_string(),
         title: title.to_string(),
         args: args.into_iter().map(str::to_string).collect(),
-        exclusive_group: Some(exclusive_group.to_string()),
+        exclusive_group: exclusive_group.to_string(),
     }
 }
 
