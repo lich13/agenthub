@@ -5,15 +5,20 @@
 ## 现况
 
 - 当前源码版本 **2.1.47**，API 协议 2，数据库 schema 3。
-- 两台 Linux 主机的主服务与账号实例均为 `agenthub-webd 2.1.46`，状态 `active`，健康检查 `ok`；Mac App 为 2.1.46。
+- 两台 Linux 主机的主服务与账号实例均为 `agenthub-webd 2.1.47`，状态 `active`，健康检查 `ok`；Mac App 为 2.1.47。
 - 两台主机的服务账号已装好可用的 Hook：一台为 Claude Code，另一台为 Grok Build。两台的 Pi、Antigravity、DSH 通知开关为关闭。
 
 ## 最近一版：v2.1.47
+
+[提交 c17c3f5](https://github.com/lich13/agenthub/commit/c17c3f569e00356a5a02bf8fabe1cfaaf27a064d) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.47) · [Release CI](https://github.com/lich13/agenthub/actions/runs/52546815300)
 
 - 回合结束而会话仍有后台命令时暂缓完成通知，命令结束后补推一次，最多 4 小时；适用 Claude、Codex、Grok Build、Antigravity 与 DSH，规则见[架构说明](../ARCHITECTURE.md#后台命令与暂缓完成)。
 - 修复 Antigravity 删除父会话时可能连带删除无关会话、Claude 历史缺少并行工具记录，以及多处通知误推、漏推和界面误报成功。
 - 降低 Codex 状态库、扫描记录、`ps` 与 `gh` 派生带来的 CPU 与磁盘写入；菜单改用系统原生菜单。
 - 两端共享动作合并到一张分派表；删除无人引用的代码、测试夹具与依赖。
+- 验证：README 开发清单全部通过，标签 CI 通过，两台主机部署后健康检查正常、无警告日志。
+- 部署后连续一小时的服务进程用量按天折算，与升级前约 40 小时的平均相比：两台主机磁盘写入由约 280–290 MB 降到约 20 MB，其中一台的 CPU（含子进程）由约 145 秒降到约 31 秒，另一台由约 33 秒降到约 23 秒；本机监控的 CPU（含子进程）由约 1070 秒降到约 340 秒。
+- 真实会话已观察到一次 Claude 完成通知因后台命令暂缓，并在新回合开始后作废。
 - 未覆盖：Grok 的后台命令判定依据官方源码，未对真实样本；Antigravity 桌面端与 DSH「回合结束仍有命令」未取得真实样本。Codex 用 `shell &` 自行放到后台的进程没有原生记录，不会暂缓。
 - 已知限制：普通账号运行的服务仍声明 App 内「远程服务更新」「清理备份」能力，这两项会以作业失败结束，此类主机使用命令行部署。Hook 在对账前失效且对账间隔内开启新回合时，旧回合通知可能漏掉；Pi 回复在 Hook 重读约 2 秒后仍未落盘、且下次扫描前出现新提问时仍可能漏报。
 
