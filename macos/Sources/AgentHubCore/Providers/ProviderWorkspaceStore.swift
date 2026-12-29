@@ -499,8 +499,10 @@ final class ProviderWorkspaceStore: ObservableObject {
                 "threads.list",
                 args: ListArgs(archived: archived, q: qArg, limit: limit)
             )
-            return rows.map {
-                mapCodexSummaryStatic($0, archived: archived, store: store, threadStore: threadStore)
+            let titled = rows.map { (row: $0, title: codexTitle($0, threadStore: threadStore)) }
+            let canArchive = store.capabilities.isReady
+            return await mapInBackground(titled) {
+                codexItem($0.row, title: $0.title, archived: archived, canArchive: canArchive)
             }
         case .claudeCode:
             if archived { return [] }
@@ -509,7 +511,7 @@ final class ProviderWorkspaceStore: ObservableObject {
                 "claude.list",
                 args: ClaudeListArgs(q: qArg, limit: limit)
             )
-            return rows.map(mapClaudeSummaryStatic)
+            return await mapInBackground(rows, mapClaudeSummaryStatic)
         case .grok:
             if archived { return [] }
             struct GrokListArgs: Encodable { let q: String?; let limit: Int }
@@ -517,7 +519,7 @@ final class ProviderWorkspaceStore: ObservableObject {
                 "grok.list",
                 args: GrokListArgs(q: qArg, limit: limit)
             )
-            return rows.map(mapGrokSummaryStatic)
+            return await mapInBackground(rows, mapGrokSummaryStatic)
         case .antigravity, .dsh, .pi:
             if archived && !provider.supportsArchive { return [] }
             let cmd = try providerCommand(provider, "list")
@@ -530,10 +532,17 @@ final class ProviderWorkspaceStore: ObservableObject {
                     limit: limit
                 ))
             )
-            return rows.map(mapProviderSummaryStatic)
+            return await mapInBackground(rows, mapProviderSummaryStatic)
         case .grokbot:
             return []
         }
+    }
+
+    /// Up to 500 rows per provider parse timestamps and clean Markdown on every poll, too long for the main actor.
+    private nonisolated static func mapInBackground<Row: Sendable>(
+        _ rows: [Row], _ transform: @Sendable (Row) -> UnifiedSessionSummaryItem
+    ) async -> [UnifiedSessionSummaryItem] {
+        rows.map(transform)
     }
 
     /// `<prefix>.<action>` for the generic `Provider*` DTO family; other providers have no such command.
@@ -900,7 +909,8 @@ final class ProviderWorkspaceStore: ObservableObject {
             }
         } catch {
             guard isCurrentDetail(item, generation: generation) else { return }
-            errorMessage = error.localizedDescription
+            let message = error.localizedDescription
+            if errorMessage != message { errorMessage = message }
         }
     }
 
@@ -1504,7 +1514,7 @@ final class ProviderWorkspaceStore: ObservableObject {
         }
     }
 
-    static func providerSessionStatusText(status: String, updatedAt: String?, archived: Bool) -> String {
+    nonisolated static func providerSessionStatusText(status: String, updatedAt: String?, archived: Bool) -> String {
         if status == "running" { return "运行中" }
         if status == "waiting" { return SessionStatusLabels.waiting }
         if status == "reply_needed" { return SessionStatusLabels.replyNeeded }
@@ -1518,7 +1528,7 @@ final class ProviderWorkspaceStore: ObservableObject {
     }
 
     /// Header chip for the statuses every provider shares; a readable, idle session has none.
-    private static func statusChip(
+    private nonisolated static func statusChip(
         _ status: String, archived: Bool = false, readError: String? = nil, unknownLabel: String? = nil
     ) -> (label: String?, tone: StatusChipTone) {
         if archived { return ("已归档", .neutral) }
@@ -1532,7 +1542,7 @@ final class ProviderWorkspaceStore: ObservableObject {
         }
     }
 
-    static func mapClaudeSummaryStatic(_ item: ClaudeSessionSummary) -> UnifiedSessionSummaryItem {
+    nonisolated static func mapClaudeSummaryStatic(_ item: ClaudeSessionSummary) -> UnifiedSessionSummaryItem {
         let chip = statusChip(item.status, readError: item.readError, unknownLabel: "状态未知")
         return UnifiedSessionSummaryItem(
             sessionKey: item.sessionKey,
@@ -1558,7 +1568,7 @@ final class ProviderWorkspaceStore: ObservableObject {
         )
     }
 
-    static func mapGrokSummaryStatic(_ item: GrokSessionSummary) -> UnifiedSessionSummaryItem {
+    nonisolated static func mapGrokSummaryStatic(_ item: GrokSessionSummary) -> UnifiedSessionSummaryItem {
         let chip = statusChip(item.status, unknownLabel: "状态未知")
         return UnifiedSessionSummaryItem(
             sessionKey: item.id,
@@ -1611,8 +1621,19 @@ final class ProviderWorkspaceStore: ObservableObject {
         store: RuntimeConnectionStore,
         threadStore: ThreadMessageStore?
     ) -> UnifiedSessionSummaryItem {
+        codexItem(
+            s, title: codexTitle(s, threadStore: threadStore), archived: archived, canArchive: store.capabilities.isReady
+        )
+    }
+
+    private static func codexTitle(_ s: ThreadSummary, threadStore: ThreadMessageStore?) -> String {
         let serverTitle = s.title.isEmpty ? s.id : s.title
-        let displayTitle = threadStore?.effectiveTitle(threadId: s.id, serverTitle: serverTitle) ?? serverTitle
+        return threadStore?.effectiveTitle(threadId: s.id, serverTitle: serverTitle) ?? serverTitle
+    }
+
+    private nonisolated static func codexItem(
+        _ s: ThreadSummary, title: String, archived: Bool, canArchive: Bool
+    ) -> UnifiedSessionSummaryItem {
         let isArchived = archived || s.status == "Archived"
         let running = !isArchived && (s.status == "Running")
         let stText: String = switch s.status {
@@ -1633,19 +1654,18 @@ final class ProviderWorkspaceStore: ObservableObject {
             default: .success
             }
         }
-        let rawPreview = VisibleMarkdownEngine.visibleMarkdown(s.latestMessage ?? "")
+        let preview = VisibleMarkdownEngine.visibleMarkdown(s.latestMessage ?? "")
             .replacing(MarkdownPatterns.whitespace, with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let preview = (rawPreview == displayTitle) ? "" : rawPreview
         return UnifiedSessionSummaryItem(
             sessionKey: s.id,
             nativeId: s.id,
-            title: displayTitle,
+            title: title,
             cwd: s.cwd ?? "",
             workspaceRoot: s.workspaceRoot,
             path: s.rolloutPath ?? "",
             updatedAt: s.updatedAt,
-            previewText: preview,
+            previewText: preview == title ? "" : preview,
             statusText: stText,
             statusChipBadge: stText,
             statusChipTone: chipTone,
@@ -1653,13 +1673,13 @@ final class ProviderWorkspaceStore: ObservableObject {
             archived: isArchived,
             canRename: true,
             renameBlockReason: nil,
-            canArchive: store.capabilities.isReady,
+            canArchive: canArchive,
             canDelete: true,
             storageSize: s.storageSize
         )
     }
 
-    static func mapProviderSummaryStatic(_ s: ProviderSessionSummary) -> UnifiedSessionSummaryItem {
+    nonisolated static func mapProviderSummaryStatic(_ s: ProviderSessionSummary) -> UnifiedSessionSummaryItem {
         let chip = statusChip(s.status, archived: s.archived, readError: s.readError)
         return UnifiedSessionSummaryItem(
             sessionKey: s.sessionKey,

@@ -189,112 +189,77 @@ public final class RuntimeConnectionStore: ObservableObject {
         return try await invokeLocal(command, argsJSON: argsJSON)
     }
 
-    public func rpcRaw(
-        _ command: String, argsObject: [String: JSONValue] = [:], localOnly: Bool = false, at expectedRevision: UInt64? = nil
-    ) async throws -> Data {
-        let isCancelHiddenScan: Bool = {
-            guard command == "cleanup.hiddenDryRun",
-                  case let .object(request)? = argsObject["request"],
-                  request["mode"] == .string("cancel")
-            else { return false }
-            return true
-        }()
-        return try await executeRPC(
-            command,
-            args: argsObject,
-            isCancelHiddenScan: isCancelHiddenScan,
-            localOnly: localOnly,
-            at: expectedRevision
-        )
+    /// List and detail replies reach megabytes, so they never decode on the main actor.
+    private nonisolated static func decodeInBackground<Res: Decodable & Sendable>(_ data: Data) async throws -> Res {
+        try JSONDecoder().decode(Res.self, from: data)
     }
 
-    public func rpc<Res: Decodable>(
+    public func rpc<Res: Decodable & Sendable>(
         _ command: String,
         args: [String: JSONValue] = [:],
         localOnly: Bool = false,
         at expectedRevision: UInt64? = nil
     ) async throws -> Res {
-        let data = try await rpcRaw(command, argsObject: args, localOnly: localOnly, at: expectedRevision)
-        return try Self.jsonDecoder.decode(Res.self, from: data)
+        try await executeRPC(command, args: args, localOnly: localOnly, at: expectedRevision)
     }
 
-    private static func inspectRequestStringField(_ args: Any, field: String) -> String? {
-        for child in Mirror(reflecting: args).children where child.label == "request" {
-            for inner in Mirror(reflecting: child.value).children where inner.label == field {
-                if let str = inner.value as? String {
-                    return str
-                }
-            }
-        }
-        return nil
-    }
-
-    public func rpc<Req: Encodable, Res: Decodable>(
+    public func rpc<Req: Encodable, Res: Decodable & Sendable>(
         _ command: String,
         args: Req,
         localOnly: Bool = false,
+        allowWhileSwitching: Bool = false,
         at expectedRevision: UInt64? = nil
     ) async throws -> Res {
-        let isCancelHiddenScan = changing
-            && command == "cleanup.hiddenDryRun"
-            && Self.inspectRequestStringField(args, field: "mode") == "cancel"
-        let data = try await executeRPC(
-            command,
-            args: args,
-            isCancelHiddenScan: isCancelHiddenScan,
-            localOnly: localOnly,
-            at: expectedRevision
+        try await executeRPC(
+            command, args: args, localOnly: localOnly, allowWhileSwitching: allowWhileSwitching, at: expectedRevision
         )
-        return try Self.jsonDecoder.decode(Res.self, from: data)
     }
 
-    private func executeRPC<Args: Encodable>(
+    private func executeRPC<Args: Encodable, Res: Decodable & Sendable>(
         _ command: String,
         args: Args,
-        isCancelHiddenScan: Bool,
         localOnly: Bool,
+        allowWhileSwitching: Bool = false,
         at expectedRevision: UInt64?
-    ) async throws -> Data {
+    ) async throws -> Res {
         if let expectedRevision, revision != expectedRevision {
             throw AgentHubFFIError("连接已变化，已丢弃旧请求")
         }
-        if changing && !isCancelHiddenScan {
+        if changing && !allowWhileSwitching {
             throw AgentHubFFIError("连接切换中，请稍后重试")
         }
         try Task.checkCancellation()
         let capturedRevision = revision
-        let capturedTarget = target
+        let forwarded = target == .remote && !localOnly
         let access = command.withCString { agenthub_ffi_command_access($0) }
-        if capturedTarget == .remote && !localOnly && !access.remote {
+        if forwarded && !access.remote {
             throw AgentHubFFIError("不支持的远程操作")
         }
+        // A write stays pending until its reply is decoded, so a switch cannot discard a result it already produced.
         let isWrite = !access.read_only
         if isWrite { writes += 1 }
         defer { if isWrite { writes = max(0, writes - 1) } }
 
-        let data: Data
-        if capturedTarget == .remote && !localOnly {
-            let envelope = RemoteInvokeEnvelope(
-                request: RemoteInvokeRequest(
-                    revision: capturedRevision,
-                    command: command,
-                    args: args
-                )
-            )
-            let encodedEnvelope = try Self.jsonEncoder.encode(envelope)
-            let envelopeJSON = String(data: encodedEnvelope, encoding: .utf8) ?? "{}"
-            data = try await transport.invokeRawJSON(command: "remote.invoke", argsJSON: envelopeJSON)
-        } else {
-            let encodedArgs = try Self.jsonEncoder.encode(args)
-            let argsJSON = String(data: encodedArgs, encoding: .utf8) ?? "{}"
-            data = try await transport.invokeRawJSON(command: command, argsJSON: argsJSON)
+        func ensureCurrent() throws {
+            if capturedRevision != revision {
+                throw AgentHubFFIError("连接已变化，已丢弃旧响应")
+            }
+            if !isWrite { try Task.checkCancellation() }
         }
 
-        if capturedRevision != revision {
-            throw AgentHubFFIError("连接已变化，已丢弃旧响应")
-        }
-        if !isWrite { try Task.checkCancellation() }
-        return data
+        let encodedArgs = forwarded
+            ? try Self.jsonEncoder.encode(RemoteInvokeEnvelope(
+                request: RemoteInvokeRequest(revision: capturedRevision, command: command, args: args)
+            ))
+            : try Self.jsonEncoder.encode(args)
+        let data = try await transport.invokeRawJSON(
+            command: forwarded ? "remote.invoke" : command,
+            argsJSON: String(data: encodedArgs, encoding: .utf8) ?? "{}"
+        )
+        try ensureCurrent()
+        let response: Res = try await Self.decodeInBackground(data)
+        try ensureCurrent()
+        return response
     }
 
     private func runBeforeMachineChangeCleanups(_ cleanups: [BeforeMachineChangeCleanup]) async {

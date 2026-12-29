@@ -110,6 +110,18 @@ final class HiddenCleanupScan {
 
     init(send: @escaping Send) { self.send = send }
 
+    /// Only the cancellation may still go out while the store switches machines: it releases the scan on the old one.
+    convenience init(store: RuntimeConnectionStore, at revision: UInt64) {
+        self.init { request in
+            try await store.rpc(
+                "cleanup.hiddenDryRun",
+                args: RPCRequestEnvelope(request: request),
+                allowWhileSwitching: request.mode == "cancel",
+                at: revision
+            )
+        }
+    }
+
     /// A stop during start still needs the server-assigned ID to release that scan.
     @discardableResult
     func stop() -> Task<Void, Never>? {

@@ -708,9 +708,7 @@ struct UnifiedThreadCleanupSection: View {
                                                        deletableCount: 0, estimatedBytes: 0, candidates: [], issues: []))
         }
         guard store.capabilities.isReady, store.capabilities.hiddenCleanupScan else { return }
-        let runner = HiddenCleanupScan { request in
-            try await store.rpc("cleanup.hiddenDryRun", args: RPCRequestEnvelope(request: request), at: revision)
-        }
+        let runner = HiddenCleanupScan(store: store, at: revision)
         hiddenRunner = runner
         let cleanupToken = store.registerBeforeMachineChange {
             if hiddenRunner === runner { await cancelHiddenScan()?.value }
