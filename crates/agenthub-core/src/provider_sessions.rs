@@ -1,6 +1,6 @@
 //! Shared session list, detail, pagination, and mutation DTOs for native providers
-//! (Antigravity App and DeepSeek Harness).
-use anyhow::Result;
+//! (Antigravity, DeepSeek Harness and Pi).
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::{path::PathBuf, sync::Arc};
@@ -52,6 +52,22 @@ impl ProviderHistorySnapshot {
 
     fn timeline(&self) -> crate::history_navigation::Timeline {
         self.timeline.clone()
+    }
+
+    pub fn read_attachment(
+        &self,
+        cwd: &str,
+        request: &crate::user_message::SessionAttachmentRequest,
+    ) -> Result<crate::user_message::SessionAttachmentResponse> {
+        let mut message = self
+            .events
+            .iter()
+            .filter_map(|event| event.user_message.as_ref())
+            .find(|message| message.id == request.message_id)
+            .cloned()
+            .context("会话消息已变化或不存在，请刷新会话")?;
+        message.refresh_files((!cwd.is_empty()).then_some(cwd));
+        message.read_attachment(&request.attachment_id)
     }
 }
 
@@ -231,6 +247,18 @@ pub fn matches_query(summary: &ProviderSessionSummary, needle: Option<&str>) -> 
             .last_message
             .as_deref()
             .is_some_and(|msg| contains_folded_str(msg, &lower))
+}
+
+pub(crate) fn newest_first(items: &mut Vec<ProviderSessionSummary>, limit: Option<usize>) {
+    items.sort_by_cached_key(|item| {
+        (
+            std::cmp::Reverse(crate::timestamps::sort_key_nanos(
+                item.updated_at.as_deref(),
+            )),
+            item.session_key.clone(),
+        )
+    });
+    items.truncate(limit.unwrap_or(200).clamp(1, 1000));
 }
 
 pub(crate) fn paginate_provider_detail(

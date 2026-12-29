@@ -289,6 +289,59 @@ fn built_cli_delivers_four_categories_once_and_preserves_claims_after_restart() 
     assert_eq!(f.requests.lock().unwrap().len(), 4);
 }
 #[test]
+fn built_cli_holds_a_completion_while_its_command_runs() {
+    let f = Fixture::new();
+    let ids = ["running", "exited", "settled", "resumed"];
+    let locks = ids.map(|id| {
+        f.session(id, "completion");
+        let directory = f.paths.home.join("sessions/project").join(id);
+        // The command starts before the turn ends and outlives it.
+        let log = directory.join("session.v4.jsonl");
+        let mut rows: Vec<Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let time = rows[1]["time"].clone();
+        rows.insert(2, json!({"type":"job/registered","time":time,"data":{"jobId":"job","owner":id,"kind":"bash","startedAt":time}}));
+        for (seq, row) in rows.iter_mut().skip(1).enumerate() {
+            row["seq"] = json!(seq);
+        }
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&log, text).unwrap();
+        let lock = fs::File::create(directory.join("session.lock")).unwrap();
+        lock.lock().unwrap();
+        lock
+    });
+    f.stage();
+    let count = |status: &str| {
+        Connection::open(f.db.path())
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM probe_notification_deliveries WHERE status=?1",
+                [status],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let monitor = f.monitor();
+    f.wait(|| count("held") == 4);
+    drop(monitor);
+    assert!(f.requests.lock().unwrap().is_empty());
+
+    let now = jiff::Timestamp::now().as_millisecond();
+    locks[1].unlock().unwrap();
+    f.append("settled", json!({"type":"job/settled","seq":4,"time":now,"data":{"jobId":"job","owner":"settled","kind":"bash","finishedAt":now-60_000}}));
+    f.append(
+        "resumed",
+        json!({"type":"turn/start","seq":4,"time":now,"data":{"turn":2}}),
+    );
+    let monitor = f.monitor();
+    f.wait(|| (count("held"), count("sent"), count("skipped")) == (1, 2, 1));
+    drop(monitor);
+    assert_eq!(f.requests.lock().unwrap().len(), 2);
+}
+#[test]
 fn built_cli_rechecks_answer_and_recovered_failure_before_retry() {
     for kind in ["failure", "reply_needed", "authorization"] {
         let f = Fixture::new();

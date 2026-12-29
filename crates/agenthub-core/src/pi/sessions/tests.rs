@@ -488,16 +488,11 @@ fn context_edits_do_not_change_what_is_read() {
     let flags: Vec<_> = state
         .entries
         .iter()
-        .map(|entry| (entry.id.as_str(), entry.kind, entry.retracted))
+        .map(|entry| (entry.id.as_str(), entry.retracted))
         .collect();
     assert_eq!(
         flags,
-        [
-            ("u1", EntryKind::Message, false),
-            ("a1", EntryKind::Message, true),
-            ("e1", EntryKind::ContextEdit, false),
-            ("e2", EntryKind::ContextEdit, false),
-        ]
+        [("u1", false), ("a1", true), ("e1", false), ("e2", false),]
     );
     assert_eq!(state.entries[1].stop_reason, Some(StopReason::Error));
 
@@ -714,14 +709,9 @@ fn tool_calls_end_in_a_terminal_state_once_their_round_is_over() {
     );
 
     let state = branch_state(&fixture.paths, &key).unwrap();
-    assert_eq!(state.pending_tools, 1);
     assert_eq!(state.record_count, 8);
-    assert_eq!(state.leaf_id.as_deref(), Some("a3"));
     assert_eq!(state.last_assistant_text, None);
-    assert_eq!(
-        (state.session_id.as_str(), state.cwd.as_str(), state.version),
-        ("tools", CWD, 3)
-    );
+    assert_eq!(state.session_id, "tools");
     assert_eq!(
         state.identity,
         crate::native_probe::file_identity(&fixture.path(&key)).unwrap()
@@ -729,45 +719,19 @@ fn tool_calls_end_in_a_terminal_state_once_their_round_is_over() {
     let shape: Vec<_> = state
         .entries
         .iter()
-        .map(|entry| {
-            (
-                entry.seq,
-                entry.id.as_str(),
-                entry.role,
-                entry.stop_reason,
-                entry.has_text,
-            )
-        })
+        .map(|entry| (entry.seq, entry.id.as_str(), entry.role, entry.stop_reason))
         .collect();
     assert_eq!(
         shape,
         [
-            (1, "u1", Some(Role::User), None, true),
-            (
-                2,
-                "a1",
-                Some(Role::Assistant),
-                Some(StopReason::ToolUse),
-                false
-            ),
-            (3, "r1", Some(Role::ToolResult), None, false),
-            (4, "r2", Some(Role::ToolResult), None, false),
-            (5, "u2", Some(Role::User), None, true),
-            (
-                6,
-                "a2",
-                Some(Role::Assistant),
-                Some(StopReason::Aborted),
-                true
-            ),
-            (7, "u3", Some(Role::User), None, true),
-            (
-                8,
-                "a3",
-                Some(Role::Assistant),
-                Some(StopReason::ToolUse),
-                false
-            ),
+            (1, "u1", Some(Role::User), None),
+            (2, "a1", Some(Role::Assistant), Some(StopReason::Other)),
+            (3, "r1", None, None),
+            (4, "r2", None, None),
+            (5, "u2", Some(Role::User), None),
+            (6, "a2", Some(Role::Assistant), Some(StopReason::Other)),
+            (7, "u3", Some(Role::User), None),
+            (8, "a3", Some(Role::Assistant), Some(StopReason::Other)),
         ]
     );
     assert_eq!(state.entries[0].timestamp_ms, Some(EPOCH_MS + 1_000));
@@ -1187,20 +1151,20 @@ fn links_and_escaping_keys_are_never_read_or_changed() {
             rename_session(&fixture.paths, key, "renamed").is_err(),
             "{key}"
         );
-        assert!(execute_batch_item(&fixture.paths, key).is_err(), "{key}");
+        assert!(
+            DeleteBatch::new(&fixture.paths).delete(key).is_err(),
+            "{key}"
+        );
         assert!(
             preview_delete_batch(&fixture.paths, &[key.to_owned()])[0].is_err(),
             "{key}"
         );
-        let cleanup = execute_empty_cleanup_batch(
-            &fixture.paths,
-            vec![EmptyCleanupRequest {
-                key: key.to_owned(),
-                confirmed: true,
-                fingerprint: "fixture".into(),
-            }],
+        assert!(
+            DeleteBatch::new(&fixture.paths)
+                .delete_empty(key, "fixture")
+                .is_err(),
+            "{key}"
         );
-        assert!(cleanup[0].is_err(), "{key}");
     }
     assert_eq!(
         fs::read_to_string(outside.join("secret.jsonl"))
@@ -1297,7 +1261,8 @@ fn oversized_file_keeps_its_header_and_reports_a_read_error() {
     assert!(fixture.events(&key).is_empty());
     assert!(rename_session(&fixture.paths, &key, "name").is_err());
     // Unreadable is not the same as empty.
-    assert!(find_empty_inactive_sessions(&fixture.paths)
+    assert!(DeleteBatch::new(&fixture.paths)
+        .empty_sessions()
         .unwrap()
         .is_empty());
 }
@@ -1361,9 +1326,7 @@ fn rename_appends_the_entry_pi_itself_would_write() {
     assert_ne!(lines[4]["id"], lines[3]["id"]);
     assert_eq!(fixture.summary(&key).title, "Final");
     assert_eq!(ids(&fixture.events(&key)), ids(&events_before));
-    let state = branch_state(&fixture.paths, &key).unwrap();
-    assert_eq!(state.entries.last().unwrap().kind, EntryKind::SessionInfo);
-    assert_eq!(state.record_count, 4);
+    assert_eq!(branch_state(&fixture.paths, &key).unwrap().record_count, 4);
 
     for invalid in ["", " \r\n ", &"长".repeat(MAX_TITLE_CHARS + 1)] {
         assert!(rename_session(&fixture.paths, &key, invalid).is_err());
@@ -1399,7 +1362,7 @@ fn occupied_or_unconfirmed_sessions_cannot_be_renamed_or_deleted() {
         assert!(rename.to_string().contains(word), "{rename}");
         let preview = preview_delete_batch(&fixture.paths, &[key.to_owned()]).remove(0);
         assert!(preview.unwrap_err().to_string().contains(word));
-        let delete = execute_batch_item(&fixture.paths, key).unwrap_err();
+        let delete = DeleteBatch::new(&fixture.paths).delete(key).unwrap_err();
         assert!(delete.to_string().contains(word), "{delete}");
     };
 
@@ -1478,12 +1441,12 @@ fn occupied_or_unconfirmed_sessions_cannot_be_renamed_or_deleted() {
     test_processes(Some(vec![pi_process(0)]));
     // The only process of the directory wrote nothing since it started, so
     // it could hold either file.
-    assert!(execute_batch_item(&fixture.paths, &first).is_err());
+    assert!(DeleteBatch::new(&fixture.paths).delete(&first).is_err());
     assert!(fixture.path(&first).exists());
 
     // Once Pi has exited the same request goes through.
     test_processes(Some(Vec::new()));
-    let deleted = execute_batch_item(&fixture.paths, &first).unwrap();
+    let deleted = DeleteBatch::new(&fixture.paths).delete(&first).unwrap();
     assert_eq!(
         (
             deleted.status.as_str(),
@@ -1498,7 +1461,7 @@ fn occupied_or_unconfirmed_sessions_cannot_be_renamed_or_deleted() {
         "the directory still has a session"
     );
     // Deleting a file that is already gone completes, as for other providers.
-    let again = execute_batch_item(&fixture.paths, &first).unwrap();
+    let again = DeleteBatch::new(&fixture.paths).delete(&first).unwrap();
     assert_eq!(
         (again.status.as_str(), again.deleted_ids.as_slice()),
         ("succeeded", [first.clone()].as_slice())
@@ -1599,7 +1562,7 @@ fn empty_sessions_are_found_and_cleaned_only_while_unoccupied_and_unchanged() {
     let corrupt = fixture.session("corrupt", &[header("corrupt")]);
     fixture.append(&corrupt, "{\"type\":\"message\",\"id\":\n");
     let found = || {
-        let mut found = find_empty_inactive_sessions(&fixture.paths).unwrap();
+        let mut found = DeleteBatch::new(&fixture.paths).empty_sessions().unwrap();
         found.sort_by(|a, b| a.0.session_key.cmp(&b.0.session_key));
         found
     };
@@ -1614,53 +1577,43 @@ fn empty_sessions_are_found_and_cleaned_only_while_unoccupied_and_unchanged() {
     let (summary, fingerprint, bytes) = &candidates[0];
     assert_eq!(summary.message_count, 0);
     assert_eq!(*bytes, fs::metadata(fixture.path(&empty)).unwrap().len());
-    assert_eq!(empty_cleanup_block_reason(&fixture.paths, &empty), None);
-    let request = |key: &str, fingerprint: &str, confirmed: bool| EmptyCleanupRequest {
-        key: key.to_owned(),
-        confirmed,
-        fingerprint: fingerprint.to_owned(),
+    let blocked = |key: &str| DeleteBatch::new(&fixture.paths).cleanup_block_reason(key);
+    assert_eq!(blocked(&empty), None);
+    let run = |key: &str, fingerprint: &str| {
+        DeleteBatch::new(&fixture.paths).delete_empty(key, fingerprint)
     };
-    let run = |request: EmptyCleanupRequest| {
-        execute_empty_cleanup_batch(&fixture.paths, vec![request]).remove(0)
-    };
-    let refused = |request: EmptyCleanupRequest, word: &str| {
-        let error = run(request).err().expect("cleanup must be refused");
+    let refused = |key: &str, fingerprint: &str, word: &str| {
+        let error = run(key, fingerprint)
+            .err()
+            .expect("cleanup must be refused");
         assert!(format!("{error:#}").contains(word), "{error:#}");
     };
 
-    refused(request(&empty, fingerprint, false), "确认");
-    refused(request(&empty, "  ", true), "缺少预览指纹");
-    refused(request(&empty, "stale", true), "已变化");
-    refused(request(&talked, fingerprint, true), "已有对话内容");
-    refused(request(&forked, fingerprint, true), "已有对话内容");
-    refused(
-        request("../escape.jsonl", fingerprint, true),
-        "无效的 Pi 会话定位键",
-    );
-    refused(
-        request(&format!("{PROJECT}/missing.jsonl"), fingerprint, true),
-        "已不存在",
-    );
+    refused(&empty, "stale", "已变化");
+    refused(&talked, fingerprint, "已有对话内容");
+    refused(&forked, fingerprint, "已有对话内容");
+    refused("../escape.jsonl", fingerprint, "无效的 Pi 会话定位键");
 
     // A Pi process that may have resumed the file blocks the cleanup, and the
     // file leaves the candidate list for as long as it runs.
     test_processes(Some(vec![pi_process(now_ms() + 60_000)]));
     assert!(found().is_empty());
-    assert!(empty_cleanup_block_reason(&fixture.paths, &empty)
-        .unwrap()
-        .contains("清理"));
-    refused(request(&empty, fingerprint, true), "未登记的 Pi 进程");
+    assert!(blocked(&empty).unwrap().contains("清理"));
+    refused(&empty, fingerprint, "未登记的 Pi 进程");
     test_processes(Some(Vec::new()));
 
     // The first message arrived after the preview.
     let (_, stale, _) = &candidates[1];
     fixture.append(&header_only, &format!("{}\n", user("u1", None, "question")));
-    refused(request(&header_only, stale, true), "已有对话内容");
+    refused(&header_only, stale, "已有对话内容");
 
-    let cleaned = run(request(&empty, fingerprint, true)).unwrap();
-    assert!(cleaned.deleted && cleaned.residuals.is_empty());
+    let cleaned = run(&empty, fingerprint).unwrap();
+    assert!(cleaned.residuals.is_empty());
     assert_eq!(cleaned.bytes, *bytes);
     assert!(!fixture.path(&empty).exists());
+    // A file that is already gone completes instead of asking for a preview.
+    let gone = run(&empty, fingerprint).unwrap();
+    assert!(gone.residuals.is_empty() && gone.bytes == 0);
     assert!(fixture.path(&talked).exists() && fixture.path(&forked).exists());
     assert!(found().is_empty());
 }

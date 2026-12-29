@@ -127,6 +127,174 @@ fn timed_question_survives_pending_results_turn_end_and_other_user_messages() {
     assert_eq!(kinds(&s), ["completion"]);
 }
 #[test]
+fn events_that_leave_the_four_states_alone_do_not_stop_later_turns_from_reporting() {
+    let mut s = state();
+    event(&mut s, "turn/start", json!({"turn":1}));
+    for kind in [
+        "environment/change",
+        "action-cards/decision",
+        "team/mode",
+        "workspace-root/change",
+    ] {
+        event(&mut s, kind, json!({"id":"fixture"}));
+    }
+    event(
+        &mut s,
+        "turn/end",
+        json!({"turn":1,"reason":{"kind":"completed"}}),
+    );
+    assert_eq!(kinds(&s), ["completion"]);
+}
+#[test]
+fn only_this_sessions_own_running_commands_mark_its_completion() {
+    let job = |id: &str, owner: &str, kind: &str| json!({"jobId":id,"owner":owner,"kind":kind,"label":"fixture","startedAt":1_800_000_000_000_i64});
+    let complete = |s: &mut State, turn: u64, reason: &str| {
+        event(s, "turn/end", json!({"turn":turn,"reason":{"kind":reason}}));
+        s.events.back().unwrap().background
+    };
+    let mut s = state();
+    event(&mut s, "turn/start", json!({"turn":1}));
+    // A command that ended within its turn, a subagent, another session's.
+    event(&mut s, "job/registered", job("done", "fixture", "bash"));
+    event(&mut s, "job/settled", job("done", "fixture", "bash"));
+    event(
+        &mut s,
+        "job/registered",
+        job("agent", "fixture", "subagent"),
+    );
+    event(&mut s, "job/registered", job("other", "elsewhere", "bash"));
+    assert!(!complete(&mut s, 1, "completed"));
+
+    event(&mut s, "turn/start", json!({"turn":2}));
+    event(&mut s, "job/registered", job("server", "fixture", "bash"));
+    event(
+        &mut s,
+        "tool/call",
+        json!({"turn":2,"callId":"q","name":"ask_user_question","arguments":{"questions":[{"question":"Continue?"}]}}),
+    );
+    event(
+        &mut s,
+        "approval/asked",
+        json!({"id":"a","reason":"Write fixture"}),
+    );
+    assert!(s.pending.values().all(|(event, _, _)| !event.background));
+    assert!(!complete(&mut s, 2, "error"));
+    // It is still running when a later turn ends.
+    event(&mut s, "turn/start", json!({"turn":3}));
+    assert!(complete(&mut s, 3, "completed"));
+    assert_eq!(
+        s.next_seq,
+        s.snapshot("fixture", "p/fixture", "x")
+            .unwrap()
+            .unwrap()
+            .settled_count
+    );
+
+    // A fork inherits the records, not the commands behind them.
+    let mut fork = State::default();
+    for row in [
+        json!({"type":"session","version":4,"id":"fixture","isSeeded":true,"inheritedEventCount":1}),
+        json!({"type":"job/registered","seq":0,"time":1_800_000_000_000_i64,"data":job("old", "fixture", "bash")}),
+    ] {
+        fork.consume(row.to_string().as_bytes()).unwrap();
+    }
+    event(&mut fork, "turn/start", json!({"turn":1}));
+    assert!(!complete(&mut fork, 1, "completed"));
+}
+
+#[test]
+fn background_work_follows_the_log_and_the_session_lock() {
+    let _cache_guard = lock_test_cache();
+    let home = std::env::temp_dir().join(format!("agenthub-dsh-held-{}", uuid::Uuid::new_v4()));
+    let paths = DshPaths { home: home.clone() };
+    let directory = home.join("sessions/project/fixture");
+    fs::create_dir_all(&directory).unwrap();
+    let log = directory.join("session.v4.jsonl");
+    let write = |rows: &[(&str, Value)]| {
+        let mut text = json!({"type":"session","version":4,"id":"fixture"}).to_string() + "\n";
+        for (seq, (kind, data)) in rows.iter().enumerate() {
+            let time = 1_800_000_000_000_i64 + seq as i64;
+            text += &json!({"type":kind,"seq":seq,"time":time,"data":data}).to_string();
+            text.push('\n');
+        }
+        fs::write(&log, text).unwrap();
+    };
+    let job = |id: &str| json!({"jobId":id,"owner":"fixture","kind":"bash","startedAt":1_800_000_000_000_i64});
+    let settled = |id: &str, at: i64| json!({"jobId":id,"owner":"fixture","kind":"bash","finishedAt":at,"status":"completed"});
+    let turn = [
+        ("turn/start", json!({"turn":1})),
+        ("job/registered", job("one")),
+        ("job/registered", job("two")),
+        ("turn/end", json!({"turn":1,"reason":{"kind":"completed"}})),
+    ];
+    let with = |more: &[(&'static str, Value)]| write(&[&turn[..], more].concat());
+    with(&[]);
+    let held = scan(&paths).unwrap().streams[0].events[0].clone();
+    assert!(held.background);
+    let work = || background_work_in(&paths, "project/fixture", "fixture", &held);
+
+    // Without the lock file nothing shows whether DSH still runs.
+    assert_eq!(work().unwrap(), BackgroundWork::Unknown);
+    let lock_path = directory.join("session.lock");
+    let lock = File::create(&lock_path).unwrap();
+    // SAFETY: `lock` owns the descriptor for the whole test.
+    let flock = |mode| {
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), mode) }, 0);
+    };
+    flock(libc::LOCK_EX);
+    assert_eq!(work().unwrap(), BackgroundWork::Running);
+    // The log is unchanged, so this answer has to come from the lock alone.
+    flock(libc::LOCK_UN);
+    assert_eq!(work().unwrap(), BackgroundWork::Exited);
+    flock(libc::LOCK_EX);
+
+    with(&[("job/settled", settled("one", 1_800_000_009_000))]);
+    assert_eq!(work().unwrap(), BackgroundWork::Running);
+    let ended = [
+        ("job/settled", settled("one", 1_800_000_009_000)),
+        ("job/settled", settled("two", 1_800_000_005_000)),
+    ];
+    with(&ended);
+    let finished = BackgroundWork::Finished {
+        at_ms: 1_800_000_009_000,
+    };
+    assert_eq!(work().unwrap(), finished);
+    // Context DSH adds by itself is not the user writing again.
+    let message = |source: &str| {
+        (
+            "user/message",
+            json!({"source":{"kind":source},"content":"fixture"}),
+        )
+    };
+    with(&[ended[0].clone(), ended[1].clone(), message("tool-jobs")]);
+    assert_eq!(work().unwrap(), finished);
+    with(&[message("user")]);
+    assert_eq!(work().unwrap(), BackgroundWork::Superseded);
+    with(&[("turn/start", json!({"turn":2}))]);
+    assert_eq!(work().unwrap(), BackgroundWork::Superseded);
+
+    // Unreadable or replaced sources are never taken for an exit.
+    flock(libc::LOCK_UN);
+    write(&turn[..1]);
+    assert!(work().is_err());
+    fs::write(&log, "not a log\n").unwrap();
+    assert!(work().is_err());
+    with(&[]);
+    assert_eq!(work().unwrap(), BackgroundWork::Exited);
+    fs::remove_file(&lock_path).unwrap();
+    std::os::unix::fs::symlink(&log, &lock_path).unwrap();
+    assert_eq!(work().unwrap(), BackgroundWork::Unknown);
+    for key in ["../fixture", "fixture", "project/other", "a/b/fixture"] {
+        assert!(
+            background_work_in(&paths, key, "fixture", &held).is_err(),
+            "{key}"
+        );
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn blocking_questions_clear_on_tool_result_and_subagents_are_excluded() {
     let mut s = state();
     event(&mut s, "turn/start", json!({"turn":1}));
@@ -330,6 +498,11 @@ fn targeted_scan_preserves_identity_and_cache_covers_more_than_64_sessions() {
             .unwrap()
             .events
     );
+    // DSH keeps resume pins next to the project directories; an entry named
+    // after a session there is not a second copy of it.
+    fs::create_dir_all(root.as_path().join("sessions/resume-pins/fixture-0")).unwrap();
+    let pinned = scan_selected(&paths, Some("fixture-0")).unwrap();
+    assert_eq!((pinned.streams.len(), pinned.errors), (1, 0));
     let duplicate = root.as_path().join("sessions/other/fixture-0");
     fs::create_dir_all(&duplicate).unwrap();
     fs::copy(
@@ -376,26 +549,23 @@ fn assert_cumulative_decoded_frames_match_incremental_and_cold_reads(
         }
         zstd::stream::encode_all(records.as_slice(), 1).unwrap()
     };
+    let read_limited = || {
+        with_state(&f.0, frame_limit, |state, identity| {
+            state.snapshot("fixture", "p/fixture", identity)
+        })
+    };
     // Individual frames/records obey frame_limit; cumulative decoded size exceeds frame_limit.
     fs::write(&f.0, frame(true)).unwrap();
-    assert!(read_with_limit(&f.0, "fixture", "p/fixture", frame_limit)
-        .unwrap()
-        .unwrap()
-        .events
-        .is_empty());
+    assert!(read_limited().unwrap().unwrap().events.is_empty());
     OpenOptions::new()
         .append(true)
         .open(&f.0)
         .unwrap()
         .write_all(&frame(false))
         .unwrap();
-    let incremental = read_with_limit(&f.0, "fixture", "p/fixture", frame_limit)
-        .unwrap()
-        .unwrap();
+    let incremental = read_limited().unwrap().unwrap();
     evict_idle_cache(std::time::Duration::ZERO);
-    let cold = read_with_limit(&f.0, "fixture", "p/fixture", frame_limit)
-        .unwrap()
-        .unwrap();
+    let cold = read_limited().unwrap().unwrap();
     assert_eq!(incremental.events, cold.events);
     assert_eq!(cold.events.len(), 1);
 }

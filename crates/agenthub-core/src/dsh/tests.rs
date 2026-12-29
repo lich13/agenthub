@@ -386,3 +386,53 @@ fn projection_permission_boundary_preserves_child_identity_for_retry() {
     fs::rename(cache.with_file_name("retained"), &cache).unwrap();
     assert_eq!(f.execute(&["root", "child"]).deleted_threads, 2);
 }
+
+#[test]
+fn cleanup_removes_resume_pins_of_exactly_the_deleted_sessions() {
+    let f = Fixture::new(&["root"]);
+    let root = f.session("root", None, false, false);
+    f.session("child", Some("root"), true, false);
+    f.session("keep", None, false, false);
+    let pins = f.paths.home.join("sessions/resume-pins");
+    fs::create_dir_all(pins.join("child")).unwrap();
+    for name in ["root", "root.json", "child/pin", "keep.json", "root-2.json"] {
+        fs::write(pins.join(name), "pin").unwrap();
+    }
+    // Pins that cannot be verified keep the session and its index entry.
+    let retained = pins.with_file_name("retained");
+    fs::rename(&pins, &retained).unwrap();
+    std::os::unix::fs::symlink(&retained, &pins).unwrap();
+    let blocked = f.execute(&["root", "child"]);
+    assert_eq!(blocked.deleted_threads, 0);
+    assert!(root.join("session.v4.jsonl").exists());
+    fs::remove_file(&pins).unwrap();
+    fs::rename(&retained, &pins).unwrap();
+
+    assert_eq!(f.execute(&["root", "child"]).deleted_threads, 2);
+    let mut left: Vec<_> = fs::read_dir(&pins)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["keep.json", "root-2.json"]);
+}
+
+#[test]
+fn a_failed_leaf_keeps_every_ancestor_so_a_retry_still_reaches_it() {
+    use std::os::unix::fs::PermissionsExt;
+    // The grandchild sorts before, between, and after its ancestors.
+    for (root, child, leaf) in [("b", "c", "a"), ("a", "c", "b"), ("a", "b", "c")] {
+        let f = Fixture::new(&[root]);
+        let root_dir = f.session(root, None, false, false);
+        let child_dir = f.session(child, Some(root), true, false);
+        let leaf_dir = f.session(leaf, Some(child), true, true);
+        fs::set_permissions(&leaf_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = f.execute(&[root, child, leaf]);
+        fs::set_permissions(&leaf_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(failed.deleted_threads, 0, "{root}{child}{leaf}");
+        assert!(failed.items.iter().all(|item| item.status == "failed"));
+        assert!(root_dir.exists() && child_dir.exists() && leaf_dir.exists());
+        assert_eq!(f.execute(&[root, child, leaf]).deleted_threads, 3);
+        assert!(!root_dir.exists() && !child_dir.exists() && !leaf_dir.exists());
+    }
+}

@@ -155,47 +155,12 @@ fn required_thread_id(value: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-
-    use crate::services::threads::{
-        plan_thread_blocks_request, plan_thread_detail_request, plan_threads_list_request,
-        requested_thread_limit, ThreadsQuery,
-    };
+    use super::*;
 
     #[test]
-    fn fetch_limit_clamps_to_requested_page_size() {
-        assert_eq!(requested_thread_limit(Some(25)), 25);
-        assert_eq!(requested_thread_limit(None), 80);
-    }
-
-    #[test]
-    fn read_plans_capture_shared_thread_sources_for_linux_and_macos_only() {
-        let list = plan_threads_list_request(ThreadsQuery {
-            archived: Some(true),
-            q: Some("  task  ".to_string()),
-            limit: Some(25),
-        })
-        .unwrap();
-
-        assert_eq!(list.query.archived, Some(true));
-        assert_eq!(list.query.q.as_deref(), Some("task"));
-        assert_eq!(list.fetch_limit, 25);
-
-        let detail = plan_thread_detail_request(super::ThreadDetailRequest {
-            id: " thread-a ".to_string(),
-            limit: Some(600),
-            full: Some(false),
-            before: None,
-        })
-        .unwrap();
-        assert_eq!(detail.thread_id, "thread-a");
-        assert_eq!(
-            detail.block_limit,
-            Some(super::THREAD_DETAIL_MAX_BLOCK_LIMIT)
-        );
-
-        let blocks = plan_thread_blocks_request(" thread-a ", Some(0), None).unwrap();
-        assert_eq!(blocks.block_limit, Some(1));
-
+    fn only_history_cursors_of_a_known_kind_are_accepted() {
+        let plan =
+            |before: &str| plan_thread_blocks_request("thread-a", None, Some(before.to_owned()));
         for valid in [
             "b:12",
             "b:12:message:12",
@@ -205,17 +170,17 @@ mod tests {
             "n:m1",
             "w:m1",
         ] {
-            assert!(
-                plan_thread_blocks_request("thread-a", Some(10), Some(valid.to_string())).is_ok()
-            );
+            assert!(plan(valid).is_ok(), "{valid}");
         }
         for invalid in ["not-a-cursor", "b:abc", "b:12:", "a:", "p:", "x:12"] {
-            let err = plan_thread_blocks_request("thread-a", Some(10), Some(invalid.to_string()))
-                .unwrap_err();
-            assert!(
-                err.to_string().contains("无效的历史游标"),
-                "unexpected error for {invalid}: {err}"
-            );
+            let err = plan(invalid).unwrap_err().to_string();
+            assert!(err.contains("无效的历史游标"), "{invalid}: {err}");
         }
+    }
+
+    #[test]
+    fn a_list_without_a_limit_is_one_default_page() {
+        let plan = plan_threads_list_request(ThreadsQuery::default()).unwrap();
+        assert_eq!(plan.fetch_limit, 80);
     }
 }

@@ -218,128 +218,112 @@ impl SessionUseCases {
     }
 
     pub fn bulk_preview(&self, request: SessionBatchRequest) -> Result<SessionBatchPreview> {
-        validate(request.provider, request.operation, &request.session_keys)?;
-        if request.provider == SessionProvider::Codex
-            && request.operation == SessionOperation::Delete
-        {
-            let items = selected_codex::tree::preview_batch(
+        let SessionBatchRequest {
+            provider,
+            operation,
+            session_keys: keys,
+            include_descendants,
+        } = request;
+        validate(provider, operation, &keys)?;
+        let grok =
+            (provider == SessionProvider::Grok).then(|| grok::DeletionContext::new(&self.grok));
+        let previews: Vec<Result<SessionBatchItem>> = match provider {
+            SessionProvider::Grokbot => unreachable!("rejected by validate"),
+            SessionProvider::Codex if operation == SessionOperation::Delete => {
+                selected_codex::tree::preview_batch(&self.codex, &keys, include_descendants)
+                    .into_iter()
+                    .zip(&keys)
+                    .map(|(preview, key)| {
+                        let tree = preview?;
+                        let p = tree.selected;
+                        Ok(SessionBatchItem {
+                            descendants: tree.ids.into_iter().filter(|id| id != key).collect(),
+                            warnings: tree.warnings,
+                            ..allowed_item(key, p.id, p.title, p.paths, p.bytes, p.fingerprint)
+                        })
+                    })
+                    .collect()
+            }
+            SessionProvider::Codex => selected_codex::preview_archives(
                 &self.codex,
-                &request.session_keys,
-                request.include_descendants,
+                &keys,
+                operation == SessionOperation::Archive,
             )
             .into_iter()
-            .zip(&request.session_keys)
+            .zip(&keys)
             .map(|(preview, key)| {
-                preview
-                    .map(|tree| SessionBatchItem {
-                        session_key: key.clone(),
-                        id: tree.selected.id,
-                        title: tree.selected.title,
-                        paths: tree.selected.paths,
-                        bytes: tree.selected.bytes,
-                        allowed: true,
-                        reason: None,
-                        fingerprint: Some(tree.selected.fingerprint),
-                        descendants: tree.ids.into_iter().filter(|id| id != key).collect(),
-                        warnings: tree.warnings,
-                    })
-                    .unwrap_or_else(|error| {
-                        self.blocked_item(request.provider, key, format!("{error:#}"), None)
-                    })
-            })
-            .collect();
-            return Ok(SessionBatchPreview {
-                provider: request.provider,
-                operation: request.operation,
-                items,
-            });
-        }
-        let batch = match request.provider {
-            SessionProvider::Codex => Some(
-                selected_codex::preview_archives(
-                    &self.codex,
-                    &request.session_keys,
-                    request.operation == SessionOperation::Archive,
-                )
-                .into_iter()
-                .map(|preview| {
-                    preview.map(|p| SessionBatchItem {
-                        session_key: p.id.clone(),
-                        id: p.id,
-                        title: p.title,
-                        paths: p.paths,
-                        bytes: p.bytes,
-                        allowed: true,
-                        reason: None,
-                        fingerprint: Some(p.fingerprint),
-                        descendants: Vec::new(),
-                        warnings: Vec::new(),
-                    })
-                })
-                .collect::<Vec<_>>(),
-            ),
-            SessionProvider::Antigravity => Some(crate::antigravity::sessions::preview_batch(
-                &self.antigravity,
-                &request.session_keys,
-                request.operation,
-                request.include_descendants,
-            )),
-            SessionProvider::Dsh if request.operation == SessionOperation::Delete => {
-                Some(crate::dsh::sessions::preview_delete_batch(
-                    &self.dsh,
-                    &request.session_keys,
-                    request.include_descendants,
-                ))
-            }
-            SessionProvider::Pi => Some(crate::pi::sessions::preview_delete_batch(
-                &self.pi,
-                &request.session_keys,
-            )),
-            _ => None,
-        };
-        if let Some(batch) = batch {
-            let items = batch
-                .into_iter()
-                .zip(&request.session_keys)
-                .map(|(item, key)| {
-                    item.unwrap_or_else(|error| {
-                        self.blocked_item(request.provider, key, format!("{error:#}"), None)
-                    })
-                })
-                .collect();
-            return Ok(SessionBatchPreview {
-                provider: request.provider,
-                operation: request.operation,
-                items,
-            });
-        }
-        let grok = (request.provider == SessionProvider::Grok)
-            .then(|| grok::DeletionContext::new(&self.grok));
-        let claude = (request.provider == SessionProvider::Claude).then(|| {
-            let mut context = crate::claude::DeletionContext::new(&self.claude)?;
-            context.select_preview(&self.claude, &request.session_keys);
-            Ok(context)
-        });
-        let items = request
-            .session_keys
-            .iter()
-            .map(|key| {
-                self.preview_one(
-                    request.provider,
-                    request.operation,
+                let p = preview?;
+                Ok(allowed_item(
                     key,
-                    request.include_descendants,
-                    grok.as_ref(),
-                    claude.as_ref(),
-                )
-                .unwrap_or_else(|error| {
-                    self.blocked_item(request.provider, key, format!("{error:#}"), grok.as_ref())
+                    p.id,
+                    p.title,
+                    p.paths,
+                    p.bytes,
+                    p.fingerprint,
+                ))
+            })
+            .collect(),
+            SessionProvider::Claude => {
+                let context =
+                    crate::claude::DeletionContext::new(&self.claude).map(|mut context| {
+                        context.select_preview(&self.claude, &keys);
+                        context
+                    });
+                keys.iter()
+                    .map(|key| {
+                        let context = context
+                            .as_ref()
+                            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                        let p = context.preview(&self.claude, key)?;
+                        Ok(SessionBatchItem {
+                            warnings: p.warnings.unwrap_or_default(),
+                            ..allowed_item(key, p.id, p.title, p.paths, p.bytes, p.fingerprint)
+                        })
+                    })
+                    .collect()
+            }
+            SessionProvider::Grok => {
+                let context = grok.as_ref().expect("Grok deletion context");
+                keys.iter()
+                    .map(|key| {
+                        let p = context.preview(key)?;
+                        Ok(allowed_item(
+                            key,
+                            p.id,
+                            p.title,
+                            vec![p.path],
+                            p.bytes,
+                            p.fingerprint,
+                        ))
+                    })
+                    .collect()
+            }
+            SessionProvider::Antigravity => crate::antigravity::sessions::preview_batch(
+                &self.antigravity,
+                &keys,
+                operation,
+                include_descendants,
+            ),
+            SessionProvider::Dsh => crate::dsh::sessions::preview_batch(
+                &self.dsh,
+                &keys,
+                operation,
+                include_descendants,
+            ),
+            SessionProvider::Pi => crate::pi::sessions::preview_delete_batch(&self.pi, &keys),
+        };
+        let items = previews
+            .into_iter()
+            .zip(&keys)
+            .map(|(item, key)| {
+                item.unwrap_or_else(|error| {
+                    self.blocked_item(provider, key, format!("{error:#}"), grok.as_ref())
                 })
             })
             .collect();
         Ok(SessionBatchPreview {
-            provider: request.provider,
-            operation: request.operation,
+            provider,
+            operation,
             items,
         })
     }
@@ -351,18 +335,6 @@ impl SessionUseCases {
         reason: String,
         grok: Option<&grok::DeletionContext>,
     ) -> SessionBatchItem {
-        let mut item = SessionBatchItem {
-            session_key: key.to_string(),
-            id: key.to_string(),
-            title: key.to_string(),
-            paths: vec![],
-            bytes: 0,
-            allowed: false,
-            reason: Some(reason),
-            fingerprint: None,
-            descendants: vec![],
-            warnings: vec![],
-        };
         let summary = match provider {
             SessionProvider::Grokbot => None,
             SessionProvider::Claude => {
@@ -373,19 +345,9 @@ impl SessionUseCases {
             SessionProvider::Codex => codex::local_thread_summary(&self.codex, key)
                 .ok()
                 .flatten()
-                .map(|s| {
-                    (
-                        s.id,
-                        s.title,
-                        s.rollout_path.into_iter().collect::<Vec<_>>(),
-                    )
-                }),
+                .map(|s| (s.id, s.title, s.rollout_path.into_iter().collect())),
             SessionProvider::Grok => grok
-                .map_or_else(
-                    || grok::grok_session_summary(&self.grok, key),
-                    |context| context.summary(key),
-                )
-                .ok()
+                .and_then(|context| context.summary(key).ok())
                 .map(|s| (s.id, s.title, vec![s.path])),
             SessionProvider::Antigravity => {
                 crate::antigravity::sessions::session_summary_without_storage(
@@ -406,306 +368,248 @@ impl SessionUseCases {
                     .map(|s| (s.id, s.title, vec![s.path]))
             }
         };
-        if let Some((id, title, paths)) = summary {
-            item.id = id;
-            item.title = title;
-            item.paths = paths;
-            item.bytes = crate::session_delete::size(&item.paths).1;
-        }
-        item
-    }
-
-    fn preview_one(
-        &self,
-        provider: SessionProvider,
-        operation: SessionOperation,
-        key: &str,
-        include_descendants: bool,
-        grok: Option<&grok::DeletionContext>,
-        claude: Option<&Result<crate::claude::DeletionContext>>,
-    ) -> Result<SessionBatchItem> {
-        let mut warnings = Vec::new();
-        let (id, title, paths, bytes, fingerprint) = match provider {
-            SessionProvider::Grokbot => anyhow::bail!("Grok Bot 仅支持阅读"),
-            SessionProvider::Claude => {
-                let p = claude
-                    .expect("Claude deletion context")
-                    .as_ref()
-                    .map_err(|error| anyhow::anyhow!("{error:#}"))?
-                    .preview(&self.claude, key)?;
-                warnings = p.warnings.unwrap_or_default();
-                (p.id, p.title, p.paths, p.bytes, p.fingerprint)
-            }
-            SessionProvider::Codex | SessionProvider::Antigravity | SessionProvider::Pi => {
-                unreachable!("provider preview handled as a batch")
-            }
-            SessionProvider::Grok => {
-                let p = grok.map_or_else(
-                    || grok::preview_grok_delete(&self.grok, key),
-                    |context| context.preview(key),
-                )?;
-                (p.id, p.title, vec![p.path], p.bytes, p.fingerprint)
-            }
-            SessionProvider::Dsh => {
-                return crate::dsh::sessions::preview_batch_item(
-                    &self.dsh,
-                    key,
-                    operation,
-                    include_descendants,
-                );
-            }
-        };
-        Ok(SessionBatchItem {
-            session_key: key.to_string(),
+        let (id, title, paths) =
+            summary.unwrap_or_else(|| (key.to_owned(), key.to_owned(), Vec::new()));
+        SessionBatchItem {
+            session_key: key.to_owned(),
             id,
             title,
+            bytes: crate::session_delete::size(&paths).1,
             paths,
-            bytes,
-            allowed: true,
-            reason: None,
-            fingerprint: Some(fingerprint),
+            allowed: false,
+            reason: Some(reason),
+            fingerprint: None,
             descendants: Vec::new(),
-            warnings,
-        })
+            warnings: Vec::new(),
+        }
     }
 
     pub fn bulk_execute(&self, request: SessionBatchExecuteRequest) -> Result<SessionBatchResult> {
-        let keys = request
-            .items
-            .iter()
-            .map(|item| item.session_key.clone())
-            .collect::<Vec<_>>();
-        validate(request.provider, request.operation, &keys)?;
+        let SessionBatchExecuteRequest {
+            provider,
+            operation,
+            items,
+            confirmed,
+            include_descendants,
+        } = request;
+        let keys: Vec<_> = items.iter().map(|item| item.session_key.clone()).collect();
+        validate(provider, operation, &keys)?;
         ensure!(
-            request.operation != SessionOperation::Delete || request.confirmed,
+            operation != SessionOperation::Delete || confirmed,
             "删除需要明确确认"
         );
-        if request.operation == SessionOperation::Delete
-            && matches!(
-                request.provider,
-                SessionProvider::Codex | SessionProvider::Claude | SessionProvider::Grok
-            )
-        {
-            return Ok(self.bulk_delete_native(&request));
-        }
-        // Codex archive/restore verifies its whole batch against one inventory.
-        let mut archives = if request.provider == SessionProvider::Codex {
-            let targets: Vec<_> = request
-                .items
-                .iter()
-                .map(|item| (item.session_key.as_str(), item.fingerprint.as_str()))
-                .collect();
-            selected_codex::execute_archives(
-                &self.codex,
-                &targets,
-                request.operation == SessionOperation::Archive,
-            )
-        } else {
-            Vec::new()
-        }
-        .into_iter();
-        // Pi judges every item against one catalog renewed each second.
-        let mut pi_batch = crate::pi::sessions::DeleteBatch::new(&self.pi);
-        let mut results = Vec::new();
-        for item in &request.items {
-            let mut result = SessionBatchItemResult {
-                session_key: item.session_key.clone(),
-                status: "succeeded".into(),
-                message: None,
-                deleted_ids: vec![],
-                residuals: vec![],
-            };
-            let action = (|| -> Result<()> {
-                if matches!(
-                    request.provider,
-                    SessionProvider::Antigravity | SessionProvider::Dsh | SessionProvider::Pi
-                ) {
-                    let outcome = match request.provider {
-                        SessionProvider::Antigravity => {
-                            crate::antigravity::sessions::execute_batch_item(
-                                &self.antigravity,
-                                &item.session_key,
-                                request.operation,
-                                &item.descendants,
-                                request.include_descendants,
-                            )?
-                        }
-                        SessionProvider::Dsh => crate::dsh::sessions::execute_batch_item(
-                            &self.dsh,
-                            &item.session_key,
-                            request.operation,
-                            &item.descendants,
-                            request.include_descendants,
-                        )?,
-                        SessionProvider::Pi => pi_batch.delete(&item.session_key)?,
-                        _ => unreachable!(),
-                    };
-                    result.status = outcome.status;
-                    result.deleted_ids = outcome.deleted_ids;
-                    result.residuals = outcome.residuals;
-                    result.message = outcome.message;
-                    return Ok(());
-                }
-                if request.operation != SessionOperation::Delete {
-                    return archives.next().expect("one archive result per item");
-                }
-                unreachable!("native deletion was handled as a batch")
-            })();
-            if let Err(error) = action {
-                result.status = if request.operation == SessionOperation::Delete {
-                    "failed"
-                } else {
-                    "blocked"
-                }
-                .into();
-                result.message = Some(format!("{error:#}"));
-            } else if !result.residuals.is_empty() {
-                result.status = "failed".into();
-                result
-                    .message
-                    .get_or_insert_with(|| "部分内容未删除，请查看逐项结果".into());
+        let results: Vec<Result<SessionBatchItemResult>> = match provider {
+            SessionProvider::Grokbot => unreachable!("rejected by validate"),
+            SessionProvider::Codex if operation == SessionOperation::Delete => {
+                self.delete_codex(&items, include_descendants)
             }
-            results.push(result);
-        }
-        Ok(SessionBatchResult { items: results })
-    }
-    fn bulk_delete_native(&self, request: &SessionBatchExecuteRequest) -> SessionBatchResult {
-        use selected_codex::tree::DeleteOutcome;
-        let outcomes: Vec<Result<DeleteOutcome>> = match request.provider {
-            SessionProvider::Claude => crate::claude::execute_claude_delete_batch(
-                &self.claude,
-                request
-                    .items
+            // Verifies its whole batch against one inventory.
+            SessionProvider::Codex => {
+                let targets: Vec<_> = items
+                    .iter()
+                    .map(|item| (item.session_key.as_str(), item.fingerprint.as_str()))
+                    .collect();
+                selected_codex::execute_archives(
+                    &self.codex,
+                    &targets,
+                    operation == SessionOperation::Archive,
+                )
+                .into_iter()
+                .map(|result| result.map(|()| item_result(Vec::new(), Vec::new(), None)))
+                .collect()
+            }
+            SessionProvider::Claude => {
+                let requests = items
                     .iter()
                     .map(|item| crate::claude::ClaudeDeleteRequest {
                         session_key: item.session_key.clone(),
                         confirmed: true,
                         fingerprint: item.fingerprint.clone(),
                     })
-                    .collect(),
-            )
-            .into_iter()
-            .map(|result| {
-                result.map(|result| DeleteOutcome {
-                    deleted_ids: if result.deleted {
-                        vec![result.session_key]
-                    } else {
-                        vec![]
-                    },
-                    residuals: result.residuals,
-                    deleted_bytes: result.bytes,
-                    error: None,
-                })
-            })
-            .collect(),
-            SessionProvider::Grok => grok::execute_grok_delete_batch(
-                &self.grok,
-                request
-                    .items
+                    .collect();
+                crate::claude::execute_claude_delete_batch(&self.claude, requests)
+                    .into_iter()
+                    .map(|result| {
+                        let r = result?;
+                        let deleted = r.deleted.then_some(r.session_key);
+                        Ok(item_result(
+                            deleted.into_iter().collect(),
+                            r.residuals,
+                            None,
+                        ))
+                    })
+                    .collect()
+            }
+            SessionProvider::Grok => {
+                let requests = items
                     .iter()
                     .map(|item| grok::GrokDeleteRequest {
                         id: item.session_key.clone(),
                         confirmed: true,
                         fingerprint: item.fingerprint.clone(),
                     })
-                    .collect(),
-            )
-            .into_iter()
-            .map(|result| {
-                result.map(|result| DeleteOutcome {
-                    deleted_ids: if result.deleted {
-                        vec![result.id]
-                    } else {
-                        vec![]
-                    },
-                    residuals: result.residuals,
-                    deleted_bytes: result.bytes,
-                    error: None,
-                })
-            })
-            .collect(),
-            SessionProvider::Codex => {
-                let edges = if request.include_descendants {
-                    selected_codex::tree::spawn_edges(&self.codex)
-                } else {
-                    Ok(Default::default())
-                };
-                let selections: Vec<Result<Vec<String>>> = request
-                    .items
-                    .iter()
-                    .map(|item| {
-                        let edges = edges.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-                        let verified: HashSet<_> = selected_codex::tree::descendants_from_edges(
-                            edges,
-                            std::slice::from_ref(&item.session_key),
-                        )?
-                        .into_iter()
-                        .collect();
-                        for child in &item.descendants {
-                            ensure!(
-                                request.include_descendants
-                                    && child != &item.session_key
-                                    && verified.contains(child),
-                                "子线程 {child} 不在当前主线程名下，请重新预览"
-                            );
-                        }
-                        let mut ids = vec![item.session_key.clone()];
-                        ids.extend(item.descendants.iter().cloned());
-                        Ok(ids)
-                    })
                     .collect();
-                let valid: Vec<_> = selections
-                    .iter()
-                    .filter_map(|item| item.as_ref().ok())
-                    .cloned()
-                    .collect();
-                let mut results =
-                    selected_codex::tree::execute_batch(&self.codex, &valid).into_iter();
-                selections
+                grok::execute_grok_delete_batch(&self.grok, requests)
                     .into_iter()
-                    .map(|selection| {
-                        selection.and_then(|_| {
-                            results.next().expect("one result per validated selection")
-                        })
+                    .map(|result| {
+                        let r = result?;
+                        let deleted = r.deleted.then_some(r.id);
+                        Ok(item_result(
+                            deleted.into_iter().collect(),
+                            r.residuals,
+                            None,
+                        ))
                     })
                     .collect()
             }
-            _ => unreachable!(),
-        };
-        SessionBatchResult {
-            items: request
-                .items
+            SessionProvider::Antigravity => items
                 .iter()
-                .zip(outcomes)
-                .map(|(item, outcome)| {
-                    let mut result = SessionBatchItemResult {
-                        session_key: item.session_key.clone(),
-                        status: "succeeded".into(),
-                        message: None,
-                        deleted_ids: vec![],
-                        residuals: vec![],
-                    };
-                    match outcome {
-                        Ok(outcome) => {
-                            result.deleted_ids = outcome.deleted_ids;
-                            result.residuals = outcome.residuals;
-                            result.message = outcome.error;
-                            if !result.residuals.is_empty() {
-                                result.status = "failed".into();
-                                result
-                                    .message
-                                    .get_or_insert_with(|| "部分内容未删除，请查看逐项结果".into());
-                            }
-                        }
-                        Err(error) => {
-                            result.status = "failed".into();
-                            result.message = Some(format!("{error:#}"));
-                        }
-                    }
-                    result
+                .map(|item| {
+                    crate::antigravity::sessions::execute_batch_item(
+                        &self.antigravity,
+                        &item.session_key,
+                        operation,
+                        &item.descendants,
+                        include_descendants,
+                    )
                 })
                 .collect(),
-        }
+            SessionProvider::Dsh => {
+                let mut batch = crate::dsh::sessions::Batch::new(&self.dsh);
+                items
+                    .iter()
+                    .map(|item| {
+                        batch.execute(
+                            &item.session_key,
+                            operation,
+                            &item.descendants,
+                            include_descendants,
+                        )
+                    })
+                    .collect()
+            }
+            SessionProvider::Pi => {
+                let mut batch = crate::pi::sessions::DeleteBatch::new(&self.pi);
+                keys.iter().map(|key| batch.delete(key)).collect()
+            }
+        };
+        let items = keys
+            .into_iter()
+            .zip(results)
+            .map(|(session_key, result)| match result {
+                Ok(mut result) => {
+                    result.session_key = session_key;
+                    if !result.residuals.is_empty() {
+                        result.status = "failed".into();
+                        result
+                            .message
+                            .get_or_insert_with(|| "部分内容未删除，请查看逐项结果".into());
+                    }
+                    result
+                }
+                Err(error) => SessionBatchItemResult {
+                    session_key,
+                    status: if operation == SessionOperation::Delete {
+                        "failed"
+                    } else {
+                        "blocked"
+                    }
+                    .into(),
+                    message: Some(format!("{error:#}")),
+                    deleted_ids: Vec::new(),
+                    residuals: Vec::new(),
+                },
+            })
+            .collect();
+        Ok(SessionBatchResult { items })
+    }
+
+    fn delete_codex(
+        &self,
+        items: &[SessionBatchSelection],
+        include_descendants: bool,
+    ) -> Vec<Result<SessionBatchItemResult>> {
+        let edges = if include_descendants {
+            selected_codex::tree::spawn_edges(&self.codex)
+        } else {
+            Ok(Default::default())
+        };
+        let selections: Vec<Result<Vec<String>>> = items
+            .iter()
+            .map(|item| {
+                let edges = edges.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                let verified: HashSet<_> = selected_codex::tree::descendants_from_edges(
+                    edges,
+                    std::slice::from_ref(&item.session_key),
+                )?
+                .into_iter()
+                .collect();
+                for child in &item.descendants {
+                    ensure!(
+                        include_descendants
+                            && child != &item.session_key
+                            && verified.contains(child),
+                        "子线程 {child} 不在当前主线程名下，请重新预览"
+                    );
+                }
+                let mut ids = vec![item.session_key.clone()];
+                ids.extend(item.descendants.iter().cloned());
+                Ok(ids)
+            })
+            .collect();
+        let valid: Vec<_> = selections
+            .iter()
+            .filter_map(|item| item.as_ref().ok())
+            .cloned()
+            .collect();
+        let mut results = selected_codex::tree::execute_batch(&self.codex, &valid).into_iter();
+        selections
+            .into_iter()
+            .map(|selection| {
+                selection?;
+                let r = results
+                    .next()
+                    .expect("one result per validated selection")?;
+                Ok(item_result(r.deleted_ids, r.residuals, r.error))
+            })
+            .collect()
+    }
+}
+
+fn allowed_item(
+    key: &str,
+    id: String,
+    title: String,
+    paths: Vec<PathBuf>,
+    bytes: u64,
+    fingerprint: String,
+) -> SessionBatchItem {
+    SessionBatchItem {
+        session_key: key.to_owned(),
+        id,
+        title,
+        paths,
+        bytes,
+        allowed: true,
+        reason: None,
+        fingerprint: Some(fingerprint),
+        descendants: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+/// The caller names the item and marks it failed when residuals are left.
+fn item_result(
+    deleted_ids: Vec<String>,
+    residuals: Vec<String>,
+    message: Option<String>,
+) -> SessionBatchItemResult {
+    SessionBatchItemResult {
+        session_key: String::new(),
+        status: "succeeded".into(),
+        message,
+        deleted_ids,
+        residuals,
     }
 }
 
@@ -713,28 +617,24 @@ impl SessionUseCases {
 mod tests {
     use super::*;
 
+    fn service(root: &std::path::Path) -> SessionUseCases {
+        let paths = crate::services::cleanup::UnifiedCleanupPaths::isolated(root);
+        SessionUseCases {
+            platform: crate::platform::PlatformPaths::desktop_current().unwrap(),
+            codex: paths.codex,
+            grok: paths.grok,
+            claude: paths.claude,
+            antigravity: paths.antigravity,
+            dsh: paths.dsh,
+            pi: paths.pi,
+        }
+    }
+
     #[test]
     fn delete_accepts_over_one_hundred_targets_and_optional_fingerprints() {
         let root =
             std::env::temp_dir().join(format!("agenthub-bulk-delete-{}", uuid::Uuid::new_v4()));
-        let service = SessionUseCases {
-            platform: crate::platform::PlatformPaths::desktop_current().unwrap(),
-            codex: CodexPaths::new(root.join("codex")),
-            grok: GrokPaths {
-                home: root.join("grok"),
-            },
-            claude: crate::claude::ClaudePaths {
-                config: root.join("claude"),
-                projects: root.join("claude/projects"),
-            },
-            antigravity: crate::antigravity::sessions::AntigravityPaths::offline(
-                root.join("antigravity"),
-            ),
-            dsh: crate::dsh::DshPaths {
-                home: root.join("dsh"),
-            },
-            pi: crate::pi::PiPaths::at(root.join("pi")),
-        };
+        let service = service(&root);
         let keys = (0..101)
             .map(|_| uuid::Uuid::new_v4().to_string())
             .collect::<Vec<_>>();
@@ -764,24 +664,7 @@ mod tests {
     fn bulk_execute_rejects_forged_descendants_across_codex_and_antigravity() {
         let root =
             std::env::temp_dir().join(format!("agenthub-forged-desc-{}", uuid::Uuid::new_v4()));
-        let service = SessionUseCases {
-            platform: crate::platform::PlatformPaths::desktop_current().unwrap(),
-            codex: CodexPaths::new(root.join("codex")),
-            grok: GrokPaths {
-                home: root.join("grok"),
-            },
-            claude: crate::claude::ClaudePaths {
-                config: root.join("claude"),
-                projects: root.join("claude/projects"),
-            },
-            antigravity: crate::antigravity::sessions::AntigravityPaths::offline(
-                root.join("antigravity"),
-            ),
-            dsh: crate::dsh::DshPaths {
-                home: root.join("dsh"),
-            },
-            pi: crate::pi::PiPaths::at(root.join("pi")),
-        };
+        let service = service(&root);
         let codex_a = uuid::Uuid::new_v4().to_string();
         let codex_b = uuid::Uuid::new_v4().to_string();
         let codex_dir = service.codex.sessions_dir().join("2026/10/29");
@@ -857,24 +740,7 @@ mod tests {
     fn codex_archive_batch_blocks_only_the_target_changed_after_preview() {
         let root =
             std::env::temp_dir().join(format!("agenthub-archive-execute-{}", uuid::Uuid::new_v4()));
-        let service = SessionUseCases {
-            platform: crate::platform::PlatformPaths::desktop_current().unwrap(),
-            codex: CodexPaths::new(root.join("codex")),
-            grok: GrokPaths {
-                home: root.join("grok"),
-            },
-            claude: crate::claude::ClaudePaths {
-                config: root.join("claude"),
-                projects: root.join("claude/projects"),
-            },
-            antigravity: crate::antigravity::sessions::AntigravityPaths::offline(
-                root.join("antigravity"),
-            ),
-            dsh: crate::dsh::DshPaths {
-                home: root.join("dsh"),
-            },
-            pi: crate::pi::PiPaths::at(root.join("pi")),
-        };
+        let service = service(&root);
         std::fs::create_dir_all(service.codex.sessions_dir()).unwrap();
         let conn = rusqlite::Connection::open(service.codex.state_db()).unwrap();
         conn.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,rollout_path TEXT,source TEXT,status TEXT,archived INTEGER,archived_at INTEGER);").unwrap();

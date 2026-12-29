@@ -21,6 +21,12 @@ use std::{
 
 const INDEX_LIMIT: u64 = 16 * 1024 * 1024;
 const HEADER_LIMIT: u64 = 1024 * 1024;
+/// Shared directory next to the project directories, not a project itself.
+const RESUME_PINS: &str = "resume-pins";
+
+/// How long an observation of sessions or processes serves the items of a
+/// batch before it is made again.
+const BATCH_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub struct DshPaths {
@@ -257,15 +263,24 @@ fn registry(paths: &DshPaths) -> Result<Option<Registry>> {
     }))
 }
 
-fn header(path: &Path, compressed: bool, id: &str) -> Result<Option<String>> {
-    let file = regular_file(path)?;
-    let reader: Box<dyn Read> = if compressed {
+/// Reads a log through all of its frames when it is compressed.
+fn log_reader(file: File, compressed: bool) -> Result<Box<dyn Read>> {
+    Ok(if compressed {
         Box::new(zstd::stream::read::Decoder::new(file)?)
     } else {
         Box::new(file)
-    };
+    })
+}
+
+fn first_line(path: &Path, compressed: bool) -> Result<Vec<u8>> {
+    let reader = log_reader(regular_file(path)?, compressed)?;
     let mut line = Vec::new();
     BufReader::new(reader.take(HEADER_LIMIT + 1)).read_until(b'\n', &mut line)?;
+    Ok(line)
+}
+
+fn header(path: &Path, compressed: bool, id: &str) -> Result<Option<String>> {
+    let line = first_line(path, compressed)?;
     ensure!(
         line.len() as u64 <= HEADER_LIMIT && line.ends_with(b"\n"),
         "DSH 会话头不完整或过大"
@@ -343,6 +358,9 @@ fn inventory(paths: &DshPaths) -> Result<Inventory> {
     if directory(&root)? {
         for project in fs::read_dir(&root)? {
             let project = project?;
+            if project.file_name() == RESUME_PINS {
+                continue;
+            }
             if project.file_type()?.is_symlink() {
                 anyhow::bail!("DSH 会话项目目录包含链接，无法核验归档范围");
             }
@@ -451,6 +469,20 @@ pub(crate) fn preview_with_bytes(
         sizes.insert(candidate.id.clone(), bytes);
     }
     Ok((inv.plan, sizes))
+}
+
+/// Repeats `check` only once its last success is a second old. A failure is
+/// never remembered.
+fn once_a_second(check: impl Fn() -> Result<()>) -> impl Fn() -> Result<()> {
+    let passed = std::cell::Cell::new(None::<std::time::Instant>);
+    move || {
+        if passed.get().is_some_and(|at| at.elapsed() < BATCH_TTL) {
+            return Ok(());
+        }
+        check()?;
+        passed.set(Some(std::time::Instant::now()));
+        Ok(())
+    }
 }
 
 fn dsh_command(command: &str) -> bool {
@@ -576,44 +608,53 @@ fn save_registry(
     )
 }
 
-fn remove_cache(paths: &DshPaths, id: &str, outcome: &mut Outcome) -> Result<bool> {
-    let root = paths.home.join("storages/session_projcache");
-    if !directory(&root)? {
+/// Removes the entries of a shared directory that belong to one session.
+fn remove_entries(
+    directory_path: &Path,
+    owned: impl Fn(&str) -> bool,
+    outcome: &mut Outcome,
+) -> Result<bool> {
+    if !directory(directory_path)? {
         return Ok(true);
     }
-    let rows = root.join("sessions");
-    if !directory(&rows)? {
-        return Ok(true);
-    }
-    let name = format!("{id}.json");
-    let backup = format!("{name}.bak.");
-    for entry in fs::read_dir(rows)? {
+    for entry in fs::read_dir(directory_path)? {
         let entry = entry?;
-        let filename = entry.file_name();
-        let filename = filename.to_string_lossy();
-        if (filename == name
-            || filename
-                .strip_prefix(&backup)
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())))
-            && !outcome.remove_strict(&entry.path())
-        {
+        if owned(&entry.file_name().to_string_lossy()) && !outcome.remove_strict(&entry.path()) {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-pub(super) fn remove_dsh_cache_strict(paths: &DshPaths, id: &str, outcome: &mut Outcome) -> bool {
+fn remove_cache(paths: &DshPaths, id: &str, outcome: &mut Outcome) -> Result<bool> {
     let root = paths.home.join("storages/session_projcache");
-    let rows = root.join("sessions");
-    remove_cache(paths, id, outcome).unwrap_or_else(|err| {
-        let dir = if root.is_dir() { rows } else { root };
-        outcome.residuals.push(format!("{}: {err}", dir.display()));
-        false
-    })
+    if !directory(&root)? {
+        return Ok(true);
+    }
+    let name = format!("{id}.json");
+    let backup = format!("{name}.bak.");
+    remove_entries(
+        &root.join("sessions"),
+        |entry| {
+            entry == name
+                || entry
+                    .strip_prefix(&backup)
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        },
+        outcome,
+    )
 }
 
-fn remove_session(path: &Path, outcome: &mut Outcome) -> Result<bool> {
+fn remove_pins(paths: &DshPaths, id: &str, outcome: &mut Outcome) -> Result<bool> {
+    let prefix = format!("{id}.");
+    remove_entries(
+        &paths.home.join("sessions").join(RESUME_PINS),
+        |entry| entry == id || entry.starts_with(&prefix),
+        outcome,
+    )
+}
+
+fn remove_directory(path: &Path, outcome: &mut Outcome) -> Result<bool> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
@@ -641,18 +682,58 @@ fn remove_session(path: &Path, outcome: &mut Outcome) -> Result<bool> {
     Ok(outcome.residuals.len() == before)
 }
 
-pub(super) fn remove_dsh_session_strict(path: &Path, outcome: &mut Outcome) -> bool {
-    remove_session(path, outcome).unwrap_or_else(|err| {
-        outcome.residuals.push(format!("{}: {err}", path.display()));
-        false
+/// Removes everything one session owns, and reports whether nothing is left.
+/// The directory that identifies the session goes last: after a failure the
+/// next attempt still finds it.
+fn remove_session<'a>(
+    paths: &DshPaths,
+    id: &str,
+    directories: impl IntoIterator<Item = &'a Path>,
+    outcome: &mut Outcome,
+) -> bool {
+    let shared = [
+        ("投影缓存", remove_cache as fn(_, _, &mut _) -> _),
+        ("恢复标记", remove_pins),
+    ];
+    for (name, remove) in shared {
+        match remove(paths, id, outcome) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(error) => {
+                outcome.residuals.push(format!("{name}：{error}"));
+                return false;
+            }
+        }
+    }
+    directories.into_iter().all(|path| {
+        remove_directory(path, outcome).unwrap_or_else(|error| {
+            outcome
+                .residuals
+                .push(format!("{}: {error}", path.display()));
+            false
+        })
     })
+}
+
+/// Orders sessions so that each one follows all of its descendants. A session
+/// whose descendant could not be removed has to stay: it is the only link
+/// from the root to that descendant.
+fn leaf_first<'a>(ids: &mut [String], parent_of: impl Fn(&str) -> Option<&'a str>) {
+    ids.sort_by_cached_key(|id| {
+        let mut ancestors = BTreeSet::new();
+        let mut parent = parent_of(id);
+        while let Some(id) = parent.filter(|id| ancestors.insert(*id)) {
+            parent = parent_of(id);
+        }
+        (std::cmp::Reverse(ancestors.len()), id.clone())
+    });
 }
 
 pub fn execute(
     paths: &DshPaths,
     request: DshArchiveDeleteRequest,
 ) -> Result<DshArchiveDeleteResult> {
-    execute_checked(paths, request, require_stopped)
+    execute_checked(paths, request, once_a_second(require_stopped))
 }
 
 fn execute_checked(
@@ -693,9 +774,20 @@ fn execute_checked(
         .iter()
         .map(|c| (c.id.as_str(), c))
         .collect();
+    let mut children = BTreeMap::<&str, Vec<&str>>::new();
+    for candidate in &inventory.plan.candidates {
+        if let Some(parent) = &candidate.parent_id {
+            children.entry(parent).or_default().push(&candidate.id);
+        }
+    }
+    let mut ordered: Vec<_> = targets.keys().cloned().collect();
+    leaf_first(&mut ordered, |id| {
+        inventory.sessions.get(id)?.parent.as_deref()
+    });
     let mut deleted = BTreeSet::new();
     let mut stopped = None;
-    for (id, archive_id) in targets {
+    for id in ordered {
+        let archive_id = &targets[&id];
         let mut item = HiddenThreadItemResult {
             id: id.clone(),
             status: "skipped".into(),
@@ -711,11 +803,18 @@ fn execute_checked(
             item.reason = Some(reason.clone());
         } else if let Some(candidate) = allowed
             .get(id.as_str())
-            .filter(|c| c.archive_id == archive_id)
+            .filter(|c| &c.archive_id == archive_id)
         {
+            // A child that failed, changed, or appeared after the preview.
+            let child_left = children
+                .get(id.as_str())
+                .is_some_and(|children| children.iter().any(|child| !deleted.contains(*child)));
             if let Some(reason) = &candidate.reason {
                 item.status = "failed".into();
                 item.reason = Some(reason.clone());
+            } else if child_left {
+                item.status = "failed".into();
+                item.reason = Some("仍有未确认或未清理的子线程，请重新预览后重试".into());
             } else {
                 let mut outcome = Outcome::default();
                 let session = inventory.sessions.get(&id);
@@ -730,18 +829,11 @@ fn execute_checked(
                     result.items.push(item);
                     continue;
                 }
-                if let Err(error) = remove_cache(paths, &id, &mut outcome) {
-                    outcome.residuals.push(format!("投影缓存：{error}"));
-                }
-                if outcome.residuals.is_empty() {
-                    if let Some(session) = session {
-                        for path in &session.directories {
-                            if let Err(error) = remove_session(path, &mut outcome) {
-                                outcome.residuals.push(format!("会话文件：{error}"));
-                            }
-                        }
-                    }
-                }
+                let directories = session
+                    .into_iter()
+                    .flat_map(|session| &session.directories)
+                    .map(PathBuf::as_path);
+                remove_session(paths, &id, directories, &mut outcome);
                 outcome.finish();
                 result.deleted_bytes += outcome.bytes;
                 if outcome.residuals.is_empty() {
@@ -757,37 +849,6 @@ fn execute_checked(
             item.reason = Some("线程已恢复或不再属于本次归档范围".into());
         }
         result.items.push(item);
-    }
-    // Keep an archived root discoverable until every confirmed descendant is
-    // removed. A descendant created after preview is never silently included.
-    for root in &index.archived {
-        if !deleted.contains(root) {
-            continue;
-        }
-        let remaining = inventory.plan.candidates.iter().any(|candidate| {
-            if deleted.contains(&candidate.id) {
-                return false;
-            }
-            let mut parent = candidate.parent_id.as_ref();
-            let mut seen = BTreeSet::new();
-            while let Some(id) = parent {
-                if id == root {
-                    return true;
-                }
-                if !seen.insert(id) {
-                    break;
-                }
-                parent = inventory.sessions.get(id).and_then(|s| s.parent.as_ref());
-            }
-            false
-        });
-        if remaining {
-            deleted.remove(root);
-            if let Some(item) = result.items.iter_mut().find(|i| &i.id == root) {
-                item.status = "failed".into();
-                item.reason = Some("仍有未确认或未清理的子线程，请重新预览后重试".into());
-            }
-        }
     }
     let mut value = index.value.clone();
     remove_references(&mut value, &deleted);

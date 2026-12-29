@@ -40,7 +40,7 @@ const STOP_QUIET_MS: i64 = 15_000;
 const FAILURE_QUIET_MS: i64 = 75_000;
 /// Unregistered sessions untouched for longer are reported without events,
 /// so a scan does not read the branch of every old session.
-const RECENT_MS: i64 = 24 * 60 * 60 * 1000;
+pub(super) const RECENT_MS: i64 = 24 * 60 * 60 * 1000;
 const BODY_CHARS: usize = 1200;
 const PROMPT_ID_BYTES: usize = 128;
 
