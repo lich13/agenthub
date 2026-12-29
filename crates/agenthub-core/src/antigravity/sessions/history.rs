@@ -582,18 +582,7 @@ pub(super) fn read_offline_transcript_events(
     paths: &AntigravityPaths,
     id: &str,
 ) -> Result<Vec<ProviderHistoryEvent>> {
-    let logs_dir = paths.brain_dir().join(id).join(".system_generated/logs");
-    let full = logs_dir.join("transcript_full.jsonl");
-    let compact = logs_dir.join("transcript.jsonl");
-    let chosen = if full.is_file() {
-        Some(full)
-    } else if compact.is_file() {
-        Some(compact)
-    } else {
-        None
-    };
-
-    if let Some(path) = chosen {
+    if let Some(path) = paths.transcript_path(id) {
         let file = crate::file_stamp::open_regular_nofollow(&path)?;
         let mut reader = BufReader::new(file);
         let mut events: Vec<ProviderHistoryEvent> = Vec::new();
@@ -1145,13 +1134,13 @@ pub(crate) fn load_events_from_source(
             Err(error) => return Err(error),
         }
     }
-    let logs = paths.brain_dir().join(id).join(".system_generated/logs");
+    let [full, compact] = paths.transcript_paths(id);
     let db = paths.conversations_dir().join(format!("{id}.db"));
     HISTORY_CACHE.read_sources(
         &paths.brain_dir().join(id).join("offline-history"),
         &[
-            logs.join("transcript_full.jsonl"),
-            logs.join("transcript.jsonl"),
+            full,
+            compact,
             db.clone(),
             crate::file_stamp::wal_sidecar_path(&db),
         ],

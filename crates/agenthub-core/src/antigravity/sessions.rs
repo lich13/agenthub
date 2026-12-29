@@ -266,15 +266,21 @@ impl AntigravityPaths {
         self.home.join("presence")
     }
 
-    pub fn canonical_path(&self, id: &str) -> PathBuf {
+    /// Where a conversation's transcript may be, the fuller one first.
+    pub(crate) fn transcript_paths(&self, id: &str) -> [PathBuf; 2] {
         let logs = self.brain_dir().join(id).join(".system_generated/logs");
-        let full = logs.join("transcript_full.jsonl");
-        if full.is_file() {
-            return full;
-        }
-        let compact = logs.join("transcript.jsonl");
-        if compact.is_file() {
-            return compact;
+        ["transcript_full.jsonl", "transcript.jsonl"].map(|name| logs.join(name))
+    }
+
+    pub(crate) fn transcript_path(&self, id: &str) -> Option<PathBuf> {
+        self.transcript_paths(id)
+            .into_iter()
+            .find(|path| path.is_file())
+    }
+
+    pub fn canonical_path(&self, id: &str) -> PathBuf {
+        if let Some(transcript) = self.transcript_path(id) {
+            return transcript;
         }
         let db = self.conversations_dir().join(format!("{id}.db"));
         if db.exists() {
@@ -539,16 +545,7 @@ fn read_transcript_tail_rows(
     id: &str,
 ) -> Option<(PathBuf, std::sync::Arc<Vec<Value>>)> {
     use std::io::{Seek, SeekFrom};
-    let logs = paths.brain_dir().join(id).join(".system_generated/logs");
-    let full = logs.join("transcript_full.jsonl");
-    let compact = logs.join("transcript.jsonl");
-    let chosen = if full.is_file() {
-        full
-    } else if compact.is_file() {
-        compact
-    } else {
-        return None;
-    };
+    let chosen = paths.transcript_path(id)?;
     let stamp = FileStamp::of_nofollow(&chosen)?;
     if let Some(rows) = TRANSCRIPT_TAIL_CACHE.get(&chosen, &stamp) {
         return Some((chosen, rows));
@@ -595,14 +592,7 @@ pub(crate) fn extract_transcript_spawned_subagents(
 
 fn transcript_spawned_subagents(paths: &AntigravityPaths, id: &str) -> Vec<String> {
     use std::{io::Seek, ops::ControlFlow};
-    let logs = paths.brain_dir().join(id).join(".system_generated/logs");
-    let full = logs.join("transcript_full.jsonl");
-    let compact = logs.join("transcript.jsonl");
-    let chosen = if full.is_file() {
-        full
-    } else if compact.is_file() {
-        compact
-    } else {
+    let Some(chosen) = paths.transcript_path(id) else {
         return Vec::new();
     };
     let Some(stamp) = FileStamp::of_nofollow(&chosen) else {
@@ -1379,14 +1369,7 @@ fn summarize_unindexed_transcript(
     paths: &AntigravityPaths,
     id: &str,
 ) -> (Option<String>, Option<String>, usize, Option<String>) {
-    let logs = paths.brain_dir().join(id).join(".system_generated/logs");
-    let chosen = [
-        logs.join("transcript_full.jsonl"),
-        logs.join("transcript.jsonl"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file());
-    let Some(path) = chosen else {
+    let Some(path) = paths.transcript_path(id) else {
         return (None, None, 0, None);
     };
     let Some(stamp) = FileStamp::of_nofollow(&path) else {

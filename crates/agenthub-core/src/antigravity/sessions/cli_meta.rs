@@ -1138,14 +1138,7 @@ pub(crate) fn load_history_jsonl_fallbacks(
 }
 
 pub(crate) fn transcript_has_subagent_reminder(paths: &AntigravityPaths, id: &str) -> bool {
-    let logs = paths.brain_dir().join(id).join(".system_generated/logs");
-    let chosen = [
-        logs.join("transcript_full.jsonl"),
-        logs.join("transcript.jsonl"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file());
-    let Some(path) = chosen else {
+    let Some(path) = paths.transcript_path(id) else {
         return false;
     };
     let Ok(file) = fs::File::open(&path) else {
@@ -1290,12 +1283,8 @@ pub(super) fn inspect_offline_transcript_cached(
     store: &AntigravityPaths,
     id: &str,
 ) -> Result<Option<OfflineTurn>> {
-    let logs = store.brain_dir().join(id).join(".system_generated/logs");
     let mut chosen = None;
-    for candidate in [
-        logs.join("transcript_full.jsonl"),
-        logs.join("transcript.jsonl"),
-    ] {
+    for candidate in store.transcript_paths(id) {
         match fs::symlink_metadata(&candidate) {
             Ok(meta) if meta.is_file() => {
                 chosen = Some(candidate);

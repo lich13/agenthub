@@ -69,13 +69,13 @@ fn inspect_node_storage(
     store: &AntigravityPaths,
     id: &str,
 ) -> Result<Option<(String, StampedNodePaths)>> {
-    let logs = store.brain_dir().join(id).join(".system_generated/logs");
+    let [full, compact] = store.transcript_paths(id);
     let candidates = [
         store.conversations_dir().join(format!("{id}.db")),
         store.conversations_dir().join(format!("{id}.pb")),
         store.brain_dir().join(id),
-        logs.join("transcript_full.jsonl"),
-        logs.join("transcript.jsonl"),
+        full,
+        compact,
     ];
     let mut hasher = Sha256::new();
     let mut stamps = Vec::new();
@@ -484,16 +484,7 @@ fn extract_invocation_hints(args: &Value) -> InvocationHints {
 }
 
 fn read_subagent_initial_delegation(store: &AntigravityPaths, child_id: &str) -> Option<String> {
-    let logs = store
-        .brain_dir()
-        .join(child_id)
-        .join(".system_generated/logs");
-    let chosen = [
-        logs.join("transcript_full.jsonl"),
-        logs.join("transcript.jsonl"),
-    ]
-    .into_iter()
-    .find(|p| {
+    let chosen = store.transcript_paths(child_id).into_iter().find(|p| {
         ensure_no_symlink_under_store(&store.home, p)
             .ok()
             .flatten()
