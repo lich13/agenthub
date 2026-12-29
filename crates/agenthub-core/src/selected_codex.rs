@@ -84,16 +84,6 @@ struct ArchiveInventory {
 impl ArchiveInventory {
     fn read(paths: &CodexPaths, conn: &Connection) -> Result<Self> {
         let columns = crate::archive::table_columns(conn, "threads")?;
-        let mut job_tables = Vec::new();
-        for (table, key) in [
-            ("jobs", "thread_id"),
-            ("agent_job_items", "assigned_thread_id"),
-        ] {
-            let fields = crate::archive::table_columns(conn, table)?;
-            if fields.contains(key) && fields.contains("status") {
-                job_tables.push((table, key));
-            }
-        }
         let index_rows: Vec<Value> = read_index(paths)?
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
@@ -145,7 +135,7 @@ impl ArchiveInventory {
         }
         Ok(Self {
             columns,
-            job_tables,
+            job_tables: tree::active_job_tables(conn)?,
             index_rows,
             files,
             database_owners,
@@ -366,23 +356,31 @@ pub fn set_thread_archived(paths: &CodexPaths, id: &str, archived: bool) -> Resu
     let mut conn = open(paths, true)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let columns = crate::db::table_columns(&tx, "threads")?;
-    ensure!(
-        columns.contains("archived_at"),
-        "threads.archived_at column not found"
-    );
-    let archived_at = archived.then(|| jiff::Timestamp::now().as_second());
-    if columns.contains("archived") {
-        tx.execute(
-            "UPDATE threads SET archived=?2, archived_at=?3 WHERE id=?1",
-            rusqlite::params![id, i32::from(archived), archived_at],
-        )?;
-    } else {
-        tx.execute(
-            "UPDATE threads SET archived_at=?2 WHERE id=?1",
-            rusqlite::params![id, archived_at],
-        )?;
-    }
+    write_archived(&tx, &columns, id, archived)?;
     tx.commit()?;
+    Ok(())
+}
+
+fn write_archived(
+    conn: &Connection,
+    columns: &HashSet<String>,
+    id: &str,
+    archived: bool,
+) -> Result<()> {
+    ensure!(columns.contains("archived_at"), "原生归档字段不可用");
+    let at = archived.then(|| jiff::Timestamp::now().as_second());
+    let changed = if columns.contains("archived") {
+        conn.execute(
+            "UPDATE threads SET archived=?2,archived_at=?3 WHERE id=?1",
+            rusqlite::params![id, archived, at],
+        )?
+    } else {
+        conn.execute(
+            "UPDATE threads SET archived_at=?2 WHERE id=?1",
+            rusqlite::params![id, at],
+        )?
+    };
+    ensure!(changed == 1, "线程已不存在，请刷新列表");
     Ok(())
 }
 
@@ -446,23 +444,7 @@ pub fn execute_archives(
                     == fingerprint,
                 "线程或文件已变化，请重新预览"
             );
-            ensure!(
-                inventory.columns.contains("archived_at"),
-                "原生归档字段不可用"
-            );
-            let at = archive.then(|| jiff::Timestamp::now().as_second());
-            let changed = if inventory.columns.contains("archived") {
-                tx.execute(
-                    "UPDATE threads SET archived=?2,archived_at=?3 WHERE id=?1",
-                    rusqlite::params![id, archive, at],
-                )?
-            } else {
-                tx.execute(
-                    "UPDATE threads SET archived_at=?2 WHERE id=?1",
-                    rusqlite::params![id, at],
-                )?
-            };
-            ensure!(changed == 1, "线程身份已变化");
+            write_archived(&tx, &inventory.columns, id, archive)?;
             tx.commit()?;
             Ok(())
         })
@@ -684,6 +666,37 @@ mod tests {
         )
         .unwrap();
         assert!(format!("{:#}", preview(&id, true).unwrap_err()).contains("文件仍被其他线程引用"));
+        drop(conn);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn single_archive_fails_when_the_native_thread_is_already_gone() {
+        let home =
+            std::env::temp_dir().join(format!("agenthub-archive-gone-{}", uuid::Uuid::new_v4()));
+        let paths = CodexPaths::new(&home);
+        fs::create_dir_all(&home).unwrap();
+        let conn = Connection::open(paths.state_db()).unwrap();
+        for schema in [
+            "CREATE TABLE threads(id TEXT PRIMARY KEY,archived INTEGER,archived_at INTEGER)",
+            "CREATE TABLE threads(id TEXT PRIMARY KEY,archived_at INTEGER)",
+        ] {
+            conn.execute_batch(&format!("DROP TABLE IF EXISTS threads; {schema};"))
+                .unwrap();
+            conn.execute("INSERT INTO threads(id) VALUES('kept')", [])
+                .unwrap();
+            for archived in [true, false] {
+                set_thread_archived(&paths, "kept", archived).unwrap();
+                assert_eq!(
+                    conn.query_row("SELECT archived_at FROM threads", [], |row| row
+                        .get::<_, Option<i64>>(0))
+                        .unwrap()
+                        .is_some(),
+                    archived
+                );
+                assert!(set_thread_archived(&paths, "deleted", archived).is_err());
+            }
+        }
         drop(conn);
         fs::remove_dir_all(home).unwrap();
     }
