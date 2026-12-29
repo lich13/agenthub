@@ -249,7 +249,6 @@ fn probe_event_model_dedupes_hook_stop_and_completion_without_desktop_control() 
         hook.payload["body_sha256"]
     );
     assert_eq!(hook.ttl_seconds, 300);
-    assert_eq!(hook.payload["notify_completion"], false);
     assert!(hook.payload.get("auto_reply").is_none());
     assert!(hook.payload.get("hidden_desktop_control").is_none());
 
@@ -270,14 +269,20 @@ fn probe_event_model_dedupes_hook_stop_and_completion_without_desktop_control() 
     let completion = ProbeRuntime::build_event_for(
         &config,
         kind,
-        ProbeEventInput::notify_completion(Some("thread-a"), Some("turn-1")),
+        ProbeEventInput::hook_stop_with_context(
+            Some("thread-a"),
+            Some("turn-1"),
+            None,
+            None,
+            None,
+            "completion",
+        ),
     );
     assert_eq!(completion.kind, "completion");
     assert!(completion
         .dedupe_key
         .starts_with("completion:thread-a:turn-1:completion:"));
     assert!(completion.payload["bark"].get("body").is_none());
-    assert_eq!(completion.payload["notify_completion"], true);
     assert!(completion.payload.get("auto_reply").is_none());
 
     let recorded = ProbeEventOutcome::from_claim(&completion, true);

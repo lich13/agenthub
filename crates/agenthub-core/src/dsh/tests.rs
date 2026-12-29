@@ -94,7 +94,6 @@ fn removes_archived_tree_and_exact_references_but_preserves_forks_and_shared_dat
     fs::create_dir_all(f.paths.home.join("attachments")).unwrap();
     fs::write(f.paths.home.join("attachments/shared"), "keep").unwrap();
     let (plan, _) = preview_with_bytes(&f.paths).unwrap();
-    assert_eq!(plan.archived_threads, 1);
     assert_eq!(
         plan.candidates
             .iter()
@@ -203,10 +202,6 @@ fn running_dsh_or_unconfirmed_or_path_input_never_mutates_storage() {
         .is_err());
         assert!(root.exists());
     }
-    assert!(serde_json::from_value::<DshArchiveDeleteRequest>(
-        json!({"confirmed":true,"targets":[{"id":"root","archiveId":"root"}],"path":"/fixture"})
-    )
-    .is_err());
 }
 
 #[test]
@@ -245,14 +240,10 @@ fn concurrent_index_change_is_preserved_and_reported_for_retry() {
 #[test]
 fn absent_data_is_empty_and_unknown_or_pending_storage_is_rejected() {
     let f = Fixture::new(&[]);
-    assert!(
-        !preview_with_bytes(&DshPaths {
-            home: f.paths.home.join("absent")
-        })
-        .unwrap()
-        .0
-        .available
-    );
+    let absent = DshPaths {
+        home: f.paths.home.join("absent"),
+    };
+    assert!(preview_with_bytes(&absent).unwrap().0.candidates.is_empty());
     let mut index = f.read_index();
     index["global"]["pendingMutation"] = json!({"fixture":true});
     f.index(index);

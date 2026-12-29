@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -220,9 +219,9 @@ impl ProbeRuntime {
         mut input: ProbeEventInput,
     ) -> ProbeBuiltEvent {
         let suppression_reason = input.suppression_reason.clone().or_else(|| {
-            matches!(input.kind, ProbeEventInputKind::HookStop)
-                .then(|| input.last_assistant_message.as_deref())
-                .flatten()
+            input
+                .last_assistant_message
+                .as_deref()
                 .filter(|message| is_probe_machine_control_payload(message))
                 .map(|_| "internal_control_payload".to_string())
         });
@@ -230,14 +229,12 @@ impl ProbeRuntime {
             input.transcript_path = None;
             input.last_assistant_message = None;
             input.body_source = None;
-            input.body_selection_diagnostics.clear();
         }
-        let event_type = probe_event_type(&input);
+        let event_type = hook_stop_event_type(&input);
         let event_kind = probe_event_kind(&input, &event_type);
         let event_thread_id = input.thread_id.clone().or_else(|| input.session_id.clone());
         let thread_component = event_thread_id.as_deref().unwrap_or("unknown-thread");
         let turn_component = input.turn_id.as_deref().unwrap_or("unknown-turn");
-        let notify_completion = matches!(input.kind, ProbeEventInputKind::NotifyCompletion);
         let raw_body = input
             .last_assistant_message
             .as_deref()
@@ -295,11 +292,7 @@ impl ProbeRuntime {
         let scan_source = input
             .scan_source
             .as_deref()
-            .unwrap_or(if notify_completion {
-                "notify-completion"
-            } else {
-                "hook-stop"
-            })
+            .unwrap_or("hook-stop")
             .to_string();
         let dedupe_key = format!(
             "{event_kind}:{}:{}:{}:{}",
@@ -318,15 +311,12 @@ impl ProbeRuntime {
             &message,
             Some(&bark_body),
         );
-        let source = input.source_override.clone().unwrap_or_else(|| {
-            if notify_completion {
-                "agenthub-webd probe notify-completion".to_string()
-            } else {
-                "agenthub-webd probe hook-stop".to_string()
-            }
-        });
-        let mut payload = json!({
-            "raw_kind": input.event_kind(),
+        let source = input
+            .source_override
+            .clone()
+            .unwrap_or_else(|| "agenthub-webd probe hook-stop".to_string());
+        let payload = json!({
+            "raw_kind": input.hook_kind.clone(),
             "turn_id": input.turn_id.clone(),
             "call_id": input.call_id.clone(),
             "session_id": input.session_id.clone(),
@@ -346,7 +336,6 @@ impl ProbeRuntime {
             "reason_label": title.clone(),
             "host_label": config.codex.host_label,
             "platform": kind,
-            "notify_completion": notify_completion,
             "event_type": event_type.clone(),
             "bark": {
                 "title": bark.title.clone(),
@@ -357,11 +346,6 @@ impl ProbeRuntime {
                 "status": "pending"
             }
         });
-        if let Some(map) = payload.as_object_mut() {
-            for (key, value) in &input.body_selection_diagnostics {
-                map.insert(key.clone(), value.clone());
-            }
-        }
         ProbeBuiltEvent {
             kind: event_kind,
             event_type: event_type.clone(),
@@ -727,7 +711,6 @@ pub struct ProbeHookStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProbeEventInput {
-    kind: ProbeEventInputKind,
     thread_id: Option<String>,
     turn_id: Option<String>,
     session_id: Option<String>,
@@ -735,7 +718,6 @@ pub struct ProbeEventInput {
     thread_title: Option<String>,
     last_assistant_message: Option<String>,
     body_source: Option<String>,
-    body_selection_diagnostics: BTreeMap<String, Value>,
     scan_source: Option<String>,
     ttl_seconds: Option<i64>,
     source_override: Option<String>,
@@ -755,7 +737,6 @@ impl ProbeEventInput {
         kind: &str,
     ) -> Self {
         Self {
-            kind: ProbeEventInputKind::HookStop,
             thread_id: thread_id.map(ToString::to_string),
             turn_id: turn_id.map(ToString::to_string),
             session_id: session_id.map(ToString::to_string),
@@ -763,7 +744,6 @@ impl ProbeEventInput {
             thread_title: None,
             last_assistant_message: last_assistant_message.map(ToString::to_string),
             body_source: last_assistant_message.map(|_| "last_assistant_message".to_string()),
-            body_selection_diagnostics: BTreeMap::new(),
             scan_source: None,
             ttl_seconds: None,
             source_override: None,
@@ -773,41 +753,6 @@ impl ProbeEventInput {
             } else {
                 kind.trim().to_string()
             },
-            suppression_reason: None,
-        }
-    }
-
-    pub fn notify_completion(thread_id: Option<&str>, turn_id: Option<&str>) -> Self {
-        Self::notify_completion_with_context(thread_id, turn_id, None, None, None, None)
-    }
-
-    pub fn notify_completion_with_context(
-        thread_id: Option<&str>,
-        turn_id: Option<&str>,
-        session_id: Option<&str>,
-        transcript_path: Option<&str>,
-        last_assistant_message: Option<&str>,
-        body_source: Option<&str>,
-    ) -> Self {
-        Self {
-            kind: ProbeEventInputKind::NotifyCompletion,
-            thread_id: thread_id.map(ToString::to_string),
-            turn_id: turn_id.map(ToString::to_string),
-            session_id: session_id.map(ToString::to_string),
-            transcript_path: transcript_path.map(ToString::to_string),
-            thread_title: None,
-            last_assistant_message: last_assistant_message.map(ToString::to_string),
-            body_source: body_source
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| last_assistant_message.map(|_| "last_assistant_message".to_string())),
-            body_selection_diagnostics: BTreeMap::new(),
-            scan_source: None,
-            ttl_seconds: None,
-            source_override: None,
-            call_id: None,
-            hook_kind: "completion".to_string(),
             suppression_reason: None,
         }
     }
@@ -825,11 +770,6 @@ impl ProbeEventInput {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToString::to_string);
-        self
-    }
-
-    pub fn with_body_selection_diagnostics(mut self, diagnostics: BTreeMap<String, Value>) -> Self {
-        self.body_selection_diagnostics = diagnostics;
         self
     }
 
@@ -895,18 +835,11 @@ impl ProbeEventInput {
     pub fn thread_title(&self) -> Option<&str> {
         self.thread_title.as_deref()
     }
-
-    fn event_kind(&self) -> &str {
-        match self.kind {
-            ProbeEventInputKind::HookStop => self.hook_kind.as_str(),
-            ProbeEventInputKind::NotifyCompletion => "completion",
-        }
-    }
 }
 
-fn hook_stop_event_type(input: &ProbeEventInput, raw_kind: &str) -> String {
-    let normalized_kind = raw_kind.trim().to_ascii_lowercase();
-    if matches!(normalized_kind.as_str(), "completion" | "notify-completion") {
+fn hook_stop_event_type(input: &ProbeEventInput) -> String {
+    let normalized_kind = input.hook_kind.trim().to_ascii_lowercase();
+    if normalized_kind == "completion" {
         return "completion".to_string();
     }
     if matches!(normalized_kind.as_str(), "turn-error" | "turn_error") {
@@ -930,13 +863,6 @@ fn hook_stop_event_type(input: &ProbeEventInput, raw_kind: &str) -> String {
         .and_then(classify_hook_stop_event)
         .unwrap_or("hook_stop")
         .to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum ProbeEventInputKind {
-    HookStop,
-    NotifyCompletion,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -984,23 +910,14 @@ impl ProbeEventOutcome {
     }
 }
 
-fn probe_event_type(input: &ProbeEventInput) -> String {
-    match input.kind {
-        ProbeEventInputKind::NotifyCompletion => "completion".to_string(),
-        ProbeEventInputKind::HookStop => hook_stop_event_type(input, input.hook_kind.as_str()),
-    }
-}
-
 fn probe_event_kind(input: &ProbeEventInput, event_type: &str) -> String {
-    match input.kind {
-        ProbeEventInputKind::NotifyCompletion => "completion".to_string(),
-        ProbeEventInputKind::HookStop => match event_type {
-            "completion" => "completion".to_string(),
-            "reply_needed" => "reply-needed".to_string(),
-            "recoverable" => "recoverable".to_string(),
-            _ => input.event_kind().to_string(),
-        },
+    match event_type {
+        "completion" => "completion",
+        "reply_needed" => "reply-needed",
+        "recoverable" => "recoverable",
+        _ => input.hook_kind.as_str(),
     }
+    .to_string()
 }
 
 /// Whether a reply asks the user something is decided from its rollout, never
@@ -1824,6 +1741,21 @@ mod tests {
         assert!(!recoverable.bark_body.contains("线程标题："));
     }
 
+    fn completion_input(
+        thread_id: &str,
+        session_id: Option<&str>,
+        body: Option<&str>,
+    ) -> ProbeEventInput {
+        ProbeEventInput::hook_stop_with_context(
+            Some(thread_id),
+            Some("turn-complete"),
+            session_id,
+            None,
+            body,
+            "completion",
+        )
+    }
+
     fn build_event(input: ProbeEventInput) -> ProbeBuiltEvent {
         ProbeRuntime::build_event_for(
             &Config::current_defaults().unwrap(),
@@ -1834,10 +1766,7 @@ mod tests {
 
     #[test]
     fn build_event_formats_completion_bark_message_from_structural_event() {
-        let completion = build_event(ProbeEventInput::notify_completion(
-            Some("thread-a"),
-            Some("turn-a"),
-        ));
+        let completion = build_event(completion_input("thread-a", None, None));
 
         assert_eq!(completion.kind, "completion");
         assert_eq!(completion.event_type, "completion");
@@ -1854,14 +1783,12 @@ mod tests {
     #[test]
     fn build_event_bark_text_matches_codex_sentinel_lite_formats() {
         let completion = build_event(
-            ProbeEventInput::notify_completion_with_context(
+            completion_input(
+                "thread-complete",
                 Some("thread-complete"),
-                Some("turn-complete"),
-                Some("thread-complete"),
-                None,
                 Some("最终反馈。"),
-                Some("task_complete.last_agent_message"),
             )
+            .with_body_source(Some("task_complete.last_agent_message"))
             .with_thread_title(Some("完成线程")),
         );
         assert_eq!(completion.bark_title, "线程正常完成：完成线程");
@@ -2090,14 +2017,10 @@ PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\n\
 Authorization: Bearer secret-token\n\
 末尾可见。";
 
-        let event = build_event(ProbeEventInput::notify_completion_with_context(
-            Some("thread-secret"),
-            Some("turn-secret"),
-            None,
-            None,
-            Some(body),
-            Some("task_complete.last_agent_message"),
-        ));
+        let event = build_event(
+            completion_input("thread-secret", None, Some(body))
+                .with_body_source(Some("task_complete.last_agent_message")),
+        );
 
         assert_eq!(event.bark_body, "部署完成。\n末尾可见。");
         assert_eq!(event.payload["body_summary"], "部署完成。\n末尾可见。");
@@ -2159,15 +2082,9 @@ URL: https://example.com/path\n\
 Authorization: Bearer secret-token";
 
         let event = build_event(
-            ProbeEventInput::notify_completion_with_context(
-                Some("thread-complete"),
-                Some("turn-complete"),
-                Some("thread-complete"),
-                None,
-                Some(body),
-                Some("task_complete.last_agent_message"),
-            )
-            .with_thread_title(Some("完成线程")),
+            completion_input("thread-complete", Some("thread-complete"), Some(body))
+                .with_body_source(Some("task_complete.last_agent_message"))
+                .with_thread_title(Some("完成线程")),
         );
 
         assert_eq!(event.kind, "completion");
@@ -2180,14 +2097,10 @@ Authorization: Bearer secret-token";
     #[test]
     fn bark_body_drops_memory_citation_metadata_but_keeps_literal_code() {
         let body = "完成。\n\n<oai-mem-citation>\n<rollout_ids>\nprivate-id\n</rollout_ids>\n</oai-mem-citation>\n\n```xml\n<oai-mem-citation>literal</oai-mem-citation>\n```";
-        let event = build_event(ProbeEventInput::notify_completion_with_context(
-            Some("thread-memory-citation"),
-            Some("turn-memory-citation"),
-            None,
-            None,
-            Some(body),
-            Some("task_complete.last_agent_message"),
-        ));
+        let event = build_event(
+            completion_input("thread-memory-citation", None, Some(body))
+                .with_body_source(Some("task_complete.last_agent_message")),
+        );
         assert_eq!(
             event.bark_body,
             "完成。\n\n```xml\n<oai-mem-citation>literal</oai-mem-citation>\n```"

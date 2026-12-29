@@ -21,10 +21,7 @@ enum ProbeSettingsFixture {
               "enabled": true
             },
             "observability": {
-              "event_retention_days": 2,
-              "hook_event_max_lines": 500,
-              "hook_cooldown_max_lines": 1000,
-              "log_max_bytes": 5242880
+              "event_retention_days": 2
             }
           },
           "notifications": {

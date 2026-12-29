@@ -101,35 +101,9 @@ public struct ProbeSettingsView: Codable, Equatable, Sendable {
 
     public struct Observability: Codable, Equatable, Sendable {
         public var eventRetentionDays: Int
-        public var hookEventMaxLines: Int
-        public var hookCooldownMaxLines: Int
-        public var logMaxBytes: Int
 
         enum CodingKeys: String, CodingKey {
             case eventRetentionDays = "event_retention_days"
-            case hookEventMaxLines = "hook_event_max_lines"
-            case hookCooldownMaxLines = "hook_cooldown_max_lines"
-            case logMaxBytes = "log_max_bytes"
-        }
-
-        public init(
-            eventRetentionDays: Int,
-            hookEventMaxLines: Int = 500,
-            hookCooldownMaxLines: Int = 1000,
-            logMaxBytes: Int = 5 * 1024 * 1024
-        ) {
-            self.eventRetentionDays = eventRetentionDays
-            self.hookEventMaxLines = hookEventMaxLines
-            self.hookCooldownMaxLines = hookCooldownMaxLines
-            self.logMaxBytes = logMaxBytes
-        }
-
-        public init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            eventRetentionDays = try c.decode(Int.self, forKey: .eventRetentionDays)
-            hookEventMaxLines = try c.decodeIfPresent(Int.self, forKey: .hookEventMaxLines) ?? 500
-            hookCooldownMaxLines = try c.decodeIfPresent(Int.self, forKey: .hookCooldownMaxLines) ?? 1000
-            logMaxBytes = try c.decodeIfPresent(Int.self, forKey: .logMaxBytes) ?? (5 * 1024 * 1024)
         }
     }
 

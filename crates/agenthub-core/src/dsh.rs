@@ -7,7 +7,6 @@ use crate::{
     session_delete::Outcome,
 };
 use anyhow::{ensure, Context, Result};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
 use std::fs::OpenOptions;
@@ -40,41 +39,34 @@ impl DshPaths {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DshArchiveCandidate {
+#[derive(Clone, Debug)]
+pub(crate) struct DshArchiveCandidate {
     pub id: String,
     pub archive_id: String,
     pub parent_id: Option<String>,
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DshArchiveDeletePlan {
-    pub available: bool,
-    pub archived_threads: usize,
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DshArchiveDeletePlan {
     pub candidates: Vec<DshArchiveCandidate>,
     pub issues: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DshArchiveSelection {
+#[derive(Clone, Debug)]
+pub(crate) struct DshArchiveSelection {
     pub id: String,
     pub archive_id: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DshArchiveDeleteRequest {
+#[derive(Clone, Debug)]
+pub(crate) struct DshArchiveDeleteRequest {
     pub confirmed: bool,
     pub targets: Vec<DshArchiveSelection>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DshArchiveDeleteResult {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DshArchiveDeleteResult {
     pub items: Vec<HiddenThreadItemResult>,
     pub deleted_threads: usize,
     pub deleted_bytes: u64,
@@ -343,10 +335,7 @@ fn session(path: &Path, id: &str) -> Result<Option<String>> {
 fn inventory(paths: &DshPaths) -> Result<Inventory> {
     let registry = registry(paths)?;
     let mut sessions = BTreeMap::<String, Session>::new();
-    let mut plan = DshArchiveDeletePlan {
-        available: registry.is_some(),
-        ..Default::default()
-    };
+    let mut plan = DshArchiveDeletePlan::default();
     let Some(index) = &registry else {
         return Ok(Inventory {
             registry,
@@ -408,7 +397,6 @@ fn inventory(paths: &DshPaths) -> Result<Inventory> {
             }
         }
     }
-    plan.archived_threads = index.archived.len();
     let mut selected: BTreeMap<String, String> = index
         .archived
         .iter()
@@ -729,7 +717,7 @@ fn leaf_first<'a>(ids: &mut [String], parent_of: impl Fn(&str) -> Option<&'a str
     });
 }
 
-pub fn execute(
+pub(crate) fn execute(
     paths: &DshPaths,
     request: DshArchiveDeleteRequest,
 ) -> Result<DshArchiveDeleteResult> {

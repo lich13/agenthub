@@ -88,14 +88,7 @@ final class ProbeAndSettingsConsoleTests: XCTestCase {
         }
         if case let .object(probe)? = settingsPayload["probe"] {
             XCTAssertNil(probe["hooks"], "Settings scope must not overwrite probe.hooks.* managed by Hooks / Account Scope")
-            if case let .object(obs)? = probe["observability"] {
-                XCTAssertEqual(obs["event_retention_days"], .number(2))
-                XCTAssertNil(obs["hook_event_max_lines"], "Retired observability fields must not be patched from App")
-                XCTAssertNil(obs["hook_cooldown_max_lines"], "Retired observability fields must not be patched from App")
-                XCTAssertNil(obs["log_max_bytes"], "Retired observability fields must not be patched from App")
-            } else {
-                XCTFail("Missing observability object")
-            }
+            XCTAssertEqual(probe["observability"], .object(["event_retention_days": .number(2)]))
         } else {
             XCTFail("Missing probe object")
         }
