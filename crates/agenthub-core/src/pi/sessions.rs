@@ -398,35 +398,18 @@ fn clip_event_text(text: impl Into<String>) -> String {
     text
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EntryKind {
-    Message,
-    Compaction,
-    BranchSummary,
-    ContextEdit,
-    CustomMessage,
-    SessionInfo,
-    Other,
-}
-
+/// Who wrote a message that starts or ends a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     User,
     Assistant,
-    ToolResult,
-    BashExecution,
-    System,
-    Custom,
-    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopReason {
     Stop,
     Length,
-    ToolUse,
     Error,
-    Aborted,
     Other,
 }
 
@@ -438,8 +421,7 @@ pub(crate) struct BranchEntry {
     /// It only grows while the file is appended to.
     pub seq: usize,
     pub id: String,
-    pub kind: EntryKind,
-    /// Set for `message` entries.
+    /// Set for user and assistant messages.
     pub role: Option<Role>,
     /// Set for assistant messages.
     pub stop_reason: Option<StopReason>,
@@ -448,8 +430,6 @@ pub(crate) struct BranchEntry {
     /// replacement: Pi dropped it from the model context, as it does with a
     /// failed attempt before retrying.
     pub retracted: bool,
-    /// A user or assistant message with visible text.
-    pub has_text: bool,
 }
 
 /// The active branch of one session file as of one read.
@@ -458,15 +438,10 @@ pub(crate) struct BranchState {
     /// `native_probe::file_identity` of the session file.
     pub identity: String,
     pub session_id: String,
-    pub cwd: String,
-    pub version: u64,
     /// Entries in the whole file, the header excluded; the largest `seq`.
     pub record_count: usize,
-    pub leaf_id: Option<String>,
     /// Root first, leaf last.
     pub entries: Vec<BranchEntry>,
-    /// Tool calls of the last assistant message that have no result yet.
-    pub pending_tools: usize,
     /// Text of the last assistant message, at most 4000 characters.
     pub last_assistant_text: Option<String>,
     /// The file could not be read to its end; the branch may be incomplete.
@@ -511,7 +486,6 @@ struct Fold {
 struct Walk {
     entries: Vec<BranchEntry>,
     positions: HashMap<String, usize>,
-    pending: Vec<String>,
     tail: Tail,
     failed: Option<String>,
     message_count: usize,
@@ -526,100 +500,54 @@ impl Walk {
         let mut entry = BranchEntry {
             seq,
             id: id.to_owned(),
-            kind: match row["type"].as_str() {
-                Some("message") => EntryKind::Message,
-                Some("compaction") => EntryKind::Compaction,
-                Some("branch_summary") => EntryKind::BranchSummary,
-                Some("context_edit") => EntryKind::ContextEdit,
-                Some("custom_message") => EntryKind::CustomMessage,
-                Some("session_info") => EntryKind::SessionInfo,
-                _ => EntryKind::Other,
-            },
             role: None,
             stop_reason: None,
             timestamp_ms: entry_millis(row),
             retracted: false,
-            has_text: false,
         };
-        match entry.kind {
-            EntryKind::Message => {
-                let role = match message["role"].as_str() {
-                    Some("user") => Role::User,
-                    Some("assistant") => Role::Assistant,
-                    Some("toolResult") => Role::ToolResult,
-                    Some("bashExecution") => Role::BashExecution,
-                    Some("system") => Role::System,
-                    Some("custom") => Role::Custom,
-                    _ => Role::Other,
-                };
-                entry.role = Some(role);
-                match role {
-                    Role::User => {
-                        let text = collapse_whitespace(&crate::user_message::summary_text(
-                            &content_text(&message["content"], false),
-                        ));
-                        entry.has_text = !text.is_empty();
-                        self.message_count += 1;
-                        self.pending.clear();
-                        self.failed = None;
-                        self.tail = Tail::Open;
-                        if entry.has_text {
-                            self.first_user_text
-                                .get_or_insert_with(|| clip_chars(&text, 120));
-                            self.last_message = Some(clip_chars(&text, 200));
-                        }
-                    }
-                    Role::Assistant => {
-                        let stop = match message["stopReason"].as_str() {
-                            Some("stop") => StopReason::Stop,
-                            Some("length") => StopReason::Length,
-                            Some("toolUse") => StopReason::ToolUse,
-                            Some("error") => StopReason::Error,
-                            Some("aborted") => StopReason::Aborted,
-                            _ => StopReason::Other,
-                        };
-                        entry.stop_reason = Some(stop);
-                        let text = content_text(&message["content"], false);
-                        let text = text.trim();
-                        entry.has_text = !text.is_empty();
-                        self.message_count += 1;
-                        self.pending.clear();
-                        self.failed = None;
-                        self.tail = match stop {
-                            StopReason::ToolUse => {
-                                self.pending = message["content"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|block| block["type"] == "toolCall")
-                                    .map(|block| {
-                                        block["id"].as_str().unwrap_or_default().to_owned()
-                                    })
-                                    .collect();
-                                Tail::Open
-                            }
-                            StopReason::Error => {
-                                self.failed = Some(id.to_owned());
-                                Tail::Failed
-                            }
-                            _ => Tail::Settled,
-                        };
-                        self.last_assistant_text = entry.has_text.then(|| clip_chars(text, 4000));
-                        if entry.has_text {
-                            self.last_message = Some(clip_chars(&collapse_whitespace(text), 200));
-                        }
-                    }
-                    Role::ToolResult => {
-                        if let Some(call) = message["toolCallId"].as_str() {
-                            if let Some(at) = self.pending.iter().position(|id| id == call) {
-                                self.pending.remove(at);
-                            }
-                        }
-                    }
-                    _ => {}
+        match (row["type"].as_str(), message["role"].as_str()) {
+            (Some("message"), Some("user")) => {
+                entry.role = Some(Role::User);
+                let text = collapse_whitespace(&crate::user_message::summary_text(&content_text(
+                    &message["content"],
+                    false,
+                )));
+                self.message_count += 1;
+                self.failed = None;
+                self.tail = Tail::Open;
+                if !text.is_empty() {
+                    self.first_user_text
+                        .get_or_insert_with(|| clip_chars(&text, 120));
+                    self.last_message = Some(clip_chars(&text, 200));
                 }
             }
-            EntryKind::ContextEdit => {
+            (Some("message"), Some("assistant")) => {
+                entry.role = Some(Role::Assistant);
+                self.message_count += 1;
+                self.failed = None;
+                self.tail = Tail::Settled;
+                entry.stop_reason = Some(match message["stopReason"].as_str() {
+                    Some("stop") => StopReason::Stop,
+                    Some("length") => StopReason::Length,
+                    Some("error") => {
+                        self.failed = Some(id.to_owned());
+                        self.tail = Tail::Failed;
+                        StopReason::Error
+                    }
+                    Some("toolUse") => {
+                        self.tail = Tail::Open;
+                        StopReason::Other
+                    }
+                    _ => StopReason::Other,
+                });
+                let text = content_text(&message["content"], false);
+                let text = text.trim();
+                self.last_assistant_text = (!text.is_empty()).then(|| clip_chars(text, 4000));
+                if !text.is_empty() {
+                    self.last_message = Some(clip_chars(&collapse_whitespace(text), 200));
+                }
+            }
+            (Some("context_edit"), _) => {
                 if let Some(target) = row["targetId"].as_str() {
                     let retracted = row.get("replacement").is_some_and(Value::is_null);
                     if let Some(&at) = self.positions.get(target) {
@@ -673,12 +601,8 @@ fn load(path: &Path) -> Result<(Fold, BranchState)> {
     let branch = BranchState {
         identity: crate::native_probe::file_identity(path)?,
         session_id: index.header.id,
-        cwd: index.header.cwd,
-        version: index.header.version,
         record_count: index.entries.len(),
-        leaf_id: index.entries.last().map(|entry| entry.id.clone()),
         entries: walk.entries,
-        pending_tools: walk.pending.len(),
         last_assistant_text: walk.last_assistant_text,
         read_error: index.read_error,
     };
@@ -708,7 +632,23 @@ fn cached_fold(path: &Path) -> Result<Arc<Fold>> {
                     &fold.read_warning,
                 ])) as u64
         },
-        || load(path).map(|(fold, _)| fold),
+        || {
+            let before = FileStamp::of_nofollow(path);
+            let (fold, branch) = load(path)?;
+            // Notifications read the branch of a recent session right after
+            // the list folded it; keep what this read already parsed, unless
+            // the file moved on in between.
+            let now_ms = jiff::Timestamp::now().as_millisecond();
+            if modified_millis(path)
+                .is_some_and(|ms| now_ms - ms <= super::notifications::RECENT_MS)
+            {
+                let _ = BRANCH_CACHE.read(path, branch_weight, || {
+                    ensure!(FileStamp::of_nofollow(path) == before, "Pi 会话已变化");
+                    Ok(branch)
+                });
+            }
+            Ok(fold)
+        },
     )
 }
 
@@ -1349,27 +1289,22 @@ pub fn load_all_events(paths: &PiPaths, key: &str) -> Result<Arc<Vec<ProviderHis
 pub(crate) fn branch_state(paths: &PiPaths, key: &str) -> Result<Arc<BranchState>> {
     let root = session_root(paths)?.with_context(|| format!("未找到 Pi 会话：{key}"))?;
     let path = locate(&root, key)?;
-    BRANCH_CACHE.read(
-        &path,
-        |state, _| {
-            (std::mem::size_of::<BranchState>()
-                + state.entries.capacity() * std::mem::size_of::<BranchEntry>()
-                + state
-                    .entries
-                    .iter()
-                    .map(|entry| entry.id.capacity())
-                    .sum::<usize>()
-                + state.identity.capacity()
-                + state.session_id.capacity()
-                + state.cwd.capacity()
-                + string_bytes(&[
-                    &state.leaf_id,
-                    &state.last_assistant_text,
-                    &state.read_error,
-                ])) as u64
-        },
-        || load(&path).map(|(_, branch)| branch),
-    )
+    BRANCH_CACHE.read(&path, branch_weight, || {
+        load(&path).map(|(_, branch)| branch)
+    })
+}
+
+fn branch_weight(state: &BranchState, _: u64) -> u64 {
+    (std::mem::size_of::<BranchState>()
+        + state.entries.capacity() * std::mem::size_of::<BranchEntry>()
+        + state
+            .entries
+            .iter()
+            .map(|entry| entry.id.capacity())
+            .sum::<usize>()
+        + state.identity.capacity()
+        + state.session_id.capacity()
+        + string_bytes(&[&state.last_assistant_text, &state.read_error])) as u64
 }
 
 /// One session as the notification scanner sees it, from one catalog read.

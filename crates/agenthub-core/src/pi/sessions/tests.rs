@@ -488,16 +488,11 @@ fn context_edits_do_not_change_what_is_read() {
     let flags: Vec<_> = state
         .entries
         .iter()
-        .map(|entry| (entry.id.as_str(), entry.kind, entry.retracted))
+        .map(|entry| (entry.id.as_str(), entry.retracted))
         .collect();
     assert_eq!(
         flags,
-        [
-            ("u1", EntryKind::Message, false),
-            ("a1", EntryKind::Message, true),
-            ("e1", EntryKind::ContextEdit, false),
-            ("e2", EntryKind::ContextEdit, false),
-        ]
+        [("u1", false), ("a1", true), ("e1", false), ("e2", false),]
     );
     assert_eq!(state.entries[1].stop_reason, Some(StopReason::Error));
 
@@ -714,14 +709,9 @@ fn tool_calls_end_in_a_terminal_state_once_their_round_is_over() {
     );
 
     let state = branch_state(&fixture.paths, &key).unwrap();
-    assert_eq!(state.pending_tools, 1);
     assert_eq!(state.record_count, 8);
-    assert_eq!(state.leaf_id.as_deref(), Some("a3"));
     assert_eq!(state.last_assistant_text, None);
-    assert_eq!(
-        (state.session_id.as_str(), state.cwd.as_str(), state.version),
-        ("tools", CWD, 3)
-    );
+    assert_eq!(state.session_id, "tools");
     assert_eq!(
         state.identity,
         crate::native_probe::file_identity(&fixture.path(&key)).unwrap()
@@ -729,45 +719,19 @@ fn tool_calls_end_in_a_terminal_state_once_their_round_is_over() {
     let shape: Vec<_> = state
         .entries
         .iter()
-        .map(|entry| {
-            (
-                entry.seq,
-                entry.id.as_str(),
-                entry.role,
-                entry.stop_reason,
-                entry.has_text,
-            )
-        })
+        .map(|entry| (entry.seq, entry.id.as_str(), entry.role, entry.stop_reason))
         .collect();
     assert_eq!(
         shape,
         [
-            (1, "u1", Some(Role::User), None, true),
-            (
-                2,
-                "a1",
-                Some(Role::Assistant),
-                Some(StopReason::ToolUse),
-                false
-            ),
-            (3, "r1", Some(Role::ToolResult), None, false),
-            (4, "r2", Some(Role::ToolResult), None, false),
-            (5, "u2", Some(Role::User), None, true),
-            (
-                6,
-                "a2",
-                Some(Role::Assistant),
-                Some(StopReason::Aborted),
-                true
-            ),
-            (7, "u3", Some(Role::User), None, true),
-            (
-                8,
-                "a3",
-                Some(Role::Assistant),
-                Some(StopReason::ToolUse),
-                false
-            ),
+            (1, "u1", Some(Role::User), None),
+            (2, "a1", Some(Role::Assistant), Some(StopReason::Other)),
+            (3, "r1", None, None),
+            (4, "r2", None, None),
+            (5, "u2", Some(Role::User), None),
+            (6, "a2", Some(Role::Assistant), Some(StopReason::Other)),
+            (7, "u3", Some(Role::User), None),
+            (8, "a3", Some(Role::Assistant), Some(StopReason::Other)),
         ]
     );
     assert_eq!(state.entries[0].timestamp_ms, Some(EPOCH_MS + 1_000));
@@ -1362,9 +1326,7 @@ fn rename_appends_the_entry_pi_itself_would_write() {
     assert_ne!(lines[4]["id"], lines[3]["id"]);
     assert_eq!(fixture.summary(&key).title, "Final");
     assert_eq!(ids(&fixture.events(&key)), ids(&events_before));
-    let state = branch_state(&fixture.paths, &key).unwrap();
-    assert_eq!(state.entries.last().unwrap().kind, EntryKind::SessionInfo);
-    assert_eq!(state.record_count, 4);
+    assert_eq!(branch_state(&fixture.paths, &key).unwrap().record_count, 4);
 
     for invalid in ["", " \r\n ", &"长".repeat(MAX_TITLE_CHARS + 1)] {
         assert!(rename_session(&fixture.paths, &key, invalid).is_err());

@@ -711,33 +711,25 @@ fn grace_boundaries_follow_the_quiet_time() {
         BranchEntry {
             seq: 1,
             id: "u1".into(),
-            kind: sessions::EntryKind::Message,
             role: Some(Role::User),
             stop_reason: None,
             timestamp_ms: Some(1_000),
             retracted: false,
-            has_text: true,
         },
         BranchEntry {
             seq: 2,
             id: "a1".into(),
-            kind: sessions::EntryKind::Message,
             role: Some(Role::Assistant),
             stop_reason: Some(StopReason::Error),
             timestamp_ms: Some(2_000),
             retracted: false,
-            has_text: false,
         },
     ];
     let branch = BranchState {
         identity: "fixture".into(),
         session_id: SESSION_ID.into(),
-        cwd: CWD.into(),
-        version: 3,
         record_count: 2,
-        leaf_id: Some("a1".into()),
         entries,
-        pending_tools: 0,
         last_assistant_text: None,
         read_error: None,
     };
@@ -900,6 +892,19 @@ fn pi_runs_that_cannot_wake_the_monitor_ask_for_follow_up_scans() {
     assert!(f.scan().needs_followup);
     test_processes(None);
     assert!(f.scan().needs_followup, "the process list is unavailable");
+}
+
+#[test]
+fn a_changed_session_is_parsed_once_for_the_list_and_its_notifications() {
+    let mut f = Fixture::new();
+    let t = now_ms() - 60_000;
+    for (id, parent) in [("u1", None), ("u2", Some("u1"))] {
+        f.push([user(id, parent, t)]);
+        crate::pi::sessions::LOADED.with(|loaded| loaded.borrow_mut().clear());
+        assert_eq!(f.scan().streams.len(), 1);
+        let loaded = crate::pi::sessions::LOADED.with(|loaded| loaded.take());
+        assert_eq!(loaded.len(), 1, "{loaded:?}");
+    }
 }
 
 #[test]
