@@ -322,35 +322,54 @@ pub fn decode_file_uri(uri: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn is_subtrajectory(id: &str, item: &Value) -> bool {
-    let parent = item["parentConversationId"]
+/// Another conversation a loaded one names in a field the app keeps in either
+/// of two places.
+fn live_relation<'a>(id: &str, item: &'a Value, key: &str) -> Option<&'a str> {
+    item[key]
         .as_str()
-        .or_else(|| item["trajectoryMetadata"]["parentConversationId"].as_str())
-        .unwrap_or("");
+        .or_else(|| item["trajectoryMetadata"][key].as_str())
+        .filter(|other| !other.is_empty() && *other != id)
+}
+
+pub fn live_parent<'a>(id: &str, item: &'a Value) -> Option<&'a str> {
+    live_relation(id, item, "parentConversationId")
+}
+
+pub(crate) fn live_root<'a>(id: &str, item: &'a Value) -> Option<&'a str> {
+    live_relation(id, item, "rootConversationId")
+}
+
+/// Every conversation above a loaded one, as far as the loaded ones tell.
+fn live_ancestors<'a>(
+    summaries: &'a serde_json::Map<String, Value>,
+    id: &str,
+    item: &'a Value,
+) -> BTreeSet<&'a str> {
+    let mut ancestors = BTreeSet::from_iter(live_root(id, item));
+    let mut next = live_parent(id, item);
+    for _ in 0..32 {
+        let Some(parent) = next else {
+            break;
+        };
+        ancestors.insert(parent);
+        next = summaries
+            .get(parent)
+            .and_then(|item| live_parent(parent, item));
+    }
+    ancestors
+}
+
+pub fn is_subtrajectory(id: &str, item: &Value) -> bool {
     let depth = item["nestingDepth"]
         .as_i64()
         .or_else(|| item["trajectoryMetadata"]["nestingDepth"].as_i64())
         .unwrap_or(0);
-    let root = item["rootConversationId"]
-        .as_str()
-        .or_else(|| item["trajectoryMetadata"]["rootConversationId"].as_str())
-        .unwrap_or("");
-    !parent.is_empty() || depth > 0 || (!root.is_empty() && root != id)
+    depth > 0 || live_parent(id, item).is_some() || live_root(id, item).is_some()
 }
 
 pub fn collect_subagents_by_root(
     summaries: &serde_json::Map<String, Value>,
 ) -> BTreeMap<String, BTreeMap<String, super::SubagentLiveness>> {
-    let mut parents: BTreeMap<&str, &str> = BTreeMap::new();
-    for (cid, item) in summaries {
-        if let Some(pid) = item["parentConversationId"]
-            .as_str()
-            .or_else(|| item["trajectoryMetadata"]["parentConversationId"].as_str())
-            .filter(|s| !s.is_empty())
-        {
-            parents.insert(cid.as_str(), pid);
-        }
-    }
     let mut by_root: BTreeMap<String, BTreeMap<String, super::SubagentLiveness>> = BTreeMap::new();
     for (cid, item) in summaries {
         if !is_subtrajectory(cid, item) {
@@ -362,25 +381,9 @@ pub fn collect_subagents_by_root(
             last_modified_ms: crate::native_probe::timestamp(&item["lastModifiedTime"])
                 .or_else(|| crate::native_probe::timestamp(&item["createdTime"])),
         };
-        let mut target_roots = BTreeSet::new();
-        if let Some(root) = item["rootConversationId"]
-            .as_str()
-            .or_else(|| item["trajectoryMetadata"]["rootConversationId"].as_str())
-            .filter(|s| !s.is_empty() && *s != cid)
-        {
-            target_roots.insert(root.to_owned());
-        }
-        let mut curr = cid.as_str();
-        for _ in 0..16 {
-            let Some(&pid) = parents.get(curr) else {
-                break;
-            };
-            target_roots.insert(pid.to_owned());
-            curr = pid;
-        }
-        for root in target_roots {
+        for root in live_ancestors(summaries, cid, item) {
             by_root
-                .entry(root)
+                .entry(root.to_owned())
                 .or_default()
                 .insert(cid.clone(), liveness.clone());
         }
@@ -1229,16 +1232,6 @@ pub(crate) fn make_summary_with_status(
 pub(crate) fn subagent_states_by_root(
     summaries: &serde_json::Map<String, Value>,
 ) -> BTreeMap<String, (bool, bool)> {
-    let mut parents: BTreeMap<&str, &str> = BTreeMap::new();
-    for (cid, item) in summaries {
-        if let Some(pid) = item["parentConversationId"]
-            .as_str()
-            .or_else(|| item["trajectoryMetadata"]["parentConversationId"].as_str())
-            .filter(|s| !s.is_empty())
-        {
-            parents.insert(cid.as_str(), pid);
-        }
-    }
     let mut out: BTreeMap<String, (bool, bool)> = BTreeMap::new();
     for (cid, item) in summaries {
         if !is_subtrajectory(cid, item) {
@@ -1249,24 +1242,8 @@ pub(crate) fn subagent_states_by_root(
         if !exec && !wait {
             continue;
         }
-        let mut roots = BTreeSet::new();
-        if let Some(root) = item["rootConversationId"]
-            .as_str()
-            .or_else(|| item["trajectoryMetadata"]["rootConversationId"].as_str())
-            .filter(|s| !s.is_empty() && *s != cid)
-        {
-            roots.insert(root.to_owned());
-        }
-        let mut curr = cid.as_str();
-        for _ in 0..32 {
-            let Some(&pid) = parents.get(curr) else {
-                break;
-            };
-            roots.insert(pid.to_owned());
-            curr = pid;
-        }
-        for root in roots {
-            let entry = out.entry(root).or_insert((false, false));
+        for root in live_ancestors(summaries, cid, item) {
+            let entry = out.entry(root.to_owned()).or_insert((false, false));
             entry.0 |= exec;
             entry.1 |= wait;
         }
@@ -1516,36 +1493,10 @@ fn summarize_unindexed_transcript(
 }
 
 pub(crate) fn collect_store_known_subagents(paths: &AntigravityPaths) -> BTreeSet<String> {
-    let mut known = BTreeSet::new();
     if !paths.home.is_dir() {
-        return known;
+        return BTreeSet::new();
     }
-    let aux = load_store_auxiliary_index_for_store(paths);
-    for kids in aux.sidecar_children.values() {
-        known.extend(kids.iter().cloned());
-    }
-    for (cid, entry) in &aux.conv_meta {
-        if entry.is_internal || entry.parent_id.is_some() || entry.root_id.is_some() {
-            known.insert(cid.clone());
-        }
-    }
-    for (cid, pid) in &aux.db_parent_edges {
-        if !pid.is_empty() && uuid::Uuid::parse_str(cid).is_ok() {
-            known.insert(cid.clone());
-        }
-    }
-    for row in &aux.summary_rows {
-        if !row.parent_conversation_id.is_empty()
-            || row.nesting_depth > 0
-            || row
-                .parsed_raw
-                .as_ref()
-                .is_some_and(|r| r.trajectory_meta.is_subagent(&row.id))
-        {
-            known.insert(row.id.clone());
-        }
-    }
-    known
+    load_store_auxiliary_index_for_store(paths).subagent_ids()
 }
 
 pub(crate) fn list_offline_summaries_with_raw(
@@ -1599,7 +1550,6 @@ fn list_offline_summaries_with_subagents_and_raw(
     let mut by_id: BTreeMap<String, ProviderSessionSummary> = BTreeMap::new();
     let mut seen_root_ids: BTreeSet<String> = BTreeSet::new();
     let mut indexed_ids: BTreeSet<String> = BTreeSet::new();
-    let mut known_subagents: BTreeSet<String> = BTreeSet::new();
     let mut children_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut sqlite_statuses: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut raw_summaries: BTreeMap<String, ParsedRawSummary> = BTreeMap::new();
@@ -1621,46 +1571,19 @@ fn list_offline_summaries_with_subagents_and_raw(
             }
         };
 
-    type OfflineRow = (
-        String,
-        String,
-        String,
-        i64,
-        String,
-        String,
-        String,
-        i64,
-        String,
-        bool,
-    );
-    let mut root_rows: Vec<OfflineRow> = Vec::new();
-
     let aux = load_store_auxiliary_index_for_store(paths);
-
-    for (pid, kids) in &aux.sidecar_children {
-        for cid in kids {
-            known_subagents.insert(cid.clone());
-            add_child_edge(&mut children_map, pid, cid);
-        }
+    let mut known_subagents = aux.subagent_ids();
+    for edge in aux.child_edges() {
+        add_child_edge(&mut children_map, edge.parent, edge.child);
     }
-    for (cid, entry) in &aux.conv_meta {
-        if entry.is_internal {
-            known_subagents.insert(cid.clone());
-        }
-        if let Some(pid) = entry.parent_id.as_deref().or(entry.root_id.as_deref()) {
-            known_subagents.insert(cid.clone());
-            add_child_edge(&mut children_map, pid, cid);
-        }
-    }
+    indexed_ids.extend(
+        aux.db_parent_edges
+            .iter()
+            .filter(|(id, parent)| !parent.is_empty() && uuid::Uuid::parse_str(id).is_ok())
+            .map(|(id, _)| id.clone()),
+    );
 
-    for (cid, pid) in &aux.db_parent_edges {
-        if !pid.is_empty() && uuid::Uuid::parse_str(cid).is_ok() {
-            indexed_ids.insert(cid.clone());
-            known_subagents.insert(cid.clone());
-            add_child_edge(&mut children_map, pid, cid);
-        }
-    }
-
+    let mut root_rows = Vec::new();
     for row in &aux.summary_rows {
         let id = &row.id;
         if uuid::Uuid::parse_str(id).is_err() {
@@ -1676,41 +1599,14 @@ fn list_offline_summaries_with_subagents_and_raw(
         if let Some(st) = row.sqlite_status {
             sqlite_statuses.insert(id.clone(), st);
         }
-        let raw_is_sub = row
-            .parsed_raw
-            .as_ref()
-            .is_some_and(|r| r.trajectory_meta.is_subagent(id));
-        let raw_parent = row
-            .parsed_raw
-            .as_ref()
-            .and_then(|r| r.trajectory_meta.effective_parent(id));
         if let Some(pr) = &row.parsed_raw {
             raw_summaries.insert(id.clone(), pr.clone());
         }
-        if !row.parent_conversation_id.is_empty() || row.nesting_depth > 0 || raw_is_sub {
-            known_subagents.insert(id.clone());
-            if !row.parent_conversation_id.is_empty() {
-                add_child_edge(&mut children_map, &row.parent_conversation_id, id);
-            } else if let Some(pid) = raw_parent {
-                add_child_edge(&mut children_map, pid, id);
-            }
+        if row.is_subagent() {
             continue;
         }
-        if has_primary_session_storage(paths, id) {
-            had_any_db_summary = true;
-        }
-        root_rows.push((
-            id.clone(),
-            row.title.clone(),
-            row.preview.clone(),
-            row.step_count,
-            row.last_modified_time.clone(),
-            row.workspace_uris.clone(),
-            row.parent_conversation_id.clone(),
-            row.nesting_depth,
-            row.status_str.clone(),
-            row.not_fully_idle,
-        ));
+        had_any_db_summary |= has_primary_session_storage(paths, id);
+        root_rows.push(row);
     }
 
     let mut has_recorded_parent: BTreeSet<String> = children_map
@@ -1790,14 +1686,9 @@ fn list_offline_summaries_with_subagents_and_raw(
         if let Some(meta) = inspect_conv_db_metadata(paths, uid) {
             if meta.is_subagent {
                 known_subagents.insert(uid.clone());
-                if !meta.parent_ids.is_empty() {
-                    for pid in &meta.parent_ids {
-                        has_recorded_parent.insert(uid.clone());
-                        add_child_edge(&mut children_map, pid, uid);
-                    }
-                } else if let Some(rid) = meta.root_id.as_deref() {
+                for parent in meta.parents_or_root() {
                     has_recorded_parent.insert(uid.clone());
-                    add_child_edge(&mut children_map, rid, uid);
+                    add_child_edge(&mut children_map, parent, uid);
                 }
             }
             conv_db_metas.insert(uid.clone(), meta);
@@ -1845,7 +1736,25 @@ fn list_offline_summaries_with_subagents_and_raw(
         map.get(cid).cloned().unwrap_or((None, None))
     };
 
-    for (id, db_title, preview, steps, modified, ws_raw, _, _, _, _) in root_rows {
+    let tree_state = |id: &str, archived: bool, descendants: &[String]| {
+        let status = if archived {
+            "archived"
+        } else {
+            evaluate_offline_tree_status_with_lock(
+                paths,
+                id,
+                descendants,
+                &sqlite_statuses,
+                Some(&raw_summaries),
+                false,
+                now_ms,
+            )
+        };
+        let locked = locked_ids.contains(id) || descendants.iter().any(|d| locked_ids.contains(d));
+        (status, locked)
+    };
+    for row in root_rows {
+        let (id, steps) = (row.id.clone(), row.step_count);
         if known_subagents.contains(&id) || !has_primary_session_storage(paths, &id) {
             continue;
         }
@@ -1861,8 +1770,8 @@ fn list_offline_summaries_with_subagents_and_raw(
             .or_else(|| raw_parsed.and_then(|r| r.annotations.archived))
             .or_else(|| fts_row.and_then(|f| f.archived))
             .unwrap_or(false);
-        let mut db_meta_entry = conv_db_metas.get(&id).cloned();
-        if (ws_raw.is_empty() || steps <= 0) && db_meta_entry.is_none() {
+        let mut db_meta_entry = None;
+        if row.workspace_uris.is_empty() || steps <= 0 {
             if let Some(m) = inspect_conv_db_metadata(paths, &id) {
                 if m.is_subagent {
                     known_subagents.insert(id);
@@ -1876,7 +1785,7 @@ fn list_offline_summaries_with_subagents_and_raw(
             continue;
         }
 
-        let mut cwd = serde_json::from_str::<Vec<String>>(&ws_raw)
+        let mut cwd = serde_json::from_str::<Vec<String>>(&row.workspace_uris)
             .ok()
             .and_then(|uris| uris.into_iter().next())
             .map(|uri| decode_file_uri(&uri))
@@ -1915,7 +1824,7 @@ fn list_offline_summaries_with_subagents_and_raw(
             }
         }
 
-        let cleaned_preview = prompt::extract_antigravity_user_request(&preview);
+        let cleaned_preview = prompt::extract_antigravity_user_request(&row.preview);
         let title = overlay
             .title
             .filter(|s| !s.trim().is_empty())
@@ -1924,7 +1833,7 @@ fn list_offline_summaries_with_subagents_and_raw(
                     .and_then(|r| r.annotations.title.clone())
                     .filter(|s| !s.trim().is_empty())
             })
-            .or_else(|| prompt::clean_antigravity_auto_title(&db_title))
+            .or_else(|| prompt::clean_antigravity_auto_title(&row.title))
             .or_else(|| fts_row.and_then(|f| f.title.clone()))
             .or_else(|| conv_meta_entry.and_then(|m| m.title.clone()))
             .or_else(|| {
@@ -1939,21 +1848,9 @@ fn list_offline_summaries_with_subagents_and_raw(
             .unwrap_or_else(|| "未命名会话".into());
 
         let descendants = descendant_ids(&children_map, &id);
-        let raw_status = if archived {
-            "archived"
-        } else {
-            evaluate_offline_tree_status_with_lock(
-                paths,
-                &id,
-                &descendants,
-                &sqlite_statuses,
-                Some(&raw_summaries),
-                false,
-                now_ms,
-            )
-        };
+        let (raw_status, tree_locked) = tree_state(&id, archived, &descendants);
 
-        let updated_at = index_timestamp(&modified).or_else(|| {
+        let updated_at = index_timestamp(&row.last_modified_time).or_else(|| {
             let mut best_ms = node_timestamps_ms.get(&id).copied().or_else(|| {
                 file_mtime_ms(&paths.canonical_path(&id)).and_then(cli_meta::valid_epoch_ms)
             });
@@ -1978,8 +1875,6 @@ fn list_offline_summaries_with_subagents_and_raw(
                 .unwrap_or(0)
         };
 
-        let tree_locked =
-            locked_ids.contains(&id) || descendants.iter().any(|d| locked_ids.contains(d));
         let summary = make_summary_with_status(
             paths,
             id.clone(),
@@ -2027,19 +1922,7 @@ fn list_offline_summaries_with_subagents_and_raw(
             file_mtime_ms(&paths.canonical_path(&id)).and_then(cli_meta::format_ms_utc)
         });
         let descendants = descendant_ids(&children_map, &id);
-        let raw_status = if archived {
-            "archived"
-        } else {
-            evaluate_offline_tree_status_with_lock(
-                paths,
-                &id,
-                &descendants,
-                &sqlite_statuses,
-                Some(&raw_summaries),
-                false,
-                now_ms,
-            )
-        };
+        let (raw_status, tree_locked) = tree_state(&id, archived, &descendants);
         let mut cwd = db_meta_entry
             .and_then(|m| m.cwd.clone())
             .or(meta_file_cwd)
@@ -2067,8 +1950,6 @@ fn list_offline_summaries_with_subagents_and_raw(
         } else {
             db_meta_entry.map_or(0, |m| m.step_count)
         };
-        let tree_locked =
-            locked_ids.contains(&id) || descendants.iter().any(|d| locked_ids.contains(d));
         let summary = make_summary_with_status(
             paths,
             id.clone(),

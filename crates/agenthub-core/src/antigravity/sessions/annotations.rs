@@ -621,17 +621,6 @@ impl ParsedTrajectoryMeta {
                 .as_deref()
                 .is_some_and(|r| !r.is_empty() && r != self_id)
     }
-
-    pub(crate) fn effective_parent(&self, self_id: &str) -> Option<&str> {
-        self.parent_conversation_id
-            .as_deref()
-            .filter(|p| !p.is_empty() && *p != self_id)
-            .or_else(|| {
-                self.root_conversation_id
-                    .as_deref()
-                    .filter(|r| !r.is_empty() && *r != self_id)
-            })
-    }
 }
 
 #[derive(Debug, Default, Clone)]

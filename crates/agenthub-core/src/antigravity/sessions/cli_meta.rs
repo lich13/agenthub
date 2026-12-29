@@ -74,8 +74,6 @@ pub(crate) struct DbSummaryRow {
     pub(crate) workspace_uris: String,
     pub(crate) parent_conversation_id: String,
     pub(crate) nesting_depth: i64,
-    pub(crate) status_str: String,
-    pub(crate) not_fully_idle: bool,
     pub(crate) agent_name: String,
     pub(crate) parsed_raw: Option<ParsedRawSummary>,
     pub(crate) sqlite_status: Option<&'static str>,
@@ -91,6 +89,79 @@ pub(crate) struct StoreAuxiliaryIndex {
     pub(crate) last_conv_cwd: BTreeMap<String, String>,
     pub(crate) sidecar_children: BTreeMap<String, Vec<String>>,
     pub(crate) sidecar_meta: BTreeMap<String, SubagentSidecarMeta>,
+}
+
+/// What one record of an index says about where a conversation belongs.
+pub(crate) struct ChildEdge<'a> {
+    pub(crate) child: &'a str,
+    pub(crate) parent: &'a str,
+    /// The record names only the root, which may not be the direct parent.
+    pub(crate) root_only: bool,
+}
+
+impl StoreAuxiliaryIndex {
+    pub(crate) fn child_edges(&self) -> impl Iterator<Item = ChildEdge<'_>> {
+        let sidecars = self
+            .sidecar_children
+            .iter()
+            .flat_map(|(parent, kids)| kids.iter().map(move |kid| (kid, Some(parent), None)));
+        let metadata = self
+            .conv_meta
+            .iter()
+            .map(|(child, entry)| (child, entry.parent_id.as_ref(), entry.root_id.as_ref()));
+        let parents = self
+            .db_parent_edges
+            .iter()
+            .map(|(child, parent)| (child, Some(parent), None));
+        let summaries = self.summary_rows.iter().map(|row| {
+            let raw = row.parsed_raw.as_ref().map(|raw| &raw.trajectory_meta);
+            let raw_parent = raw.and_then(|raw| raw.parent_conversation_id.as_ref());
+            (
+                &row.id,
+                Some(&row.parent_conversation_id)
+                    .filter(|parent| !parent.is_empty())
+                    .or(raw_parent),
+                raw.and_then(|raw| raw.root_conversation_id.as_ref()),
+            )
+        });
+        sidecars
+            .chain(metadata)
+            .chain(parents)
+            .chain(summaries)
+            .filter_map(|(child, parent, root)| {
+                let other = |id: &&String| !id.is_empty() && *id != child;
+                let parent = parent.filter(other);
+                Some(ChildEdge {
+                    child,
+                    parent: parent.or(root.filter(other))?,
+                    root_only: parent.is_none(),
+                })
+            })
+            .filter(|edge| uuid::Uuid::parse_str(edge.child).is_ok())
+    }
+
+    /// Conversations that any record marks as belonging to another one.
+    pub(crate) fn subagent_ids(&self) -> BTreeSet<String> {
+        let children = self.child_edges().map(|edge| edge.child);
+        let internal = self.conv_meta.iter().filter(|(_, entry)| entry.is_internal);
+        let summaries = self.summary_rows.iter().filter(|row| row.is_subagent());
+        children
+            .chain(internal.map(|(id, _)| id.as_str()))
+            .chain(summaries.map(|row| row.id.as_str()))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl DbSummaryRow {
+    pub(crate) fn is_subagent(&self) -> bool {
+        !self.parent_conversation_id.is_empty()
+            || self.nesting_depth > 0
+            || self
+                .parsed_raw
+                .as_ref()
+                .is_some_and(|raw| raw.trajectory_meta.is_subagent(&self.id))
+    }
 }
 
 fn sql_int_or_text_ms(row: &rusqlite::Row<'_>, idx: usize) -> Option<i64> {
@@ -394,8 +465,6 @@ fn load_db_summary_rows(conn: &Connection) -> Result<(bool, Vec<DbSummaryRow>)> 
             workspace_uris: row.get::<_, String>(5)?,
             parent_conversation_id: row.get::<_, String>(6)?,
             nesting_depth: row.get::<_, i64>(7)?,
-            status_str,
-            not_fully_idle,
             agent_name: row.get::<_, String>(11)?,
             parsed_raw,
             sqlite_status,
@@ -421,106 +490,69 @@ fn aux_index_weight(idx: &StoreAuxiliaryIndex) -> u64 {
 static STORE_AUX_INDEX_CACHE: StampedCache<AuxIndexStamp, std::sync::Arc<StoreAuxiliaryIndex>> =
     StampedCache::new(16, 8 * 1024 * 1024);
 
+/// Whatever of the index can be read; nothing is cached while a part cannot.
 pub(crate) fn load_store_auxiliary_index_for_store(
     paths: &AntigravityPaths,
 ) -> std::sync::Arc<StoreAuxiliaryIndex> {
-    let db_path = paths.summaries_db();
     let has_db = matches!(
-        fs::symlink_metadata(&db_path),
+        fs::symlink_metadata(paths.summaries_db()),
         Ok(meta) if meta.is_file() && !meta.file_type().is_symlink()
     );
-    let stamp = compute_aux_index_stamp(paths, has_db);
-    if let Some(ref stamp) = stamp {
-        if let Some(cached) = STORE_AUX_INDEX_CACHE.get(&paths.home, stamp) {
-            return cached;
-        }
-    }
-    let open_conn = has_db
-        .then(|| {
-            Connection::open_with_flags(
-                &db_path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .ok()
-        })
-        .flatten();
-    load_store_auxiliary_index(paths, open_conn.as_ref())
+    load_store_auxiliary_index(paths, has_db, false, open_summaries_readonly).unwrap_or_default()
 }
 
 pub(crate) fn load_store_auxiliary_index_checked(
     paths: &AntigravityPaths,
 ) -> Result<std::sync::Arc<StoreAuxiliaryIndex>> {
-    let db_path = paths.summaries_db();
-    let has_db = db_path.is_file();
-    let stamp = compute_aux_index_stamp(paths, has_db);
-    if let Some(ref stamp) = stamp {
-        if let Some(cached) = STORE_AUX_INDEX_CACHE.get(&paths.home, stamp) {
-            if has_db && !cached.has_summaries_table {
-                anyhow::bail!("无法读取 Antigravity 索引数据库子会话表");
-            }
-            return Ok(cached);
-        }
-    }
-    let open_conn = if has_db {
-        Some(
-            Connection::open_with_flags(
-                &db_path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .context("无法打开 Antigravity 索引数据库校验子会话")?,
-        )
-    } else {
-        None
-    };
-    let (raw, complete) =
-        load_store_auxiliary_index_uncached_inner(paths, open_conn.as_ref(), true)?;
-    if has_db && !raw.has_summaries_table {
-        anyhow::bail!("无法读取 Antigravity 索引数据库子会话表");
-    }
-    let computed = std::sync::Arc::new(raw);
-    if complete {
-        if let Some(stamp) = stamp {
-            if compute_aux_index_stamp(paths, open_conn.is_some()).as_ref() == Some(&stamp) {
-                let weight = aux_index_weight(&computed);
-                STORE_AUX_INDEX_CACHE.insert(paths.home.clone(), stamp, computed.clone(), weight);
-            }
-        }
-    }
-    Ok(computed)
+    let has_db = paths.summaries_db().is_file();
+    let index = load_store_auxiliary_index(paths, has_db, true, open_summaries_readonly)?;
+    ensure!(
+        !has_db || index.has_summaries_table,
+        "无法读取 Antigravity 索引数据库子会话表"
+    );
+    Ok(index)
 }
 
-pub(crate) fn load_store_auxiliary_index(
+fn open_summaries_readonly(db_path: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
+fn load_store_auxiliary_index(
     paths: &AntigravityPaths,
-    conn: Option<&Connection>,
-) -> std::sync::Arc<StoreAuxiliaryIndex> {
-    let stamp = compute_aux_index_stamp(paths, conn.is_some());
-    if let Some(ref stamp) = stamp {
-        if let Some(cached) = STORE_AUX_INDEX_CACHE.get(&paths.home, stamp) {
-            return cached;
-        }
+    has_db: bool,
+    strict_db: bool,
+    open: impl FnOnce(&Path) -> rusqlite::Result<Connection>,
+) -> Result<std::sync::Arc<StoreAuxiliaryIndex>> {
+    let stamp = compute_aux_index_stamp(paths, has_db);
+    if let Some(cached) = stamp
+        .as_ref()
+        .and_then(|stamp| STORE_AUX_INDEX_CACHE.get(&paths.home, stamp))
+    {
+        return Ok(cached);
     }
-    let (raw, complete) = load_store_auxiliary_index_uncached(paths, conn);
-    let computed = std::sync::Arc::new(raw);
-    if complete {
-        if let Some(stamp) = stamp {
-            if compute_aux_index_stamp(paths, conn.is_some()).as_ref() == Some(&stamp) {
-                let weight = aux_index_weight(&computed);
-                STORE_AUX_INDEX_CACHE.insert(paths.home.clone(), stamp, computed.clone(), weight);
-            }
+    let conn = match has_db.then(|| open(&paths.summaries_db())).transpose() {
+        Err(err) if strict_db => {
+            return Err(err).context("无法打开 Antigravity 索引数据库校验子会话")
         }
+        opened => opened.ok().flatten(),
+    };
+    let (index, complete) = load_store_auxiliary_index_uncached(paths, conn.as_ref(), strict_db)?;
+    let index = std::sync::Arc::new(index);
+    if let Some(stamp) = stamp.filter(|stamp| {
+        complete
+            && conn.is_some() == has_db
+            && compute_aux_index_stamp(paths, has_db).as_ref() == Some(stamp)
+    }) {
+        let weight = aux_index_weight(&index);
+        STORE_AUX_INDEX_CACHE.insert(paths.home.clone(), stamp, index.clone(), weight);
     }
-    computed
+    Ok(index)
 }
 
 fn load_store_auxiliary_index_uncached(
-    paths: &AntigravityPaths,
-    conn: Option<&Connection>,
-) -> (StoreAuxiliaryIndex, bool) {
-    load_store_auxiliary_index_uncached_inner(paths, conn, false)
-        .unwrap_or_else(|_| (StoreAuxiliaryIndex::default(), false))
-}
-
-fn load_store_auxiliary_index_uncached_inner(
     paths: &AntigravityPaths,
     conn: Option<&Connection>,
     strict_db: bool,
@@ -826,6 +858,14 @@ pub(crate) struct ConvDbMetadata {
     pub(crate) self_rooted: bool,
     pub(crate) cwd: Option<String>,
     pub(crate) step_count: usize,
+}
+
+impl ConvDbMetadata {
+    /// The parents it names or, without one, its root.
+    pub(crate) fn parents_or_root(&self) -> impl Iterator<Item = &String> {
+        let root = self.root_id.iter().filter(|_| self.parent_ids.is_empty());
+        self.parent_ids.iter().chain(root)
+    }
 }
 
 pub(crate) fn inspect_conv_db_metadata(
@@ -2195,8 +2235,8 @@ mod tests {
             )
             .unwrap();
         assert!(load_fts_meta_rows(&empty_db).unwrap().is_empty());
-        let empty_first = load_store_auxiliary_index(&empty_store, Some(&empty_db));
-        let empty_second = load_store_auxiliary_index(&empty_store, Some(&empty_db));
+        let empty_first = load_store_auxiliary_index_for_store(&empty_store);
+        let empty_second = load_store_auxiliary_index_for_store(&empty_store);
         assert!(
             std::sync::Arc::ptr_eq(&empty_first, &empty_second),
             "genuinely empty FTS schema must still be cached"
@@ -2267,7 +2307,15 @@ mod tests {
             load_fts_meta_rows(&reader).is_err(),
             "transient SQLITE_BUSY must surface Err rather than empty BTreeMap"
         );
-        let aux_while_locked = load_store_auxiliary_index(&store, Some(&reader));
+        let load = || {
+            let open = |path: &Path| {
+                let conn = open_summaries_readonly(path)?;
+                conn.busy_timeout(std::time::Duration::ZERO)?;
+                Ok(conn)
+            };
+            load_store_auxiliary_index(&store, true, false, open).unwrap()
+        };
+        let aux_while_locked = load();
         assert!(aux_while_locked.fts_rows.is_empty());
 
         writer.execute_batch("ROLLBACK;").unwrap();
@@ -2277,13 +2325,13 @@ mod tests {
             "ROLLBACK in DELETE journal mode preserves identical SqliteReadStampPair"
         );
 
-        let aux_after_unlock = load_store_auxiliary_index(&store, Some(&reader));
+        let aux_after_unlock = load();
         assert_eq!(
             aux_after_unlock.fts_rows.get(cid).and_then(|r| r.archived),
             Some(true),
             "STORE_AUX_INDEX_CACHE must not retain poisoned unarchived state after lock release"
         );
-        let aux_cached = load_store_auxiliary_index(&store, Some(&reader));
+        let aux_cached = load();
         assert!(std::sync::Arc::ptr_eq(&aux_after_unlock, &aux_cached));
 
         let active_rows =
@@ -2319,8 +2367,8 @@ mod tests {
             )
             .unwrap();
             STORE_AUX_INDEX_CACHE.evict_idle(std::time::Duration::ZERO);
-            let with_symlinks_a = load_store_auxiliary_index(&store, Some(&reader));
-            let with_symlinks_b = load_store_auxiliary_index(&store, Some(&reader));
+            let with_symlinks_a = load();
+            let with_symlinks_b = load();
             assert!(!with_symlinks_a.sidecar_children.contains_key(cid));
             assert!(!with_symlinks_a.sidecar_meta.contains_key(sym_cid));
             assert!(
@@ -2333,8 +2381,8 @@ mod tests {
         // Partial/corrupt conversation_metadata.json must not be cached either.
         let conv_meta_file = cache_dir.join("conversation_metadata.json");
         fs::write(&conv_meta_file, b"{\"conversations\":").unwrap();
-        let partial_a = load_store_auxiliary_index(&store, Some(&reader));
-        let partial_b = load_store_auxiliary_index(&store, Some(&reader));
+        let partial_a = load();
+        let partial_b = load();
         assert!(!std::sync::Arc::ptr_eq(&partial_a, &partial_b));
 
         drop(reader);

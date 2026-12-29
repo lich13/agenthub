@@ -949,11 +949,7 @@ type ChildrenByParent<'a> = BTreeMap<&'a str, Vec<&'a str>>;
 fn index_children_by_parent(summaries: &serde_json::Map<String, Value>) -> ChildrenByParent<'_> {
     let mut children: ChildrenByParent<'_> = BTreeMap::new();
     for (id, summary) in summaries {
-        if let Some(parent) = summary["parentConversationId"]
-            .as_str()
-            .or_else(|| summary["trajectoryMetadata"]["parentConversationId"].as_str())
-            .filter(|parent| !parent.is_empty())
-        {
+        if let Some(parent) = antigravity::sessions::live_parent(id, summary) {
             children.entry(parent).or_default().push(id);
         }
     }

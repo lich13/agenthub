@@ -515,92 +515,57 @@ fn find_descendant_ids_with_live(
     Ok(descendant_ids(&children_map, root_id))
 }
 
+fn live_conversations(all_live: Option<&Value>) -> impl Iterator<Item = (&String, &Value)> {
+    all_live
+        .and_then(|live| live["trajectorySummaries"].as_object())
+        .into_iter()
+        .flatten()
+}
+
+/// What every readable conversation database says about itself.
+fn conversation_db_metadata(
+    paths: &AntigravityPaths,
+) -> impl Iterator<Item = (String, super::cli_meta::ConvDbMetadata)> + '_ {
+    fs::read_dir(paths.conversations_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("db"))
+        .filter_map(|path| {
+            let id = path.file_stem()?.to_str()?;
+            uuid::Uuid::parse_str(id).ok()?;
+            Some((id.to_owned(), super::inspect_conv_db_metadata(paths, id)?))
+        })
+}
+
 pub(crate) fn read_children_map(
     paths: &AntigravityPaths,
     all_live: Option<&Value>,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     let mut children_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut insert_edge = |parent: String, child: String| {
-        if !parent.is_empty()
-            && parent != child
-            && uuid::Uuid::parse_str(&parent).is_ok()
-            && uuid::Uuid::parse_str(&child).is_ok()
+    let mut insert_edge = |parent: &str, child: &str| {
+        if parent != child
+            && uuid::Uuid::parse_str(parent).is_ok()
+            && uuid::Uuid::parse_str(child).is_ok()
         {
-            let list = children_map.entry(parent).or_default();
-            if !list.contains(&child) {
-                list.push(child);
+            let list = children_map.entry(parent.to_owned()).or_default();
+            if !list.iter().any(|kid| kid == child) {
+                list.push(child.to_owned());
             }
         }
     };
-    let aux = super::load_store_auxiliary_index_checked(paths)?;
-    for row in &aux.summary_rows {
-        if !row.parent_conversation_id.is_empty() {
-            insert_edge(row.parent_conversation_id.clone(), row.id.clone());
-        } else if let Some(eff_p) = row
-            .parsed_raw
-            .as_ref()
-            .and_then(|r| r.trajectory_meta.effective_parent(&row.id))
-        {
-            insert_edge(eff_p.to_owned(), row.id.clone());
+    for edge in super::load_store_auxiliary_index_checked(paths)?.child_edges() {
+        insert_edge(edge.parent, edge.child);
+    }
+    for (cid, meta) in conversation_db_metadata(paths) {
+        for parent in meta.parents_or_root() {
+            insert_edge(parent, &cid);
         }
     }
-    for (cid, pid) in &aux.db_parent_edges {
-        insert_edge(pid.clone(), cid.clone());
-    }
-    for (pid, kids) in &aux.sidecar_children {
-        for cid in kids {
-            insert_edge(pid.clone(), cid.clone());
-        }
-    }
-    for (cid, entry) in &aux.conv_meta {
-        if let Some(pid) = entry.parent_id.as_ref().or(entry.root_id.as_ref()) {
-            insert_edge(pid.clone(), cid.clone());
-        }
-    }
-    if paths.conversations_dir().is_dir() {
-        if let Ok(entries) = fs::read_dir(paths.conversations_dir()) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) != Some("db") {
-                    continue;
-                }
-                let Some(cid) = p.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if uuid::Uuid::parse_str(cid).is_ok() {
-                    if let Some(meta) = super::inspect_conv_db_metadata(paths, cid) {
-                        if !meta.parent_ids.is_empty() {
-                            for pid in meta.parent_ids {
-                                insert_edge(pid, cid.to_owned());
-                            }
-                        } else if let Some(rid) = meta.root_id {
-                            insert_edge(rid, cid.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(map) = all_live.and_then(|v| v["trajectorySummaries"].as_object()) {
-        for (cid, item) in map {
-            if uuid::Uuid::parse_str(cid).is_err() {
-                continue;
-            }
-            let parent = item["parentConversationId"]
-                .as_str()
-                .or_else(|| item["trajectoryMetadata"]["parentConversationId"].as_str())
-                .unwrap_or("");
-            if !parent.is_empty() {
-                insert_edge(parent.to_owned(), cid.clone());
-            } else {
-                let root = item["rootConversationId"]
-                    .as_str()
-                    .or_else(|| item["trajectoryMetadata"]["rootConversationId"].as_str())
-                    .unwrap_or("");
-                if !root.is_empty() && root != cid {
-                    insert_edge(root.to_owned(), cid.clone());
-                }
-            }
+    for (cid, item) in live_conversations(all_live) {
+        if let Some(parent) = live_parent(cid, item).or_else(|| live_root(cid, item)) {
+            insert_edge(parent, cid);
         }
     }
     Ok(children_map)
@@ -1828,13 +1793,14 @@ fn scan_store_orphan_subagents(
 
     let aux = super::load_store_auxiliary_index_checked(store)
         .context("无法打开 Antigravity 索引数据库扫描孤立子会话")?;
-    for (cid, pid) in &aux.db_parent_edges {
-        if !pid.is_empty() && cid != pid && uuid::Uuid::parse_str(cid).is_ok() {
-            parent_sets
-                .entry(cid.clone())
-                .or_default()
-                .insert(pid.clone());
-        }
+    let mut add_parent = |child: &str, parent: &str| {
+        parent_sets
+            .entry(child.to_owned())
+            .or_default()
+            .insert(parent.to_owned());
+    };
+    for edge in aux.child_edges() {
+        add_parent(edge.child, edge.parent);
     }
     for row in &aux.summary_rows {
         let cid = &row.id;
@@ -1871,36 +1837,6 @@ fn scan_store_orphan_subagents(
         {
             root_ids.insert(cid.clone(), rid.to_owned());
         }
-        if !row.parent_conversation_id.is_empty() && row.parent_conversation_id != *cid {
-            parent_sets
-                .entry(cid.clone())
-                .or_default()
-                .insert(row.parent_conversation_id.clone());
-        } else if let Some(pid) = row
-            .parsed_raw
-            .as_ref()
-            .and_then(|r| r.trajectory_meta.effective_parent(cid))
-        {
-            parent_sets
-                .entry(cid.clone())
-                .or_default()
-                .insert(pid.to_owned());
-        } else if row.nesting_depth > 0
-            || row
-                .parsed_raw
-                .as_ref()
-                .is_some_and(|r| r.trajectory_meta.is_subagent(cid))
-        {
-            parent_sets.entry(cid.clone()).or_default();
-        }
-    }
-    for (pid, kids) in &aux.sidecar_children {
-        for cid in kids {
-            parent_sets
-                .entry(cid.clone())
-                .or_default()
-                .insert(pid.clone());
-        }
     }
     for (cid, s_meta) in &aux.sidecar_meta {
         if let Some(t) = &s_meta.title {
@@ -1916,82 +1852,35 @@ fn scan_store_orphan_subagents(
             root_ids
                 .entry(cid.clone())
                 .or_insert_with(|| rid.to_owned());
-            if c_meta.parent_id.is_none() {
-                parent_sets
-                    .entry(cid.clone())
-                    .or_default()
-                    .insert(rid.to_owned());
-            }
-        }
-        if let Some(pid) = c_meta
-            .parent_id
-            .as_deref()
-            .filter(|p| uuid::Uuid::parse_str(p).is_ok())
-        {
-            parent_sets
-                .entry(cid.clone())
-                .or_default()
-                .insert(pid.to_owned());
         }
         if let Some(t) = &c_meta.title {
             titles.entry(cid.clone()).or_insert_with(|| t.clone());
         }
     }
-    if store.conversations_dir().is_dir() {
-        if let Ok(entries) = fs::read_dir(store.conversations_dir()) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) != Some("db") {
-                    continue;
-                }
-                let Some(cid) = p.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if uuid::Uuid::parse_str(cid).is_ok() {
-                    if let Some(meta) = super::inspect_conv_db_metadata(store, cid) {
-                        if let Some(rid) = meta.root_id {
-                            root_ids.entry(cid.to_owned()).or_insert(rid);
-                        }
-                        for pid in meta.parent_ids {
-                            parent_sets.entry(cid.to_owned()).or_default().insert(pid);
-                        }
-                    }
-                }
-            }
+    for (cid, meta) in conversation_db_metadata(store) {
+        for parent in &meta.parent_ids {
+            add_parent(&cid, parent);
+        }
+        if let Some(rid) = meta.root_id {
+            root_ids.entry(cid).or_insert(rid);
         }
     }
-
-    if let Some(map) = all_live.and_then(|v| v["trajectorySummaries"].as_object()) {
-        for (cid, item) in map {
-            if uuid::Uuid::parse_str(cid).is_err() || !is_subtrajectory(cid, item) {
-                continue;
-            }
-            let parent = item["parentConversationId"]
-                .as_str()
-                .or_else(|| item["trajectoryMetadata"]["parentConversationId"].as_str())
-                .filter(|s| !s.is_empty() && *s != cid)
-                .or_else(|| {
-                    item["rootConversationId"]
-                        .as_str()
-                        .or_else(|| item["trajectoryMetadata"]["rootConversationId"].as_str())
-                        .filter(|s| !s.is_empty() && *s != cid)
-                });
-            if let Some(pid) = parent {
-                parent_sets
-                    .entry(cid.clone())
-                    .or_default()
-                    .insert(pid.to_owned());
-            }
-            if !titles.contains_key(cid) {
-                if let Some(sum) = item["annotations"]["title"]
-                    .as_str()
-                    .or_else(|| item["summary"].as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    titles.insert(cid.clone(), sum.to_owned());
-                }
-            }
+    for (cid, item) in live_conversations(all_live) {
+        if uuid::Uuid::parse_str(cid).is_err() {
+            continue;
+        }
+        if let Some(parent) = live_parent(cid, item).or_else(|| live_root(cid, item)) {
+            add_parent(cid, parent);
+        }
+        if let Some(title) = item["annotations"]["title"]
+            .as_str()
+            .or_else(|| item["summary"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            titles
+                .entry(cid.clone())
+                .or_insert_with(|| title.to_owned());
         }
     }
 

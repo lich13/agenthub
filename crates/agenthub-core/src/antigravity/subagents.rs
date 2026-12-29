@@ -24,7 +24,7 @@ use crate::{
 use super::sessions::{
     attach_storage_size, decode_file_uri, descendant_ids, evaluate_offline_tree_status_with_lock,
     extract_transcript_spawned_subagents, has_primary_session_storage, inspect_conv_db_metadata,
-    is_subtrajectory, list_summaries_from_source, live_item_status,
+    list_summaries_from_source, live_item_status, live_parent, live_root,
     load_store_auxiliary_index_for_store, make_summary_with_status, probe_presence_locked_shared,
     resolve_target_store_and_endpoint, subagent_states_by_root, valid_cascade_id, AntigravityPaths,
     LiveRpc,
@@ -154,9 +154,12 @@ fn build_store_graph(
     let _ = ensure_no_symlink_under_store(&store.home, &db_path)?;
     let aux = load_store_auxiliary_index_for_store(store);
     let mut fallback_root_edges: Vec<(String, String)> = Vec::new();
-    for (pid, kids) in &aux.sidecar_children {
-        for cid in kids {
-            graph.add_edge(pid.clone(), cid.clone());
+    for edge in aux.child_edges() {
+        let ids = (edge.parent.to_owned(), edge.child.to_owned());
+        if edge.root_only {
+            fallback_root_edges.push(ids);
+        } else {
+            graph.add_edge(ids.0, ids.1);
         }
     }
     for (cid, s_meta) in &aux.sidecar_meta {
@@ -167,11 +170,6 @@ fn build_store_graph(
         }
     }
     for (cid, c_meta) in &aux.conv_meta {
-        if let Some(pid) = c_meta.parent_id.as_ref() {
-            graph.add_edge(pid.clone(), cid.clone());
-        } else if let Some(rid) = c_meta.root_id.as_ref() {
-            fallback_root_edges.push((rid.clone(), cid.clone()));
-        }
         let node = graph.nodes.entry(cid.clone()).or_default();
         if node.title.is_none() {
             node.title = c_meta.title.clone();
@@ -183,30 +181,10 @@ fn build_store_graph(
         }
     }
 
-    for (cid, pid) in &aux.db_parent_edges {
-        graph.add_edge(pid.clone(), cid.clone());
-    }
     for row in &aux.summary_rows {
         let cid = &row.id;
         if uuid::Uuid::parse_str(cid).is_err() {
             continue;
-        }
-        if !row.parent_conversation_id.is_empty() {
-            graph.add_edge(row.parent_conversation_id.clone(), cid.clone());
-        } else if let Some(pid) = row
-            .parsed_raw
-            .as_ref()
-            .and_then(|r| r.trajectory_meta.parent_conversation_id.as_deref())
-            .filter(|p| !p.is_empty() && *p != cid)
-        {
-            graph.add_edge(pid.to_owned(), cid.clone());
-        } else if let Some(rid) = row
-            .parsed_raw
-            .as_ref()
-            .and_then(|r| r.trajectory_meta.root_conversation_id.as_deref())
-            .filter(|r| !r.is_empty() && *r != cid)
-        {
-            fallback_root_edges.push((rid.to_owned(), cid.clone()));
         }
         if let Some(s) = row.sqlite_status {
             graph.sqlite_statuses.insert(cid.clone(), s);
@@ -260,20 +238,10 @@ fn build_store_graph(
                 if uuid::Uuid::parse_str(cid).is_err() {
                     continue;
                 }
-                let parent = item["parentConversationId"]
-                    .as_str()
-                    .or_else(|| item["trajectoryMetadata"]["parentConversationId"].as_str())
-                    .filter(|s| !s.is_empty() && *s != cid);
-                if let Some(pid) = parent {
-                    graph.add_edge(pid.to_owned(), cid.clone());
-                } else if is_subtrajectory(cid, item) {
-                    if let Some(root) = item["rootConversationId"]
-                        .as_str()
-                        .or_else(|| item["trajectoryMetadata"]["rootConversationId"].as_str())
-                        .filter(|s| !s.is_empty() && *s != cid)
-                    {
-                        fallback_root_edges.push((root.to_owned(), cid.clone()));
-                    }
+                if let Some(parent) = live_parent(cid, item) {
+                    graph.add_edge(parent.to_owned(), cid.clone());
+                } else if let Some(root) = live_root(cid, item) {
+                    fallback_root_edges.push((root.to_owned(), cid.clone()));
                 }
                 let node = graph.nodes.entry(cid.clone()).or_default();
                 node.live_item = Some(item.clone());
