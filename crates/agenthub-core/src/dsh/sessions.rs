@@ -13,9 +13,9 @@ use std::{
 };
 
 use super::{
-    directory, ensure_no_running_dsh_process, file_stamp, read_bounded, registry, regular_file,
-    remove_cache, remove_dsh_cache_strict, remove_dsh_session_strict, remove_references,
-    save_registry, standard_layout, valid_id, DshPaths, HEADER_LIMIT,
+    directory, ensure_no_running_dsh_process, file_stamp, leaf_first, read_bounded, registry,
+    regular_file, remove_cache, remove_references, remove_session, save_registry, standard_layout,
+    valid_id, DshPaths, HEADER_LIMIT, RESUME_PINS,
 };
 use crate::{
     provider_sessions::{
@@ -176,7 +176,6 @@ fn discover_all_sessions(paths: &DshPaths) -> Result<Vec<DiscoveredSession>> {
 
 fn discover_directories(dirs: &[super::notifications::SessionDirectory]) -> Vec<DiscoveredSession> {
     dirs.iter()
-        .filter(|dir| dir.project != "resume-pins")
         .filter_map(|dir| {
             discover_session(dir.path.clone(), dir.project.clone(), &dir.id)
                 .ok()
@@ -894,7 +893,7 @@ fn find_root_session(paths: &DshPaths, id: &str) -> Result<DiscoveredSession> {
                 let project = project?;
                 let kind = project.file_type()?;
                 let key = project.file_name().to_string_lossy().into_owned();
-                if !kind.is_dir() || kind.is_symlink() || key == "resume-pins" {
+                if !kind.is_dir() || kind.is_symlink() || key == RESUME_PINS {
                     continue;
                 }
                 let dir = project.path().join(id);
@@ -1935,12 +1934,13 @@ pub fn execute_batch_item_checked(
                     "子会话 {child} 不属于当前主会话，拒绝删除"
                 );
             }
-            let selected: BTreeSet<&str> = descendants.iter().map(String::as_str).collect();
-            let mut ordered_ids: Vec<String> = verified_descendants
-                .into_iter()
-                .rev()
-                .filter(|id| selected.contains(id.as_str()))
-                .collect();
+            let mut ordered_ids = descendants.to_vec();
+            leaf_first(&mut ordered_ids, |id| {
+                all.iter()
+                    .find(|s| s.id == id)
+                    .and_then(|s| s.parent_subagent_of.as_deref())
+            });
+            ordered_ids.dedup();
             ordered_ids.push(key.to_owned());
 
             let mut leases = Vec::new();
@@ -1956,47 +1956,17 @@ pub fn execute_batch_item_checked(
             let mut outcome = Outcome::default();
             let mut deleted_ids = Vec::new();
             let mut parent_project_dirs = BTreeSet::new();
-            let pins_dir = paths.home.join("sessions/resume-pins");
             for (idx, id) in ordered_ids.iter().enumerate() {
-                if !remove_dsh_cache_strict(paths, id, &mut outcome) {
+                let directories = all.iter().filter(|s| &s.id == id).map(|s| s.dir.as_path());
+                parent_project_dirs.extend(
+                    directories
+                        .clone()
+                        .filter_map(Path::parent)
+                        .map(Path::to_path_buf),
+                );
+                if !remove_session(paths, id, directories, &mut outcome) {
                     record_remaining_dsh_residuals(paths, &all, &ordered_ids[idx..], &mut outcome);
                     break;
-                }
-                let mut dir_failed = false;
-                for s in all.iter().filter(|s| &s.id == id) {
-                    if let Some(p) = s.dir.parent() {
-                        parent_project_dirs.insert(p.to_path_buf());
-                    }
-                    if !remove_dsh_session_strict(&s.dir, &mut outcome) {
-                        dir_failed = true;
-                        break;
-                    }
-                }
-                if dir_failed {
-                    record_remaining_dsh_residuals(paths, &all, &ordered_ids[idx..], &mut outcome);
-                    break;
-                }
-                if pins_dir.is_dir() {
-                    if let Ok(entries) = fs::read_dir(&pins_dir) {
-                        let mut pin_failed = false;
-                        for entry in entries.flatten() {
-                            let fname = entry.file_name().to_string_lossy().into_owned();
-                            let matches = fname == *id || fname.starts_with(&format!("{id}."));
-                            if matches && !outcome.remove_strict(&entry.path()) {
-                                pin_failed = true;
-                                break;
-                            }
-                        }
-                        if pin_failed {
-                            record_remaining_dsh_residuals(
-                                paths,
-                                &all,
-                                &ordered_ids[idx + 1..],
-                                &mut outcome,
-                            );
-                            break;
-                        }
-                    }
                 }
                 deleted_ids.push(id.clone());
             }
@@ -2238,6 +2208,75 @@ mod tests {
             assert!(home.join("sessions/fixture").join(late).exists());
         }
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn delete_goes_leaf_first_and_a_failed_leaf_or_pin_stays_retryable() {
+        use std::os::unix::fs::PermissionsExt;
+        for (root, child, leaf) in [("b", "c", "a"), ("a", "c", "b"), ("a", "b", "c")] {
+            let home =
+                std::env::temp_dir().join(format!("agenthub-dsh-leaf-{}", uuid::Uuid::new_v4()));
+            let paths = DshPaths { home: home.clone() };
+            let project = home.join("sessions/fixture");
+            for (id, parent) in [(root, None), (child, Some(root)), (leaf, Some(child))] {
+                fs::create_dir_all(project.join(id)).unwrap();
+                let mut header = json!({"type":"session","version":4,"id":id,"createdAt":1,"cwd":"/workspace/fixture"});
+                if let Some(parent) = parent {
+                    header["origin"] = json!("subagent");
+                    header["parentSession"] = json!(parent);
+                }
+                fs::write(
+                    project.join(id).join("session.v4.jsonl"),
+                    format!("{header}\n"),
+                )
+                .unwrap();
+                fs::write(project.join(id).join("session.lock"), "").unwrap();
+            }
+            let pins = home.join("sessions/resume-pins");
+            fs::create_dir_all(&pins).unwrap();
+            fs::write(pins.join(format!("{root}.json")), "pin").unwrap();
+            let descendants = [child.to_owned(), leaf.to_owned()];
+            let delete = || {
+                execute_batch_item_checked(
+                    &paths,
+                    root,
+                    SessionOperation::Delete,
+                    &descendants,
+                    true,
+                    || Ok(()),
+                )
+                .unwrap()
+            };
+
+            let leaf_dir = project.join(leaf);
+            fs::set_permissions(&leaf_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let failed = delete();
+            fs::set_permissions(&leaf_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(failed.status, "failed");
+            assert!(failed.deleted_ids.is_empty(), "{root}{child}{leaf}");
+            assert!(project.join(child).join("session.v4.jsonl").exists());
+
+            // A pin that cannot be removed must not cost the root its identity.
+            fs::set_permissions(&pins, fs::Permissions::from_mode(0o500)).unwrap();
+            let failed = delete();
+            fs::set_permissions(&pins, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(failed.status, "failed");
+            assert_eq!(failed.deleted_ids, [leaf, child]);
+            assert!(project.join(root).join("session.v4.jsonl").exists());
+
+            let done = execute_batch_item_checked(
+                &paths,
+                root,
+                SessionOperation::Delete,
+                &[],
+                true,
+                || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(done.status, "succeeded");
+            assert_eq!(fs::read_dir(&pins).unwrap().count(), 0);
+            fs::remove_dir_all(home).unwrap();
+        }
     }
 
     #[test]

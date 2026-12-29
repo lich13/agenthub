@@ -349,6 +349,11 @@ fn targeted_scan_preserves_identity_and_cache_covers_more_than_64_sessions() {
             .unwrap()
             .events
     );
+    // DSH keeps resume pins next to the project directories; an entry named
+    // after a session there is not a second copy of it.
+    fs::create_dir_all(root.as_path().join("sessions/resume-pins/fixture-0")).unwrap();
+    let pinned = scan_selected(&paths, Some("fixture-0")).unwrap();
+    assert_eq!((pinned.streams.len(), pinned.errors), (1, 0));
     let duplicate = root.as_path().join("sessions/other/fixture-0");
     fs::create_dir_all(&duplicate).unwrap();
     fs::copy(

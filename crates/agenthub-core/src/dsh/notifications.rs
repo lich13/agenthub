@@ -500,7 +500,7 @@ pub(super) fn session_directories(paths: &DshPaths) -> Result<(Vec<SessionDirect
     let mut count = 0;
     for project in fs::read_dir(root)? {
         let project = project?;
-        if !project.file_type()?.is_dir() {
+        if !project.file_type()?.is_dir() || project.file_name() == RESUME_PINS {
             continue;
         }
         for entry in fs::read_dir(project.path())? {
