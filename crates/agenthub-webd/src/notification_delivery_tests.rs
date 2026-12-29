@@ -2583,17 +2583,23 @@ async fn a_completion_with_background_work_is_held_until_its_cap_and_sent_once()
         writeln!(rollout, "{filler}").unwrap();
     }
     drop(rollout);
-    monitor_tick(&fixture.config, &fixture.db).await;
+    // The service restarted meanwhile.
+    let reopened = PanelDb::open_with_secret_box(
+        fixture.db.path(),
+        agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+    )
+    .unwrap();
+    monitor_tick(&fixture.config, &reopened).await;
     assert_eq!(fixture.status(&key), "sent");
     assert_eq!(fixture.bark.count(), 1);
-    monitor_tick(&fixture.config, &fixture.db).await;
+    monitor_tick(&fixture.config, &reopened).await;
     deliver_codex(&fixture, &event).await;
     assert_eq!(fixture.bark.count(), 1);
 }
 
 #[tokio::test]
 async fn a_held_completion_never_reaches_a_changed_target_or_a_reenabled_switch() {
-    for change in ["target", "event", "provider"] {
+    for change in ["target", "device", "event", "provider"] {
         let fixture = Fixture::new().await;
         let event = held_event(&fixture, Timestamp::now().as_millisecond());
         let key = codex_key(&event);
@@ -2604,6 +2610,10 @@ async fn a_held_completion_never_reaches_a_changed_target_or_a_reenabled_switch(
         let notifications = &mut changed.probe.notifications;
         match change {
             "target" => notifications.server_url = "https://bark.example.invalid".into(),
+            "device" => fixture
+                .db
+                .set_secret_setting_bytes(PROBE_BARK_DEVICE_KEY_SETTING, b"fixture-other-device")
+                .unwrap(),
             "event" => notifications.notify_completion = false,
             _ => notifications.notify_codex = false,
         }
@@ -2616,18 +2626,63 @@ async fn a_held_completion_never_reaches_a_changed_target_or_a_reenabled_switch(
 }
 
 #[tokio::test]
-async fn a_native_completion_with_background_work_is_held_while_other_kinds_are_sent() {
-    let fixture = Fixture::new().await;
-    let load_config = || Ok(fixture.config.clone());
-    let mut delivery = fixture.native_delivery(NativeProvider::Grok, "completion");
-    delivery.event.background = true;
-    delivery.event.timestamp_ms = Timestamp::now().as_millisecond();
-    let outcome = native(&load_config, &fixture.db, &delivery, REQUEST_TIMEOUT)
-        .await
+async fn a_hundred_held_completions_never_delay_a_failure_or_a_question() {
+    let mut fixture = Fixture::new().await;
+    fixture.config.probe.notifications.notify_claude_failure = true;
+    let (_env_guard, projects) = claude_projects(&fixture).await;
+    let load = || Ok(fixture.config.clone());
+    let mut keys = Vec::new();
+    for index in 0..100 {
+        let mut delivery = fixture.native_delivery(NativeProvider::Grok, "completion");
+        delivery.event_key = format!("fixture-held-{index}");
+        delivery.event.background = true;
+        delivery.event.timestamp_ms = Timestamp::now().as_millisecond();
+        let outcome = native(&load, &fixture.db, &delivery, REQUEST_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status.as_deref(), Some("held"));
+        keys.push(format!("native:{}", delivery.event_key));
+    }
+    fixture.bark.replies(vec![
+        Reply::json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"code":503})
+        );
+        2
+    ]);
+    for (name, event) in [
+        (
+            "failure",
+            json!({"hook_event_name":"StopFailure","error":"rate_limit"}),
+        ),
+        ("question", request()),
+    ] {
+        let path = projects.join(format!("fixture/{name}.jsonl"));
+        append(&path, name, prompt("prompt"));
+        if name == "question" {
+            append(&path, name, call("asked", "ExitPlanMode", plan()));
+        }
+        let event = hook(name, &path, "prompt", event);
+        claude_hook(&load, &fixture.db, event, REQUEST_TIMEOUT)
+            .await
+            .unwrap();
+    }
+    assert_eq!(fixture.bark.count(), 2);
+    fixture
+        .connection()
+        .execute(
+            "UPDATE probe_notification_deliveries SET next_ms=0 WHERE status='pending'",
+            [],
+        )
         .unwrap();
-    assert_eq!(outcome.status.as_deref(), Some("held"));
     monitor_tick(&fixture.config, &fixture.db).await;
-    let key = format!("native:{}", delivery.event_key);
-    assert_eq!(fixture.status(&key), "held");
-    assert_eq!(fixture.bark.count(), 0);
+    let requests = fixture.bark.requests();
+    let titles: Vec<_> = requests[2..]
+        .iter()
+        .map(|request| request.body["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles.len(), 2);
+    assert!(titles.iter().any(|title| title.contains("失败")));
+    assert!(titles.iter().any(|title| title.contains("需要回复")));
+    assert!(keys.iter().all(|key| fixture.status(key) == "held"));
 }

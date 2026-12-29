@@ -26,6 +26,8 @@ const RECONCILE_FLOOR: Duration = Duration::from_secs(300);
 /// An event at least this old, queued by a scan of a hooked provider, is one
 /// its hook missed.
 const HOOK_MISS_AGE_MS: i64 = 60_000;
+/// An event whose source stays unreadable for this long is old news.
+const UNREADABLE_LIFETIME_MS: i64 = 3_600_000;
 /// How often a hook reads its session while the session's terminal records
 /// are still being written, and how long it waits in between: the bound
 /// Antigravity's `scan_one` uses.
@@ -347,12 +349,16 @@ pub(crate) async fn deliver_pending(
         let config = &load_config()?;
         // One unreadable source must not hold back the other notifications.
         let provider = delivery.provider.as_str();
+        let (key, event_ms) = (delivery.event_key.clone(), delivery.event.timestamp_ms);
         if let Err(error) = deliver_one(load_config, config, db, delivery).await {
             tracing::warn!(
                 provider,
                 "native notification delivery failed: {}",
                 super::safe_probe_monitor_error(&error.to_string())
             );
+            if jiff::Timestamp::now().as_millisecond() - event_ms > UNREADABLE_LIFETIME_MS {
+                db.skip_unclaimed_native_delivery(&key)?;
+            }
         }
     }
     Ok(())
