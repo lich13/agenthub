@@ -154,6 +154,8 @@ struct Fixture {
     config: Config,
     db: PanelDb,
     bark: LoopbackServer,
+    /// Codex still has the thread open.
+    _writer_lock: fs::File,
 }
 
 impl Fixture {
@@ -181,6 +183,10 @@ impl Fixture {
         )
         .unwrap();
         fs::write(home.join("session_index.jsonl"), "").unwrap();
+        fs::create_dir(home.join("thread-writer-locks")).unwrap();
+        let writer_lock =
+            fs::File::create(home.join("thread-writer-locks/fixture-main.lock")).unwrap();
+        writer_lock.try_lock().unwrap();
         let connection = Connection::open(home.join("state_5.sqlite")).unwrap();
         connection.execute_batch(
             "CREATE TABLE threads (
@@ -221,6 +227,7 @@ impl Fixture {
             config,
             db,
             bark,
+            _writer_lock: writer_lock,
         }
     }
 
@@ -2431,6 +2438,12 @@ async fn plan_notice_and_permission_request_send_once_in_either_order_and_tools_
 }
 
 fn held_event(fixture: &Fixture, event_ms: i64) -> ProbeBuiltEvent {
+    let mut rollout = fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.rollout)
+        .unwrap();
+    let command = json!({"type":"world_state","payload":{"state":{"command_sessions":{"sessions":{"7":{"status":"Running"}}}}}});
+    writeln!(rollout, "{command}").unwrap();
     let mut event = fixture.event();
     event.payload["feedback_completed_at_ms"] = json!(event_ms);
     event.payload[CODEX_BACKGROUND_FIELD] = json!(true);

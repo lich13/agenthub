@@ -3300,6 +3300,115 @@ async fn question_monitors_sync_channels_from_fresh_config_without_wiping_newly_
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn hook_stop_holds_only_a_completion_whose_turn_left_commands_running() {
+    let final_text = "测试已在后台运行。";
+    let plan = "<proposed_plan>\n# 计划\n- 等待确认\n</proposed_plan>";
+    for (name, body, turn_in_payload, command, held) in [
+        ("turn from the hook", final_text, true, true, true),
+        ("turn from the transcript", final_text, false, true, true),
+        ("no command", final_text, true, false, false),
+        ("plan awaiting a reply", plan, true, true, false),
+    ] {
+        let dir = temp_test_dir("agenthub-hook-background");
+        let home = dir.join(".codex");
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
+        let rollout = home.join("sessions/rollout.jsonl");
+        let now = jiff::Timestamp::now();
+        let mut records = vec![
+            json!({"type":"session_meta","payload":{"id":"main"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-a"}}),
+        ];
+        if command {
+            records.push(json!({"type":"world_state","payload":{"full":false,"state":{"command_sessions":{"sessions":{"96356":{"session_id":96356,"status":"Running","in_use":false}}}}}}));
+        }
+        records.push(json!({"timestamp":now.to_string(),"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":body}]}}));
+        let append = |record: &Value| {
+            writeln!(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&rollout)
+                    .unwrap(),
+                "{record}"
+            )
+            .unwrap()
+        };
+        records.iter().for_each(append);
+        let conn = Connection::open(home.join("state_5.sqlite")).unwrap();
+        conn.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, source TEXT, archived_at INTEGER, rollout_path TEXT);").unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES ('main','Fixture','vscode',NULL,?1)",
+            [rollout.to_str().unwrap()],
+        )
+        .unwrap();
+        let lock = fs::File::create(home.join("thread-writer-locks/main.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let server = TestHttpServer::start_n(
+            2,
+            "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"code\":200}",
+        );
+        let mut config = test_config(home);
+        config.probe.enabled = true;
+        config.probe.notifications.enabled = true;
+        config.probe.notifications.notify_codex = true;
+        config.probe.notifications.notify_completion = true;
+        config.probe.notifications.notify_reply_needed = true;
+        config.probe.notifications.server_url = server.url();
+        let db = PanelDb::open_with_secret_box(
+            dir.join("panel.sqlite"),
+            agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        db.set_secret_setting_bytes("probe_bark_device_key", b"fixture-device-key")
+            .unwrap();
+        let load_config = || Ok(config.clone());
+        let mut payload = json!({"session_id":"main","transcript_path":rollout});
+        if turn_in_payload {
+            payload["turn_id"] = json!("turn-a");
+        }
+        let event = build_probe_event(
+            &config,
+            hook_stop_event_input(&config, Some(&payload), None, None, "hook-stop").unwrap(),
+        );
+        let (outcome, bark) = record_probe_event_with_bark(&load_config, &db, event)
+            .await
+            .unwrap();
+        assert!(outcome.recorded, "{name}");
+        assert_eq!(bark.status.as_deref() == Some("held"), held, "{name}");
+        assert_eq!(bark.sent, !held, "{name}");
+        assert_eq!(server.request.try_iter().count(), usize::from(!held));
+        let stored = &db.list_probe_events(1).unwrap()[0].payload;
+        assert_eq!(
+            stored["notification_source_ms"].as_i64(),
+            held.then(|| now.as_millisecond()),
+            "{name}"
+        );
+        let tick = || async {
+            notification_delivery::review_held(&db, &load_config)
+                .await
+                .unwrap();
+            notification_delivery::retry_pending_with_config(&db, &load_config)
+                .await
+                .unwrap();
+            server.request.try_iter().count()
+        };
+        append(
+            &json!({"timestamp":now.to_string(),"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-a","last_agent_message":body}}),
+        );
+        assert_eq!(tick().await, 0, "{name}");
+        append(
+            &json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-a","item":{"type":"CommandExecution","process_id":"96356","status":"completed"},"completed_at_ms":now.as_millisecond()-60_000}}),
+        );
+        assert_eq!(tick().await, usize::from(held), "{name}");
+        assert_eq!(tick().await, 0, "{name}");
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 fn test_config(codex_home: PathBuf) -> Config {
     let root = codex_home.parent().unwrap_or(&codex_home).to_path_buf();
     let mut config = Config::current_defaults().unwrap();

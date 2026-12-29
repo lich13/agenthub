@@ -1,4 +1,5 @@
-use anyhow::Result;
+use crate::native_probe::BackgroundWork;
+use anyhow::{Context, Result};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -7,6 +8,8 @@ use std::{
 pub mod account_scope;
 mod app_server_client;
 mod assistant_question;
+#[cfg(test)]
+mod background_tests;
 mod identity;
 mod paths;
 #[cfg(test)]
@@ -377,13 +380,52 @@ fn path_has_ancestor_inside_canonical_home(canonical_home: Option<&Path>, path: 
     false
 }
 
-/// The background work the turn behind a held completion left running.
+/// The background work the turn behind a completion left running.
 pub fn background_work(
-    _paths: &CodexPaths,
-    _thread_id: &str,
-    _turn_id: Option<&str>,
-) -> Result<crate::native_probe::BackgroundWork> {
-    Ok(crate::native_probe::BackgroundWork::Unknown)
+    paths: &CodexPaths,
+    thread_id: &str,
+    turn_id: Option<&str>,
+) -> Result<BackgroundWork> {
+    Ok(turn_background(paths, thread_id, turn_id)?.0)
+}
+
+/// When a completed turn left commands running, the time the turn ended.
+pub fn unfinished_turn_ended_ms(
+    paths: &CodexPaths,
+    thread_id: &str,
+    turn_id: Option<&str>,
+) -> Result<Option<i64>> {
+    let (work, ended_ms) = turn_background(paths, thread_id, turn_id)?;
+    Ok(ended_ms.filter(|_| work == BackgroundWork::Running))
+}
+
+fn turn_background(
+    paths: &CodexPaths,
+    thread_id: &str,
+    turn_id: Option<&str>,
+) -> Result<(BackgroundWork, Option<i64>)> {
+    let turn_id = turn_id.context("回合身份未知")?;
+    let path = notification_thread_header(paths, thread_id)?
+        .and_then(|thread| thread.rollout_path)
+        .context("线程记录不存在")?;
+    let turn = rollout_events::rollout_turn_background(&path, thread_id, turn_id)?;
+    // `codex exec` and a closed terminal take their commands with them. Neither has to
+    // record that, but both give up the thread's writer lock.
+    let locked = crate::selected_codex::tree::probe_writer_locked(paths, thread_id);
+    let work = if turn.superseded {
+        BackgroundWork::Superseded
+    } else if matches!(locked, Ok(false)) {
+        BackgroundWork::Exited
+    } else if !turn.running {
+        BackgroundWork::Finished {
+            at_ms: turn.last_ended_ms.or(turn.turn_ended_ms).unwrap_or(0),
+        }
+    } else if locked.is_ok() {
+        BackgroundWork::Running
+    } else {
+        BackgroundWork::Unknown
+    };
+    Ok((work, turn.turn_ended_ms))
 }
 
 pub fn enrich_thread_from_rollout(row: &mut ThreadSummary) -> Result<bool> {

@@ -917,6 +917,11 @@ fn event_time(value: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+pub(super) fn event_time_ms(value: &Value) -> Option<i64> {
+    let time: jiff::Timestamp = value.get("timestamp")?.as_str()?.parse().ok()?;
+    Some(time.as_millisecond())
+}
+
 fn role_for_kind(kind: &str) -> &'static str {
     match kind {
         "userMessage" | "input_text" => "user",

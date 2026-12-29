@@ -1,7 +1,7 @@
 //! Native structured questions. An asynchronous acknowledgement is not an answer.
 use super::{
     rollout_events::{
-        event_call_id, event_turn_id, parse_raw_message_event, read_async_questions,
+        event_call_id, event_time_ms, event_turn_id, parse_raw_message_event, read_async_questions,
         rollout_event_type,
     },
     PendingElicitation, UserInputOption, UserInputQuestion,
@@ -237,11 +237,7 @@ impl AsyncQuestionTracker {
                 questions,
                 content_hash,
                 line,
-                created_at_ms: value
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .and_then(|v| (v).parse::<jiff::Timestamp>().ok())
-                    .map(|v| v.as_millisecond()),
+                created_at_ms: event_time_ms(value),
                 answered: HashSet::new(),
                 cancelled: false,
             });

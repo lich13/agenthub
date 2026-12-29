@@ -54,6 +54,81 @@ pub struct RolloutMessageSelection {
     pub candidate_count: usize,
 }
 
+/// Unified-exec commands the thread still runs, across turns. World state only records
+/// changes, and only during a turn: a command that ends while the thread is idle leaves
+/// its `CommandExecution` record alone, under the turn that started it.
+#[derive(Default)]
+struct CommandSessions {
+    running: HashSet<String>,
+    /// Ended during this turn, so a world state written late cannot revive them.
+    ended: HashSet<String>,
+    last_ended_ms: Option<i64>,
+}
+
+impl CommandSessions {
+    fn observe(&mut self, value: &Value, event_type: &str) {
+        let payload = value.get("payload").unwrap_or(value);
+        match event_type {
+            "world_state" => {
+                let sessions = payload.pointer("/state/command_sessions");
+                if payload["full"] == true || sessions.is_some_and(Value::is_null) {
+                    self.running.clear();
+                }
+                let Some(sessions) = sessions.and_then(|state| state.get("sessions")) else {
+                    return;
+                };
+                let Some(sessions) = sessions.as_object() else {
+                    self.running.clear();
+                    return;
+                };
+                for (id, session) in sessions {
+                    match session.get("status").and_then(Value::as_str) {
+                        Some("Running") if !self.ended.contains(id) => {
+                            self.running.insert(id.clone());
+                        }
+                        None if !session.is_null() => {}
+                        _ => self.end(id, event_time_ms(value)),
+                    }
+                }
+            }
+            "item_completed" => {
+                let Some(item) = payload.get("item") else {
+                    return;
+                };
+                if item["type"] == "CommandExecution" {
+                    if let Some(id) = item["process_id"].as_str() {
+                        let ended_ms = payload["completed_at_ms"].as_i64();
+                        self.end(id, ended_ms.or_else(|| event_time_ms(value)));
+                        self.ended.insert(id.to_owned());
+                    }
+                }
+            }
+            "task_started" | "turn_started" | "turn/started" => self.ended.clear(),
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, id: &str, ended_ms: Option<i64>) {
+        if self.running.remove(id) {
+            self.last_ended_ms = self.last_ended_ms.max(ended_ms);
+        }
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        (self.running.capacity() + self.ended.capacity()) as u64 * 48
+    }
+}
+
+/// How the latest turn ended and what it left running.
+pub(in crate::codex) struct TurnBackground {
+    pub(in crate::codex) running: bool,
+    pub(in crate::codex) last_ended_ms: Option<i64>,
+    /// When the turn gave its final answer or ended.
+    pub(in crate::codex) turn_ended_ms: Option<i64>,
+    /// Another turn started, this one was aborted, or the user wrote after it ended.
+    pub(in crate::codex) superseded: bool,
+}
+
 #[derive(Default)]
 pub(super) struct ScanState {
     scan: RolloutScan,
@@ -66,6 +141,10 @@ pub(super) struct ScanState {
     turn_context: Option<String>,
     /// The latest lifecycle record ended a turn.
     terminal: bool,
+    commands: CommandSessions,
+    turn_ended_ms: Option<i64>,
+    /// The latest turn was aborted or followed by a user message.
+    moved_on: bool,
     /// A finished record did not parse. Unlike an unfinished tail, waiting cannot repair it.
     corrupt: bool,
 }
@@ -91,6 +170,9 @@ impl ScanState {
             pending_tool_turns,
             turn_context,
             terminal,
+            commands,
+            turn_ended_ms,
+            moved_on,
             corrupt: _,
         } = self;
         normalize_canonical_turn(&mut value, turn_context);
@@ -148,10 +230,15 @@ impl ScanState {
         }
         update_turn_state(&value, scan);
         let started = matches!(event_type, "task_started" | "turn_started" | "turn/started");
+        commands.observe(&value, event_type);
         if started {
             *terminal = false;
+            *turn_ended_ms = None;
+            *moved_on = false;
         } else if event_type == "task_complete" || is_turn_terminal_event(event_type) {
             *terminal = true;
+            *turn_ended_ms = event_time_ms(&value).or(*turn_ended_ms);
+            *moved_on |= matches!(event_type, "turn_aborted" | "turn/aborted");
         }
         if is_turn_terminal_event(event_type) {
             let completed_turn_id = event_turn_id(&value);
@@ -263,6 +350,12 @@ impl ScanState {
             *pending_action = None;
         }
         if let Some(message) = parse_message_event(&value) {
+            if message.role == "user" {
+                *moved_on |= *terminal;
+            } else if is_final_assistant_message(&value) {
+                // The Stop hook runs before the turn records its own end.
+                *turn_ended_ms = event_time_ms(&value).or(*turn_ended_ms);
+            }
             scan.message_count += 1;
             scan.last_message_at = message.created_at;
             let text = trim_text(&message.text, 500);
@@ -351,6 +444,26 @@ fn with_complete_scan<R>(path: &Path, project: impl FnOnce(&ScanState) -> R) -> 
     })?
 }
 
+/// What a completed turn left running, read from its thread's own rollout.
+pub(in crate::codex) fn rollout_turn_background(
+    path: &Path,
+    thread_id: &str,
+    turn_id: &str,
+) -> Result<TurnBackground> {
+    with_complete_scan(path, |state| {
+        ensure!(
+            !state.scan.identity_conflict && state.scan.session_id.as_deref() == Some(thread_id),
+            "线程文件身份与线程不一致"
+        );
+        Ok(TurnBackground {
+            running: !state.commands.running.is_empty(),
+            last_ended_ms: state.commands.last_ended_ms,
+            turn_ended_ms: state.turn_ended_ms,
+            superseded: state.moved_on || state.turn_context.as_deref() != Some(turn_id),
+        })
+    })?
+}
+
 pub(in crate::codex) fn read_async_questions<R>(
     path: &Path,
     project: impl FnOnce(&super::super::user_input::AsyncQuestionTracker) -> R,
@@ -420,6 +533,7 @@ fn with_scan<R>(
                 + pending_action_bytes
                 + plan_marker_bytes
                 + state.async_questions.heap_bytes()
+                + state.commands.heap_bytes()
                 + state.pending_tool_turns.capacity() as u64 * 96
                 + state.active_tasks.capacity() as u64 * 32
         },
@@ -756,12 +870,7 @@ impl PendingFeedbackScanState {
                 return true;
             }
             let turn = event_turn_id(&value).or_else(|| self.current_turn.clone());
-            let timestamp = value
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
-                .map(|time| time.as_millisecond());
-            self.completed = turn.zip(timestamp);
+            self.completed = turn.zip(event_time_ms(&value));
         }
         true
     }
@@ -1126,6 +1235,56 @@ mod streaming_tests {
             assert_eq!(SCAN_CACHE.cached_weight(path), 0);
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn command_sessions_merge_partial_world_states_with_execution_records() {
+        let patch = |sessions: Value| serde_json::json!({"type":"world_state","payload":{"full":false,"state":{"command_sessions":{"sessions":sessions}}}});
+        let full = |state: Value| serde_json::json!({"type":"world_state","payload":{"full":true,"state":state}});
+        let running = |ids: &[&str]| {
+            Value::Object(
+                ids.iter()
+                    .map(|id| (id.to_string(), serde_json::json!({"status":"Running"})))
+                    .collect(),
+            )
+        };
+        let ended = |id: &str| serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","process_id":id},"completed_at_ms":7}});
+        let started = serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"next"}});
+        let mut commands = CommandSessions::default();
+        for (record, expected) in [
+            (full(serde_json::json!({"environment":{}})), vec![]),
+            (patch(running(&["a", "b", "c"])), vec!["a", "b", "c"]),
+            // Omitted fields and sections keep what is known.
+            (
+                patch(serde_json::json!({"a":{"in_use":true}})),
+                vec!["a", "b", "c"],
+            ),
+            (
+                serde_json::json!({"type":"world_state","payload":{"full":false,"state":{}}}),
+                vec!["a", "b", "c"],
+            ),
+            (patch(serde_json::json!({"a":null})), vec!["b", "c"]),
+            (
+                patch(serde_json::json!({"b":{"status":"Exited"}})),
+                vec!["c"],
+            ),
+            // A world state composed before the end record must not revive the command.
+            (ended("c"), vec![]),
+            (patch(running(&["c", "d"])), vec!["d"]),
+            (ended("foreground"), vec!["d"]),
+            (started, vec!["d"]),
+            (
+                full(serde_json::json!({"command_sessions":{"sessions":running(&["e"])}})),
+                vec!["e"],
+            ),
+            (full(serde_json::json!({})), vec![]),
+        ] {
+            commands.observe(&record, rollout_event_type(&record));
+            let mut actual: Vec<_> = commands.running.iter().map(String::as_str).collect();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{record}");
+        }
+        assert_eq!(commands.last_ended_ms, Some(7));
     }
 
     #[test]

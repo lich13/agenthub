@@ -1142,7 +1142,7 @@ async fn record_probe_event_with_bark_timeout(
         ));
     }
     let event = async_question_monitor::prepare_event(config, db, event)?;
-    let event = question_monitor::prepare_event(config, db, event)?;
+    let mut event = question_monitor::prepare_event(config, db, event)?;
     if let Some(reason) = event.suppression_reason.as_deref() {
         return Ok((
             ProbeEventOutcome::from_claim(&event, false),
@@ -1154,6 +1154,7 @@ async fn record_probe_event_with_bark_timeout(
             ),
         ));
     }
+    mark_unfinished_turn(config, &mut event);
     let feedback_key = async_question_monitor::delivery_key(&event)
         .or_else(|| question_monitor::delivery_key(&event));
     let record_plan = probe_service::probe_event_record_plan(event);
@@ -1203,6 +1204,31 @@ async fn record_probe_event_with_bark_timeout(
     }
 
     Ok((write_plan.outcome, bark))
+}
+
+/// Marks a completion whose turn left commands running, so its push waits for them.
+/// Nothing wakes the thread when they end; the monitor has to notice.
+fn mark_unfinished_turn(config: &Config, event: &mut agenthub_core::probe::ProbeBuiltEvent) {
+    if event.kind != "completion" {
+        return;
+    }
+    let Some(thread_id) = event.thread_id.as_deref() else {
+        return;
+    };
+    let turn_id = event.turn_id.clone().or_else(|| {
+        event.payload["body_selected_turn_id"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    let paths = resolve_codex_paths(&config.codex.home).codex_paths();
+    let Ok(Some(ended_ms)) =
+        agenthub_core::codex::unfinished_turn_ended_ms(&paths, thread_id, turn_id.as_deref())
+    else {
+        return;
+    };
+    event.payload[notification_delivery::CODEX_BACKGROUND_FIELD] = json!(true);
+    event.payload["notification_source_ms"] = json!(ended_ms);
+    event.turn_id = turn_id;
 }
 
 fn passive_unresolved_action_sent(db: &PanelDb, key: Option<&str>) -> Result<bool> {
