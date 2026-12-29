@@ -1,8 +1,5 @@
 //! Shared by the Linux service and the desktop's port-free monitor helper.
-use super::{
-    notification_delivery::{self, ConfigLoader},
-    ProbeBarkOutcome,
-};
+use super::notification_delivery::{self, ConfigLoader};
 use agenthub_core::{
     config::Config,
     db::PanelDb,
@@ -29,6 +26,8 @@ const RECONCILE_FLOOR: Duration = Duration::from_secs(300);
 /// An event at least this old, queued by a scan of a hooked provider, is one
 /// its hook missed.
 const HOOK_MISS_AGE_MS: i64 = 60_000;
+/// An event whose source stays unreadable for this long is old news.
+const UNREADABLE_LIFETIME_MS: i64 = 3_600_000;
 /// How often a hook reads its session while the session's terminal records
 /// are still being written, and how long it waits in between: the bound
 /// Antigravity's `scan_one` uses.
@@ -212,27 +211,7 @@ pub(crate) async fn run_with_fresh_loader(
     db: &PanelDb,
     schedule: &mut ScanSchedule,
 ) -> Result<()> {
-    static LAST_IDLE_EVICT: std::sync::Mutex<Option<std::time::Instant>> =
-        std::sync::Mutex::new(None);
     let config = &tick_config()?;
-    let should_evict = LAST_IDLE_EVICT
-        .lock()
-        .ok()
-        .is_some_and(|mut guard| match *guard {
-            Some(last) if last.elapsed() < Duration::from_secs(60) => false,
-            _ => {
-                *guard = Some(std::time::Instant::now());
-                true
-            }
-        });
-    if should_evict {
-        let idle_ttl = agenthub_core::resource_limits::DETAIL_CACHE_IDLE_TTL;
-        super::antigravity::evict_idle_cache(idle_ttl).await;
-        let _ = agenthub_core::read_tasks::spawn_blocking(move || {
-            agenthub_core::evict_idle_detail_caches(idle_ttl);
-        })
-        .await;
-    }
     let retired = db.recover_interrupted_native_deliveries(None)?;
     if retired > 0 {
         tracing::warn!(retired, "retired unreadable interrupted native deliveries");
@@ -355,7 +334,7 @@ async fn scan_session(provider: NativeProvider, id: &str) -> Result<NativeScan> 
     }
 }
 
-async fn deliver_pending(
+pub(crate) async fn deliver_pending(
     load_config: &ConfigLoader<'_>,
     db: &PanelDb,
     provider: Option<NativeProvider>,
@@ -368,45 +347,58 @@ async fn deliver_pending(
     }
     for delivery in deliveries {
         let config = &load_config()?;
-        let enabled = delivery.provider.enabled(config)
-            && delivery
-                .provider
-                .event_enabled(config, &delivery.event.kind);
-        if enabled
-            && delivery.provider == NativeProvider::Claude
-            && delivery.event.kind == "completion"
-        {
-            use agenthub_core::claude::ClaudeNotificationState;
-            match notification_delivery::claude_native_state(db, &delivery).await {
-                Ok(ClaudeNotificationState::Pending) => continue,
-                Ok(ClaudeNotificationState::Obsolete)
-                    if db.skip_unclaimed_native_delivery(&delivery.event_key)? =>
-                {
-                    continue
-                }
-                // Read errors still enter the existing bounded delivery retry path.
-                _ => {}
+        // One unreadable source must not hold back the other notifications.
+        let provider = delivery.provider.as_str();
+        let (key, event_ms) = (delivery.event_key.clone(), delivery.event.timestamp_ms);
+        if let Err(error) = deliver_one(load_config, config, db, delivery).await {
+            tracing::warn!(
+                provider,
+                "native notification delivery failed: {}",
+                super::safe_probe_monitor_error(&error.to_string())
+            );
+            if jiff::Timestamp::now().as_millisecond() - event_ms > UNREADABLE_LIFETIME_MS {
+                db.skip_unclaimed_native_delivery(&key)?;
             }
         }
-        // The delivery queue rechecks each source immediately before sending;
-        // temporary read errors retain the existing bounded retries.
-        if !db.claim_native_delivery(&delivery.event_key)? {
-            continue;
-        }
-        let outcome = if !enabled {
-            ProbeBarkOutcome::skipped(
-                "native_identity_or_branch_changed",
-                config.probe.notifications.enabled,
-                enabled,
-                false,
-            )
-        } else {
-            notification_delivery::native(load_config, db, &delivery, Duration::from_secs(8))
-                .await?
-        };
-        db.finish_native_delivery(&delivery, serde_json::to_value(outcome)?)?;
     }
     Ok(())
+}
+
+/// Everything that reads the source comes before the claim: until then an
+/// error leaves the event pending for the next tick. After it the delivery
+/// queue owns the retries.
+async fn deliver_one(
+    load_config: &ConfigLoader<'_>,
+    config: &Config,
+    db: &PanelDb,
+    mut delivery: agenthub_core::db::NativeDelivery,
+) -> Result<()> {
+    let enabled = delivery.provider.enabled(config)
+        && delivery
+            .provider
+            .event_enabled(config, &delivery.event.kind);
+    if enabled && delivery.provider == NativeProvider::Claude && delivery.event.kind == "completion"
+    {
+        use agenthub_core::claude::ClaudeHandover;
+        match notification_delivery::claude_handover(db, &delivery).await {
+            Ok(ClaudeHandover::Wait) => return Ok(()),
+            Ok(ClaudeHandover::Superseded) => {
+                if db.skip_unclaimed_native_delivery(&delivery.event_key)? {
+                    return Ok(());
+                }
+            }
+            Ok(state) => delivery.event.background = state == ClaudeHandover::Hold,
+            // Read errors still enter the existing bounded delivery retry path.
+            Err(_) => {}
+        }
+    }
+    let prepared = notification_delivery::prepare_native(load_config, db, &delivery).await?;
+    if !db.claim_native_delivery(&delivery.event_key)? {
+        return Ok(());
+    }
+    let outcome =
+        notification_delivery::native(load_config, db, &prepared, Duration::from_secs(8)).await?;
+    db.finish_native_delivery(&delivery, serde_json::to_value(outcome)?)
 }
 
 pub(super) async fn scan(provider: NativeProvider) -> Result<NativeScan> {
@@ -493,6 +485,7 @@ mod tests {
     use super::*;
     use crate::api::test_support::sandboxed_test_config;
     use native_probe::{NativeStreamSnapshot, NativeTurnEvent};
+    use serde_json::json;
 
     #[tokio::test]
     async fn grok_read_failure_stays_queued_and_recovers_without_a_second_native_claim() {
@@ -579,25 +572,39 @@ mod tests {
     }
     use serde_json::Value;
 
+    /// A Claude session owned by a real process with a verified registration.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
-    async fn busy_claude_waits_without_claiming_bark_and_ready_poll_or_hook_sends_once() {
-        use serde_json::json;
-        use std::{fs, process::Command};
-        struct Owner(std::process::Child);
-        impl Drop for Owner {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
+    struct LiveClaude {
+        owner: std::process::Child,
+        server: Option<crate::tests::TestHttpServer>,
+        config: Config,
+        root: PathBuf,
+        cwd: PathBuf,
+        db: PanelDb,
+        transcript: PathBuf,
+        registration: PathBuf,
+        registered: Value,
+        _env: crate::api::test_support::AsyncEnvGuard,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl Drop for LiveClaude {
+        fn drop(&mut self) {
+            self.exit();
+            let _ = std::fs::remove_dir_all(&self.root);
         }
-        for (hook_first, revoked) in [(false, false), (true, false), (false, true), (true, true)] {
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl LiveClaude {
+        async fn start() -> Self {
+            use std::{fs, process::Command};
             let server = crate::tests::TestHttpServer::start_n(1, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"code\":200}");
             let (mut config, root) = sandboxed_test_config();
             config.probe.notifications.enabled = true;
             config.probe.notifications.server_url = server.url();
             let claude_root = root.join("claude");
-            let _env = crate::api::test_support::AsyncEnvGuard::set_many(&[(
+            let env = crate::api::test_support::AsyncEnvGuard::set_many(&[(
                 "CLAUDE_CONFIG_DIR",
                 &claude_root,
             )])
@@ -619,15 +626,13 @@ mod tests {
                 .unwrap()
                 .status
                 .success());
-            let owner = Owner(
-                Command::new(&executable)
-                    .arg("60")
-                    .current_dir(&cwd)
-                    .spawn()
-                    .unwrap(),
-            );
+            let owner = Command::new(&executable)
+                .arg("60")
+                .current_dir(&cwd)
+                .spawn()
+                .unwrap();
             let output = Command::new("/bin/ps")
-                .args(["-p", &owner.0.id().to_string(), "-o", "lstart="])
+                .args(["-p", &owner.id().to_string(), "-o", "lstart="])
                 .env("LC_ALL", "C")
                 .env("TZ", "UTC")
                 .output()
@@ -643,9 +648,7 @@ mod tests {
                     fs::read_link("/proc/self/ns/pid").unwrap().display()
                 )
             };
-            let registration = paths.config.join("sessions/fixture.json");
-            let mut row = json!({"pid":owner.0.id(),"sessionId":"fixture","cwd":cwd,"procStart":proc_start,"startedAt":jiff::Timestamp::now().as_millisecond(),"pidDomain":domain,"status":"busy"});
-            fs::write(&registration, row.to_string()).unwrap();
+            let registered = json!({"pid":owner.id(),"sessionId":"fixture","cwd":cwd,"procStart":proc_start,"startedAt":jiff::Timestamp::now().as_millisecond(),"pidDomain":domain});
             let db = PanelDb::open_with_secret_box(
                 root.join("pending.sqlite"),
                 agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
@@ -661,130 +664,282 @@ mod tests {
                 true,
             )
             .unwrap();
-            let timestamp =
-                jiff::Timestamp::from_millisecond(jiff::Timestamp::now().as_millisecond() + 1000)
-                    .unwrap()
-                    .to_string();
-            let transcript = paths.projects.join("fixture/fixture.jsonl");
-            let rows = [
-                json!({"type":"user","uuid":"user","promptId":"prompt-fixture","sessionId":"fixture","cwd":cwd,"version":"2.1.322","timestamp":timestamp,"message":{"role":"user","content":"Fixture request"}}),
-                json!({"type":"assistant","uuid":"answer","parentUuid":"user","sessionId":"fixture","cwd":cwd,"version":"2.1.322","timestamp":timestamp,"message":{"role":"assistant","content":"Fixture ready","stop_reason":"end_turn"}}),
-            ];
-            fs::write(
-                &transcript,
-                rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
-            )
-            .unwrap();
+            Self {
+                owner,
+                server: Some(server),
+                config,
+                cwd,
+                db,
+                transcript: paths.projects.join("fixture/fixture.jsonl"),
+                registration: paths.config.join("sessions/fixture.json"),
+                registered,
+                root,
+                _env: env,
+            }
+        }
+
+        fn load(&self) -> impl Fn() -> Result<Config> + Send + Sync + use<> {
+            let config = self.config.clone();
+            move || Ok(config.clone())
+        }
+
+        fn exit(&mut self) {
+            let _ = self.owner.kill();
+            let _ = self.owner.wait();
+            agenthub_core::evict_idle_detail_caches(Duration::ZERO);
+        }
+
+        /// Appends transcript records written at `at_ms`.
+        fn record(&self, at_ms: i64, rows: impl IntoIterator<Item = Value>) {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.transcript)
+                .unwrap();
+            let timestamp = jiff::Timestamp::from_millisecond(at_ms)
+                .unwrap()
+                .to_string();
+            for mut row in rows {
+                row.as_object_mut().unwrap().extend(
+                    json!({"sessionId":"fixture","cwd":self.cwd,"version":"2.1.322","timestamp":timestamp})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+                writeln!(file, "{row}").unwrap();
+            }
+            drop(file);
+            agenthub_core::evict_idle_detail_caches(Duration::ZERO);
+        }
+
+        /// A finished turn of `prompt`.
+        fn finish_turn(&self, at_ms: i64, prompt: &str) {
+            self.record(at_ms, [
+                json!({"type":"user","uuid":"user","promptId":prompt,"message":{"role":"user","content":"Fixture request"}}),
+                json!({"type":"assistant","uuid":"answer","parentUuid":"user","message":{"role":"assistant","content":"Fixture ready","stop_reason":"end_turn"}}),
+            ]);
+        }
+
+        fn report(&mut self, status: &str, at_ms: Option<i64>) {
+            self.registered["status"] = status.into();
+            if let Some(at_ms) = at_ms {
+                self.registered["statusUpdatedAt"] = at_ms.into();
+            }
+            std::fs::write(&self.registration, self.registered.to_string()).unwrap();
+            agenthub_core::evict_idle_detail_caches(Duration::ZERO);
+        }
+
+        /// Scans and stages like the monitor; returns the newly queued events.
+        fn poll(&self, hooks: bool) -> usize {
             let scan = native_probe::scan(NativeProvider::Claude).unwrap();
-            assert_eq!(
-                db.stage_native_notifications_from_config(
+            self.db
+                .stage_native_notifications_from_config(
                     NativeProvider::Claude,
                     &scan,
-                    &|| Ok(config.clone()),
-                    true,
+                    &self.load(),
+                    hooks,
                     true,
                 )
-                .unwrap(),
-                1
-            );
-            for _ in 0..4 {
-                deliver_pending(&|| Ok(config.clone()), &db, None, None)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    db.pending_native_deliveries_with_retired(100, None)
-                        .unwrap()
-                        .0
-                        .len(),
-                    1
-                );
-                assert!(db.list_probe_events(10).unwrap().is_empty());
-                assert_eq!(
-                    rusqlite::Connection::open(db.path())
-                        .unwrap()
-                        .query_row(
-                            "SELECT COUNT(*) FROM probe_notification_deliveries",
-                            [],
-                            |r| r.get::<_, u64>(0)
-                        )
-                        .unwrap(),
-                    0
-                );
-            }
-            let prompt_id = if revoked {
-                use std::io::Write;
-                let mut file = fs::OpenOptions::new()
-                    .append(true)
-                    .open(&transcript)
-                    .unwrap();
-                writeln!(file,"{}",json!({"type":"system","subtype":"turn_duration","sessionId":"fixture","timestamp":timestamp,"pendingBackgroundAgentCount":1})).unwrap();
-                drop(file);
-                agenthub_core::evict_idle_detail_caches(Duration::ZERO);
-                deliver_pending(&|| Ok(config.clone()), &db, None, None)
-                    .await
-                    .unwrap();
-                assert!(db
-                    .pending_native_deliveries_with_retired(100, None)
+                .unwrap()
+        }
+
+        async fn deliver(&self) {
+            deliver_pending(&self.load(), &self.db, None, None)
+                .await
+                .unwrap();
+        }
+
+        async fn tick(&self) {
+            let load = self.load();
+            notification_delivery::review_held(&self.db, &load)
+                .await
+                .unwrap();
+            notification_delivery::retry_pending_with_config(&self.db, &load)
+                .await
+                .unwrap();
+            self.deliver().await;
+        }
+
+        async fn hook(&self, prompt: &str, mut value: Value) {
+            value.as_object_mut().unwrap().extend(
+                json!({"session_id":"fixture","prompt_id":prompt,"transcript_path":self.transcript,"last_assistant_message":"Fixture ready"})
+                    .as_object()
                     .unwrap()
-                    .0
-                    .is_empty());
-                assert!(db.list_probe_events(10).unwrap().is_empty());
-                let mut file = fs::OpenOptions::new()
-                    .append(true)
-                    .open(&transcript)
-                    .unwrap();
-                writeln!(file,"{}",json!({"type":"user","uuid":"wake","parentUuid":"answer","promptId":"prompt-wake","origin":{"kind":"task-notification"},"sessionId":"fixture","cwd":cwd,"version":"2.1.322","timestamp":timestamp,"message":{"role":"user","content":"Background finished"}})).unwrap();
-                writeln!(file,"{}",json!({"type":"assistant","uuid":"final","parentUuid":"wake","sessionId":"fixture","cwd":cwd,"version":"2.1.322","timestamp":timestamp,"message":{"role":"assistant","content":"Fixture ready","stop_reason":"end_turn"}})).unwrap();
-                drop(file);
-                agenthub_core::evict_idle_detail_caches(Duration::ZERO);
-                let final_scan = native_probe::scan(NativeProvider::Claude).unwrap();
-                assert_eq!(
-                    db.stage_native_notifications_from_config(
-                        NativeProvider::Claude,
-                        &final_scan,
-                        &|| Ok(config.clone()),
-                        true,
-                        true,
-                    )
-                    .unwrap(),
-                    1
+                    .clone(),
+            );
+            let hook = crate::claude_hook::parse(&value).unwrap().unwrap();
+            notification_delivery::claude_hook(
+                &self.load(),
+                &self.db,
+                hook,
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+        }
+
+        fn pending(&self) -> usize {
+            self.db
+                .pending_native_deliveries_with_retired(100, None)
+                .unwrap()
+                .0
+                .len()
+        }
+
+        /// State and requests of every event claimed for delivery.
+        fn claims(&self) -> Vec<(String, u64)> {
+            rusqlite::Connection::open(self.db.path())
+                .unwrap()
+                .prepare("SELECT status,attempts FROM probe_notification_deliveries WHERE event_key LIKE 'native:%'")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn busy_claude_waits_without_claiming_bark_and_ready_poll_or_hook_sends_once() {
+        for (hook_first, revoked) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut claude = LiveClaude::start().await;
+            let ended = jiff::Timestamp::now().as_millisecond() + 1000;
+            claude.report("busy", None);
+            claude.finish_turn(ended, "prompt-fixture");
+            assert_eq!(claude.poll(true), 1);
+            for _ in 0..4 {
+                claude.deliver().await;
+                assert_eq!(claude.pending(), 1);
+                assert!(claude.db.list_probe_events(10).unwrap().is_empty());
+                assert!(claude.claims().is_empty());
+            }
+            let prompt = if revoked {
+                claude.record(
+                    ended,
+                    [json!({"type":"system","subtype":"turn_duration","pendingBackgroundAgentCount":1})],
                 );
+                claude.deliver().await;
+                assert_eq!(claude.pending(), 0);
+                assert!(claude.db.list_probe_events(10).unwrap().is_empty());
+                claude.record(ended, [
+                    json!({"type":"user","uuid":"wake","parentUuid":"answer","promptId":"prompt-wake","origin":{"kind":"task-notification"},"message":{"role":"user","content":"Background finished"}}),
+                    json!({"type":"assistant","uuid":"final","parentUuid":"wake","message":{"role":"assistant","content":"Fixture ready","stop_reason":"end_turn"}}),
+                ]);
+                assert_eq!(claude.poll(true), 1);
                 "prompt-wake"
             } else {
                 "prompt-fixture"
             };
             if hook_first {
-                let hook = crate::claude_hook::parse(&json!({"session_id":"fixture","prompt_id":prompt_id,"transcript_path":transcript,"hook_event_name":"Stop","last_assistant_message":"Fixture ready","background_tasks":[]})).unwrap().unwrap();
-                notification_delivery::claude_hook(
-                    &|| Ok(config.clone()),
-                    &db,
-                    hook,
-                    Duration::from_secs(3),
-                )
-                .await
-                .unwrap();
+                claude
+                    .hook(
+                        prompt,
+                        json!({"hook_event_name":"Stop","background_tasks":[]}),
+                    )
+                    .await;
             }
-            row["status"] = "idle".into();
-            fs::write(&registration, row.to_string()).unwrap();
-            agenthub_core::evict_idle_detail_caches(Duration::ZERO);
-            deliver_pending(&|| Ok(config.clone()), &db, None, None)
-                .await
-                .unwrap();
-            deliver_pending(&|| Ok(config.clone()), &db, None, None)
-                .await
-                .unwrap();
-            assert!(server.request().contains("Fixture ready"));
-            let requests: u64 = rusqlite::Connection::open(db.path()).unwrap().query_row("SELECT SUM(attempts) FROM probe_notification_deliveries WHERE event_key LIKE 'native:%'", [], |r| r.get(0)).unwrap();
-            assert_eq!(requests, 1);
-            assert_eq!(db.list_probe_events(10).unwrap().len(), 1);
-            assert!(db
-                .pending_native_deliveries_with_retired(100, None)
+            claude.report("idle", None);
+            claude.deliver().await;
+            claude.deliver().await;
+            assert!(claude
+                .server
+                .take()
                 .unwrap()
-                .0
-                .is_empty());
-            drop(owner);
-            fs::remove_dir_all(root).unwrap();
+                .request()
+                .contains("Fixture ready"));
+            assert_eq!(claude.claims(), [("sent".into(), 1)]);
+            assert_eq!(claude.db.list_probe_events(10).unwrap().len(), 1);
+            assert_eq!(claude.pending(), 0);
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_claude_completion_waits_for_its_shell_under_one_claim() {
+        // Which side reports the turn first, whether the hook is installed for
+        // the scans before and after, and what ends the wait.
+        for (hook_first, hooked, hooked_later, end) in [
+            (false, false, false, "idle"),
+            (false, false, true, "idle"),
+            (true, true, true, "idle"),
+            (true, true, false, "exit"),
+            (false, false, true, "wake"),
+            (true, true, true, "wake"),
+        ] {
+            let case = format!("hook first: {hook_first}, {hooked} to {hooked_later}, {end}");
+            let mut claude = LiveClaude::start().await;
+            rusqlite::Connection::open(claude.db.path())
+                .unwrap()
+                .execute("UPDATE native_probe_providers SET activated_ms=0", [])
+                .unwrap();
+            let ended = jiff::Timestamp::now().as_millisecond() - 60_000;
+            claude.report("shell", Some(ended - 60_000));
+            claude.finish_turn(ended, "prompt-fixture");
+            let stop = json!({"hook_event_name":"Stop","background_tasks":[{"id":"task","type":"shell","status":"running","description":"Fixture wait"}]});
+            if hook_first {
+                claude.hook("prompt-fixture", stop).await;
+            }
+            assert_eq!(claude.poll(hooked), 1, "{case}");
+            claude.tick().await;
+            // Claude's idle reminder and later scans meet the same claim.
+            claude
+                .hook(
+                    "prompt-fixture",
+                    json!({"hook_event_name":"Notification","notification_type":"idle_prompt"}),
+                )
+                .await;
+            assert_eq!(claude.poll(hooked_later), 0, "{case}");
+            claude.tick().await;
+            assert_eq!(claude.claims(), [("held".into(), 0)], "{case}");
+
+            let expected = match end {
+                "idle" => {
+                    claude.report("idle", Some(ended + 40_000));
+                    ("sent", 1)
+                }
+                "exit" => {
+                    claude.exit();
+                    ("sent", 1)
+                }
+                _ => {
+                    claude.record(ended + 40_000, [
+                        json!({"type":"user","uuid":"wake","parentUuid":"answer","promptId":"prompt-wake","origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification><task-id>task</task-id><status>completed</status></task-notification>"}}),
+                    ]);
+                    ("skipped", 0)
+                }
+            };
+            claude.tick().await;
+            claude.poll(hooked_later);
+            claude.tick().await;
+            assert_eq!(claude.claims(), [(expected.0.into(), expected.1)], "{case}");
+            assert_eq!(claude.pending(), 0, "{case}");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_completion_polled_after_its_shell_woke_the_session_leaves_the_news_to_the_new_turn()
+    {
+        let mut claude = LiveClaude::start().await;
+        let ended = jiff::Timestamp::now().as_millisecond() + 1000;
+        claude.report("idle", None);
+        claude.finish_turn(ended, "prompt-fixture");
+        claude.record(ended, [
+            json!({"type":"user","uuid":"wake","parentUuid":"answer","promptId":"prompt-wake","origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification><task-id>task</task-id><status>completed</status></task-notification>"}}),
+            json!({"type":"assistant","uuid":"final","parentUuid":"wake","message":{"role":"assistant","content":"Build finished","stop_reason":"end_turn"}}),
+        ]);
+        assert_eq!(claude.poll(false), 2);
+        claude.tick().await;
+        assert!(claude
+            .server
+            .take()
+            .unwrap()
+            .request()
+            .contains("Build finished"));
+        assert_eq!(claude.claims(), [("sent".into(), 1)]);
+        assert_eq!(claude.pending(), 0);
     }
 
     #[tokio::test]

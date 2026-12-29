@@ -210,12 +210,12 @@ struct Parsed {
     has_open_questions: bool,
     saw_sidechain: bool,
     saw_primary: bool,
-    native_events: Vec<crate::native_probe::NativeTurnEvent>,
+    native_events: Arc<Vec<crate::native_probe::NativeTurnEvent>>,
     prompts: HashMap<String, ClaudePrompt>,
     current_turn: Option<String>,
     turn_calls: Vec<ClaudeToolCall>,
+    background: ClaudeBackground,
     record_count: u64,
-    settled_count: u64,
 }
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
@@ -265,7 +265,7 @@ pub(super) fn evict_idle_located_sessions(max_idle: std::time::Duration) {
         }
     }
 }
-fn key_for(root: &Path, path: &Path, _id: &str) -> String {
+fn key_for(root: &Path, path: &Path) -> String {
     let id = path.file_stem().unwrap_or_default().to_string_lossy();
     let key = format!(
         "claude:{}",
@@ -384,13 +384,24 @@ fn delete_file_exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn locate(paths: &ClaudePaths, key: &str) -> Result<PathBuf> {
+fn check_key(key: &str) -> Result<()> {
     ensure!(
         key.starts_with("claude:")
             && key.len() == 71
             && key[7..].bytes().all(|c| c.is_ascii_hexdigit()),
         "无效的 Claude 会话定位键"
     );
+    Ok(())
+}
+
+fn locate(paths: &ClaudePaths, key: &str) -> Result<PathBuf> {
+    find_located(paths, key)?.context("Claude 会话定位键不存在，请刷新列表")
+}
+
+/// The transcript path behind a key, without reading it. `None` means the
+/// whole project tree was listed and no transcript has this key.
+fn find_located(paths: &ClaudePaths, key: &str) -> Result<Option<PathBuf>> {
+    check_key(key)?;
     let root = paths
         .projects
         .canonicalize()
@@ -402,7 +413,7 @@ fn locate(paths: &ClaudePaths, key: &str) -> Result<PathBuf> {
     {
         if main_session_path(&root, &path) {
             delete_file_exists(&path)?;
-            return Ok(path);
+            return Ok(Some(path));
         }
     }
     for entry in walkdir::WalkDir::new(&root)
@@ -413,21 +424,16 @@ fn locate(paths: &ClaudePaths, key: &str) -> Result<PathBuf> {
         let entry = entry?;
         if (entry.file_type().is_file() || entry.file_type().is_symlink())
             && entry.path().extension().is_some_and(|ext| ext == "jsonl")
-            && key_for(&root, entry.path(), "") == key
+            && key_for(&root, entry.path()) == key
         {
-            return Ok(entry.into_path());
+            return Ok(Some(entry.into_path()));
         }
     }
-    anyhow::bail!("Claude 会话定位键不存在，请刷新列表")
+    Ok(None)
 }
 
 fn resolve(paths: &ClaudePaths, key: &str) -> Result<(PathBuf, Arc<Parsed>)> {
-    ensure!(
-        key.starts_with("claude:")
-            && key.len() == 71
-            && key[7..].bytes().all(|c| c.is_ascii_hexdigit()),
-        "无效的 Claude 会话定位键"
-    );
+    check_key(key)?;
     ensure!(
         !fs::symlink_metadata(&paths.projects)?
             .file_type()
@@ -454,7 +460,7 @@ fn resolve(paths: &ClaudePaths, key: &str) -> Result<(PathBuf, Arc<Parsed>)> {
                 });
         if safe {
             if let Ok(parsed) = reader::read(&path) {
-                if key_for(&root, &path, &parsed.id) == key {
+                if key_for(&root, &path) == key {
                     return Ok((path, parsed));
                 }
             }
@@ -462,7 +468,7 @@ fn resolve(paths: &ClaudePaths, key: &str) -> Result<(PathBuf, Arc<Parsed>)> {
     }
     // The key is derived from the path alone, so only the located file is parsed.
     for path in files(paths)? {
-        if key_for(&root, &path, "") == key {
+        if key_for(&root, &path) == key {
             let parsed = read_or_warning(&path, false);
             return Ok((path, parsed));
         }
@@ -550,7 +556,7 @@ fn summary_with_root(
     Ok(ClaudeSessionSummary {
         storage_size: None,
         id: parsed.id.clone(),
-        session_key: key_for(canonical_projects, path, &parsed.id),
+        session_key: key_for(canonical_projects, path),
         title: parsed.title.clone(),
         cwd: parsed.cwd.clone(),
         workspace_root: crate::workspace_root::resolve_workspace_root(&parsed.cwd),
@@ -592,7 +598,7 @@ pub(crate) fn list_claude_sessions_without_storage(
         return Ok(Vec::new());
     }
     let canonical_projects = paths.projects.canonicalize()?;
-    let mut result = Vec::new();
+    let mut sessions = Vec::new();
     for path in files {
         if is_agent_filename(&path) {
             continue;
@@ -601,22 +607,25 @@ pub(crate) fn list_claude_sessions_without_storage(
         if parsed.saw_sidechain && !parsed.saw_primary {
             continue;
         }
-        let s = summary_with_root(&canonical_projects, &path, &parsed, &snapshot)?;
         if needle.is_empty()
-            || [&s.title, &s.id, &s.cwd]
+            || [&parsed.title, &parsed.id, &parsed.cwd]
                 .iter()
                 .any(|v| crate::services::search::contains_folded_str(v, &needle))
         {
-            result.push(s);
+            sessions.push((path, parsed));
         }
     }
-    result.sort_by_cached_key(|session| {
-        (std::cmp::Reverse(crate::timestamps::sort_key_nanos(
-            session.updated_at.as_deref(),
-        )),)
+    sessions.sort_by_cached_key(|(_, parsed)| {
+        std::cmp::Reverse(crate::timestamps::sort_key_nanos(
+            parsed.updated_at.as_deref(),
+        ))
     });
-    result.truncate(limit.clamp(1, 500));
-    Ok(result)
+    // Ownership and rename checks touch the disk, so only listed sessions get them.
+    sessions
+        .iter()
+        .take(limit.clamp(1, 500))
+        .map(|(path, parsed)| summary_with_root(&canonical_projects, path, parsed, &snapshot))
+        .collect()
 }
 
 fn attach_storage_size(paths: &ClaudePaths, summary: &mut ClaudeSessionSummary) {
@@ -791,7 +800,8 @@ pub(crate) fn probe_snapshot_for_path(
     path: &Path,
 ) -> Result<crate::native_probe::NativeStreamSnapshot> {
     let canonical_root = paths.projects.canonicalize()?;
-    reader::probe_snapshot(path, &canonical_root)
+    let parsed = reader::scanned(path)?;
+    reader::probe_snapshot(path, &canonical_root, &parsed)
 }
 
 #[derive(Debug, Clone)]
@@ -810,6 +820,7 @@ pub struct ClaudePrompt {
 #[derive(Debug, Clone)]
 pub(crate) struct ClaudeToolCall {
     call_id: String,
+    name: String,
     /// Records up to and including its result or permission response.
     settled: Option<u64>,
     /// The plan or questions of an ExitPlanMode or AskUserQuestion call.
@@ -818,18 +829,86 @@ pub(crate) struct ClaudeToolCall {
 impl ClaudeToolCall {
     /// Approximate cache weight, in bytes.
     fn weight(&self) -> usize {
-        64 + self.call_id.capacity()
+        88 + self.call_id.capacity()
+            + self.name.capacity()
             + self
                 .question
                 .as_ref()
                 .map_or(0, |q| 160 + q.turn_id.capacity() + q.body.capacity())
     }
 }
+/// Shells and monitors the session left running, as far as its transcript
+/// tells. Every start is recorded, but a task stopped from the UI, a monitor
+/// that timed out, and a process that exited leave no end behind.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ClaudeBackground {
+    running: HashMap<String, ClaudeTask>,
+    last_end_ms: Option<i64>,
+}
+#[derive(Debug, Clone, Copy)]
+enum ClaudeTask {
+    Shell,
+    /// `until_ms` is when it gives up by itself.
+    Monitor {
+        until_ms: Option<i64>,
+    },
+}
+impl ClaudeBackground {
+    fn any(&self, now_ms: i64) -> bool {
+        self.monitoring(now_ms)
+            || self
+                .running
+                .values()
+                .any(|task| matches!(task, ClaudeTask::Shell))
+    }
+    fn monitoring(&self, now_ms: i64) -> bool {
+        self.running.values().any(|task| {
+            matches!(task, ClaudeTask::Monitor { until_ms }
+                if until_ms.is_none_or(|until| until > now_ms))
+        })
+    }
+    fn end(&mut self, task: &str, at_ms: Option<i64>) {
+        if self.running.remove(task).is_some() {
+            self.last_end_ms = self.last_end_ms.max(at_ms);
+        }
+    }
+}
+/// What the native registration says about work behind a finished turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeOwnerWork {
+    /// No process owns the session any more.
+    Exited,
+    Running,
+    /// Idle since this time, with no shell of its own left.
+    Idle(Option<i64>),
+    /// Not registered, not verified, or not updated since the turn ended.
+    Unknown,
+}
+/// How a finished turn may be handed to the delivery queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeHandover {
+    Send,
+    /// Background work of the session itself still runs.
+    Hold,
+    /// The owner still runs delegated work, or has not yet reported its state
+    /// since the turn ended a moment ago.
+    Wait,
+    /// The turn waited for background work and another turn took over.
+    Superseded,
+}
+/// Longest time the owner takes to report its state after a turn: under a
+/// second in practice, plus the age of a cached registration.
+const OWNER_SETTLE_MS: i64 = 3_000;
+
 /// The call a permission notification is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaudePermissionTarget<'a> {
-    /// A plan or question call: the event whose category and text it takes.
-    Question(&'a crate::native_probe::NativeTurnEvent),
+    /// A plan or question call of this tool: the event whose category and
+    /// text it takes.
+    Question {
+        tool: &'a str,
+        event: &'a crate::native_probe::NativeTurnEvent,
+    },
     /// Any other tool call, or a prompt whose calls are no longer read.
     Tool,
     /// The transcript does not show the call yet.
@@ -851,24 +930,109 @@ pub struct ClaudeNotificationContext {
     pub(crate) turn_calls: Vec<ClaudeToolCall>,
     /// Verified native owner still reports delegated agents or workflows.
     pub native_busy: bool,
+    owner_work: ClaudeOwnerWork,
+    /// End of the current turn, while the owner's state predates it.
+    unreported_end_ms: Option<i64>,
+    background: ClaudeBackground,
 }
 impl ClaudeNotificationContext {
+    /// What the session's own shells and monitors did since `event` ended
+    /// its turn. The verified registration decides; the transcript answers
+    /// for a monitor, which the registration may not report, and for a
+    /// session without a current registration.
+    pub fn background_work(
+        &self,
+        turn_id: &str,
+        ended_ms: i64,
+        now_ms: i64,
+    ) -> crate::native_probe::BackgroundWork {
+        use crate::native_probe::BackgroundWork::*;
+        if self.current_turn.as_deref() != Some(turn_id) {
+            return Superseded;
+        }
+        let ended = |at_ms: Option<i64>| Finished {
+            at_ms: at_ms.max(self.background.last_end_ms).unwrap_or(ended_ms),
+        };
+        match self.owner_work {
+            ClaudeOwnerWork::Exited => Exited,
+            ClaudeOwnerWork::Running => Running,
+            ClaudeOwnerWork::Idle(_) if self.background.monitoring(now_ms) => Running,
+            ClaudeOwnerWork::Idle(at_ms) => ended(at_ms),
+            ClaudeOwnerWork::Unknown if self.background.any(now_ms) => Running,
+            ClaudeOwnerWork::Unknown if self.waited(turn_id) => ended(None),
+            ClaudeOwnerWork::Unknown => Unknown,
+        }
+    }
+
+    /// Whether the transcript shows background work running when the turn ended.
+    fn waited(&self, turn_id: &str) -> bool {
+        self.stream
+            .events
+            .iter()
+            .any(|event| event.background && event.turn_id == turn_id)
+    }
+
+    /// How a finished turn found by polling, or reported by a hook without a
+    /// list of its background work, may be handed over.
+    pub fn completion_handover(&self, turn_id: &str, ended_ms: i64, now_ms: i64) -> ClaudeHandover {
+        let waited = self.waited(turn_id);
+        if self.current_turn.as_deref() != Some(turn_id) {
+            return if waited {
+                ClaudeHandover::Superseded
+            } else {
+                ClaudeHandover::Send
+            };
+        }
+        if self.completion_deferred(turn_id) {
+            return ClaudeHandover::Wait;
+        }
+        if waited || self.owner_work == ClaudeOwnerWork::Running {
+            use crate::native_probe::HoldDecision;
+            return match self
+                .background_work(turn_id, ended_ms, now_ms)
+                .decide(ended_ms, now_ms)
+            {
+                HoldDecision::Release => ClaudeHandover::Send,
+                HoldDecision::Keep | HoldDecision::Drop => ClaudeHandover::Hold,
+            };
+        }
+        if self
+            .unreported_end_ms
+            .is_some_and(|end_ms| now_ms.saturating_sub(end_ms) < OWNER_SETTLE_MS)
+        {
+            return ClaudeHandover::Wait;
+        }
+        ClaudeHandover::Send
+    }
+
     /// A terminal turn is not the thread's end while the verified native owner
     /// still reports delegated work that will wake the session. Polling uses
     /// this; a Stop hook carries its own in-flight background list instead.
     pub fn completion_deferred(&self, turn_id: &str) -> bool {
         self.native_busy && self.current_turn.as_deref() == Some(turn_id)
     }
-    /// The call a permission notification of the prompt is about, among the
-    /// calls still waiting for the user when it arrived, answered since or
+    /// Calls that waited for the user when a notice arrived, answered since or
     /// not. `observed_records` is the transcript's length then; a call
-    /// settled within it no longer waited. A waiting plan or question owns
-    /// the notification, which then shares its claim with the
-    /// PermissionRequest and with polling; any other waiting tool keeps the
-    /// permission category.
+    /// settled within it no longer waited.
+    fn waiting_calls(
+        &self,
+        observed_records: Option<u64>,
+    ) -> impl Iterator<Item = &ClaudeToolCall> {
+        self.turn_calls.iter().filter(move |call| {
+            call.settled
+                .is_none_or(|settled| observed_records.is_some_and(|n| settled > n))
+        })
+    }
+
+    /// The call a permission notification of the prompt is about: the one of
+    /// the tool it names, else a waiting plan or question, else any other
+    /// waiting tool. A plan or question owns the notification, which then
+    /// shares its claim with the PermissionRequest and with polling; any
+    /// other tool keeps the permission category.
     pub fn permission_target(
         &self,
         prompt_id: &str,
+        tool: Option<&str>,
         observed_records: Option<u64>,
     ) -> ClaudePermissionTarget<'_> {
         use ClaudePermissionTarget::*;
@@ -885,25 +1049,61 @@ impl ClaudeNotificationContext {
         {
             return Tool;
         }
-        let mut target = Unknown;
-        for call in self.turn_calls.iter().filter(|call| {
-            call.settled
-                .is_none_or(|settled| observed_records.is_some_and(|n| settled > n))
-        }) {
-            match &call.question {
-                Some(question) => return Question(question),
-                None => target = Tool,
-            }
+        let waiting = || self.waiting_calls(observed_records);
+        let named = waiting().find(|call| Some(call.name.as_str()) == tool);
+        let Some(call) = named
+            .or_else(|| waiting().find(|call| call.question.is_some()))
+            .or_else(|| waiting().next())
+        else {
+            return Unknown;
+        };
+        match &call.question {
+            Some(event) => Question {
+                tool: &call.name,
+                event,
+            },
+            None => Tool,
         }
-        target
+    }
+
+    /// Whether the user already dealt with what a reply or permission notice
+    /// asked for: its own call has a result, or a later turn began. Another
+    /// call still waiting does not keep the notice alive.
+    fn wait_ended(
+        &self,
+        prompt: &ClaudePrompt,
+        kind: &str,
+        tool: Option<&str>,
+        received_ms: i64,
+        observed_records: Option<u64>,
+    ) -> bool {
+        if self.current_turn.as_ref() != Some(&prompt.turn_id) {
+            return self.prompts.values().any(|later| {
+                Some(&later.turn_id) == self.current_turn.as_ref()
+                    && later.timestamp_ms > received_ms
+            });
+        }
+        let waiting = || self.waiting_calls(observed_records);
+        waiting()
+            .find(|call| Some(call.name.as_str()) == tool)
+            // The notice may use a display name instead of the tool's own.
+            .or_else(|| {
+                (kind == "authorization")
+                    .then(|| waiting().find(|call| call.question.is_none()))
+                    .flatten()
+            })
+            .is_some_and(|call| call.settled.is_some())
     }
 
     /// A hook is terminal evidence for its own prompt, not for the whole process.
-    /// Successful historical turns remain deliverable; failures must still be current.
+    /// Successful historical turns remain deliverable; failures must still be
+    /// current, and a reply or permission notice must still be unanswered.
+    /// `tool` is the tool such a notice names.
     pub fn hook_state(
         &self,
         prompt_id: &str,
         kind: &str,
+        tool: Option<&str>,
         received_ms: i64,
         observed_records: Option<u64>,
     ) -> ClaudeNotificationState {
@@ -915,7 +1115,11 @@ impl ClaudeNotificationContext {
             return Obsolete;
         }
         if !matches!(kind, "completion" | "failure") {
-            return Current;
+            return if self.wait_ended(prompt, kind, tool, received_ms, observed_records) {
+                Obsolete
+            } else {
+                Current
+            };
         }
         let terminal = self.stream.events.iter().find(|e| {
             e.turn_id == prompt.turn_id && matches!(e.kind.as_str(), "completion" | "failure")
@@ -952,18 +1156,30 @@ impl ClaudeNotificationContext {
 }
 /// The background work the turn behind a held completion left running.
 pub fn background_work(
-    _session_key: &str,
-    _event: &crate::native_probe::NativeTurnEvent,
+    session_key: &str,
+    event: &crate::native_probe::NativeTurnEvent,
 ) -> Result<crate::native_probe::BackgroundWork> {
-    Ok(crate::native_probe::BackgroundWork::Unknown)
+    let Some(context) =
+        notification_context_for_key(&ClaudePaths::default_for_user()?, session_key)?
+    else {
+        return Ok(crate::native_probe::BackgroundWork::Superseded);
+    };
+    Ok(context.background_work(
+        &event.turn_id,
+        event.timestamp_ms,
+        jiff::Timestamp::now().as_millisecond(),
+    ))
 }
 
+/// `None` once the transcript is gone, which no later read can change.
 pub fn notification_context_for_key(
     paths: &ClaudePaths,
     key: &str,
-) -> Result<ClaudeNotificationContext> {
-    let (path, _) = resolve(paths, key)?;
-    notification_context(paths, &path)
+) -> Result<Option<ClaudeNotificationContext>> {
+    match find_located(paths, key)? {
+        Some(path) if delete_file_exists(&path)? => notification_context(paths, &path).map(Some),
+        _ => Ok(None),
+    }
 }
 /// Targeted read for hook correlation and delivery verification; no full-provider scan.
 pub fn notification_context(paths: &ClaudePaths, path: &Path) -> Result<ClaudeNotificationContext> {
@@ -987,37 +1203,39 @@ pub fn notification_context(paths: &ClaudePaths, path: &Path) -> Result<ClaudeNo
         );
     }
     let before = reader::stamp(path)?;
-    let parsed = reader::read_probe_snapshot(path)?;
-    ensure!(
-        parsed.issues.is_empty(),
-        "Claude notification identity is unavailable"
-    );
-    let stream = crate::native_probe::NativeStreamSnapshot {
-        provider: crate::native_probe::NativeProvider::Claude,
-        session_key: key_for(&root, path, &parsed.id),
-        id: parsed.id.clone(),
-        title: crate::native_probe::notification_title(&parsed.title, &parsed.id, &parsed.cwd),
-        identity: crate::native_probe::file_identity(path)?,
-        record_count: parsed.record_count,
-        settled_count: parsed.settled_count,
-        events: parsed.native_events.clone().into(),
-    };
+    let parsed = reader::read_light(path)?;
+    let stream = reader::probe_snapshot(path, &root, &parsed)?;
     ensure!(
         before == reader::stamp(path)?,
         "Claude notification source changed during read"
     );
-    let assessment_parsed = parsed.to_summary_parsed();
-    let assessment = activity::Snapshot::capture_readonly(paths).assess(&assessment_parsed, path);
+    let assessment = activity::Snapshot::capture_readonly(paths).assess(&parsed, path);
     let native_busy = assessment
         .native_status()
         .is_some_and(|status| status == "busy")
-        && !is_native_busy_causally_stale(&assessment_parsed, &assessment);
+        && !is_native_busy_causally_stale(&parsed, &assessment);
+    let status_ms = assessment.native_status_updated_at();
+    // A shell outlives turns without a new status, so its time says nothing.
+    let unreported_end_ms = parsed.last_terminal_at.filter(|end_ms| {
+        assessment.native_status() != Some("shell") && status_ms.is_some_and(|ms| ms < *end_ms)
+    });
+    let owner_work = match assessment.native_status() {
+        _ if assessment.ownership == activity::Ownership::Inactive => ClaudeOwnerWork::Exited,
+        Some("shell") => ClaudeOwnerWork::Running,
+        _ if unreported_end_ms.is_some() => ClaudeOwnerWork::Unknown,
+        Some("busy" | "waiting") => ClaudeOwnerWork::Running,
+        Some("idle") => ClaudeOwnerWork::Idle(status_ms),
+        _ => ClaudeOwnerWork::Unknown,
+    };
     Ok(ClaudeNotificationContext {
         stream,
         prompts: parsed.prompts.clone(),
         current_turn: parsed.current_turn.clone(),
         turn_calls: parsed.turn_calls.clone(),
         native_busy,
+        owner_work,
+        unreported_end_ms,
+        background: parsed.background.clone(),
         path: path.into(),
         project: Path::new(&parsed.cwd)
             .file_name()
