@@ -20,8 +20,6 @@ pub struct JobResponse {
     #[serde(flatten)]
     pub job: JobRecord,
     pub failure_analysis: Option<JobFailureAnalysis>,
-    pub analysis: Option<String>,
-    pub explanation: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -201,18 +199,9 @@ fn job_response(job: JobRecord) -> JobResponse {
     } else {
         None
     };
-    let analysis = failure_analysis
-        .as_ref()
-        .map(|analysis| analysis.explanation.clone());
-    let explanation = failure_analysis.as_ref().and_then(|analysis| {
-        let suggestions = analysis.suggestions.join("\n");
-        (!suggestions.is_empty()).then_some(suggestions)
-    });
     JobResponse {
         job,
         failure_analysis,
-        analysis,
-        explanation,
     }
 }
 

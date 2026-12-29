@@ -22,7 +22,6 @@ jiff = "0.2"
 clap = { version = "4.5", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }
 dirs = "5.0"
 hex = "0.4"
-rand = "0.8"
 # Keep the existing ring provider when sharing reqwest with the desktop updater.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls-no-provider", "gzip"] }
