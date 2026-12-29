@@ -92,6 +92,9 @@ struct AppShellView: View {
             workspaceContent
                 .id(store.revision)
                 .disabled(store.changing)
+        } else {
+            DelayedLoadingIndicator(store.target == .remote ? "正在连接 \(store.machineDisplayLabel)…" : "正在载入…")
+                .id(store.revision)
         }
     }
 
@@ -198,7 +201,7 @@ private struct SideNavRowButton: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                         .fill(palette.accentSoft.color)
                         .frame(width: 24, height: 24)
                     navBadgeIcon(item)
@@ -217,12 +220,12 @@ private struct SideNavRowButton: View {
             .padding(.vertical, 6)
             .frame(maxWidth: collapsed ? 36 : .infinity, minHeight: 36, alignment: collapsed ? .center : .leading)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                     .fill(active ? palette.selected.color : (hovered ? palette.hover.color : Color.clear))
             )
             .overlay(alignment: .leading) {
                 if active {
-                    UnevenLeadingAccentBar(color: palette.accent.color, width: 2.5, cornerRadius: 8)
+                    UnevenLeadingAccentBar(color: palette.accent.color, width: 2.5, cornerRadius: CornerRadius.control)
                 }
             }
             .contentShape(Rectangle())
@@ -255,7 +258,7 @@ struct UnevenLeadingAccentBar: View {
     var width: CGFloat
     var cornerRadius: CGFloat
 
-    init(color: Color, width: CGFloat = 2.5, cornerRadius: CGFloat = 8) {
+    init(color: Color, width: CGFloat = 2.5, cornerRadius: CGFloat = CornerRadius.control) {
         self.color = color
         self.width = width
         self.cornerRadius = cornerRadius

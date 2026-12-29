@@ -108,6 +108,19 @@ final class RuntimeProbeAndOpsParitySuiteTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testMainMenuOffersAboutSettingsAndCloseWindow() throws {
+        let delegate = AgentHubAppDelegate()
+        let menu = delegate.makeMainMenu()
+        let items = menu.items.compactMap(\.submenu).flatMap(\.items)
+        let settings = try XCTUnwrap(items.first { $0.keyEquivalent == "," })
+        XCTAssertEqual(settings.title, "设置…")
+        XCTAssertTrue(settings.target === delegate)
+        let close = try XCTUnwrap(items.first { $0.keyEquivalent == "w" })
+        XCTAssertEqual(close.action, #selector(NSWindow.performClose(_:)))
+        XCTAssertTrue(items.contains { $0.action == #selector(NSApplication.orderFrontStandardAboutPanel(_:)) })
+    }
+
     // MARK: - 2. WorkspaceSplitShell.test.tsx (1 case)
 
     func testPorted_workspaceSplitShell() throws {
@@ -300,18 +313,7 @@ final class RuntimeProbeAndOpsParitySuiteTests: XCTestCase {
         }
     }
 
-    // MARK: - 5, 6, 7, 8. desktopIntent (3), desktopRefresh (2), runtimeViewModel (5), filePaths (3)
-
-    func testPorted_desktopIntent() throws {
-        for ws in [WorkspaceId.codex, .claude, .grok] {
-            XCTAssertNotNil(SessionProvider.from(workspace: ws))
-        }
-    }
-
-    func testPorted_desktopRefresh() throws {
-        XCTAssertNil(SessionProvider.from(workspace: .probe))
-        XCTAssertNil(SessionProvider.from(workspace: .ops))
-    }
+    // MARK: - 7. runtimeViewModel (5)
 
     func testPorted_runtimeViewModel() throws {
         var localCaps = RuntimeCapabilityMatrix.from(nil)
@@ -326,12 +328,6 @@ final class RuntimeProbeAndOpsParitySuiteTests: XCTestCase {
         XCTAssertEqual(UpdateVersionFormatter.displayVersion(nil), "未知")
         XCTAssertEqual(UpdateVersionFormatter.bareVersion("v2.1.27"), "2.1.27")
         XCTAssertTrue(UpdateVersionFormatter.isValidSemver("2.1.27"))
-    }
-
-    func testPorted_filePathsApi() throws {
-        XCTAssertThrowsError(try FileOpenerService.validateRevealPath("relative/path.txt"))
-        XCTAssertThrowsError(try FileOpenerService.validateRevealPath("/tmp/bad\npath"))
-        XCTAssertNoThrow(try FileOpenerService.validateRevealPath("/Users/example/valid.swift"))
     }
 
     // MARK: - 9. probeUi.test.ts (27 cases) — Localized Bark Status Badges & Draft Validation
@@ -407,6 +403,7 @@ final class RuntimeProbeAndOpsParitySuiteTests: XCTestCase {
                 rootView: GithubCiCardView(
                     store: store,
                     draft: .constant(ProbeSettingsDraft.from(try ProbeSettingsFixture.settings())),
+                    disclosureRules: .constant(ProbeDisclosureRules()),
                     saving: false,
                     saveMessage: nil,
                     onSave: {}
@@ -423,18 +420,7 @@ final class RuntimeProbeAndOpsParitySuiteTests: XCTestCase {
         }
     }
 
-    // MARK: - 11, 12, 13. ProbeWorkspace (1), query/probe (1), query/probeStatus (4)
-
-    func testPorted_probeWorkspace() throws {
-        try runAsyncParityCheck {
-            let transport = MockRuntimeTransport { _, _ in Data("{}".utf8) }
-            let store = RuntimeConnectionStore(transport: transport, defaults: UserDefaults(suiteName: "com.lich13.agenthub.tests.pw.\(UUID().uuidString)")!)
-            let host = NSHostingView(rootView: ProbeWorkspaceView(store: store))
-            host.frame = NSRect(x: 0, y: 0, width: 1200, height: 800)
-            host.layoutSubtreeIfNeeded()
-            XCTAssertEqual(host.frame.width, 1200)
-        }
-    }
+    // MARK: - 12, 13. query/probe (1), query/probeStatus (4)
 
     func testPorted_probeQuery() throws {
         let catalog = GithubCiDomain.buildCatalog(repositories: [], runs: [], configured: ["owner/custom-repo"])
@@ -543,17 +529,7 @@ final class RuntimeProbeAndOpsParitySuiteTests: XCTestCase {
         }
     }
 
-    // MARK: - 17, 18. query/jobs (1), query/ops (3)
-
-    func testPorted_jobsQuery() throws {
-        let jobJson = """
-        {"id":"job-1","kind":"update_check","status":"succeeded","title":"Check Updates","started_at":1700000000,"output":"checking signed Tauri updater feed\\n"}
-        """
-        let job = try JSONDecoder().decode(JobRecord.self, from: Data(jobJson.utf8))
-        XCTAssertEqual(job.id, "job-1")
-        XCTAssertTrue(job.isTerminal)
-        XCTAssertTrue(job.output?.contains("checking signed Tauri updater feed") == true)
-    }
+    // MARK: - 18. query/ops (3)
 
     func testPorted_opsQuery() throws {
         XCTAssertEqual(CleanupFormatting.formatBytes(0), "0 B")

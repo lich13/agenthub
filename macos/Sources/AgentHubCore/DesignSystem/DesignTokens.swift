@@ -283,6 +283,16 @@ public struct DesignPalette: Equatable, Sendable {
     }
 }
 
+/// The only corner radii in the interface; a shape nested in another takes a smaller step.
+public enum CornerRadius {
+    /// Icon tiles, checkboxes and inline tags.
+    public static let small: CGFloat = 6
+    /// Buttons, fields, rows and cards inside a panel.
+    public static let control: CGFloat = 8
+    public static let panel: CGFloat = 12
+    public static let modal: CGFloat = 16
+}
+
 public enum LayoutMetrics {
     public static let windowDefaultWidth: CGFloat = 1280
     public static let windowDefaultHeight: CGFloat = 820
