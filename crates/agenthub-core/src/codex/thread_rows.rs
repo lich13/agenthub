@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
-use std::{collections::HashSet, path::PathBuf};
+use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
 use super::{
     identity::{classify_codex_task_identity, CodexTaskIdentity},
@@ -9,11 +9,45 @@ use super::{
     },
     CodexPaths, ThreadStatus, ThreadSummary,
 };
+use crate::file_stamp::{FileStamp, SqliteReadStampPair, StampedCache};
 
+#[derive(Clone)]
 pub(super) struct LocalThreadRow {
     pub(super) summary: ThreadSummary,
     pub(super) db_title: Option<String>,
     pub(super) first_user_message: Option<String>,
+}
+
+impl LocalThreadRow {
+    fn archived(&self) -> bool {
+        matches!(self.summary.status, ThreadStatus::Archived)
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        let summary = &self.summary;
+        let text = [
+            &summary.updated_at,
+            &summary.activity_updated_at,
+            &summary.archived_at,
+            &summary.cwd,
+            &summary.model,
+            &self.db_title,
+            &self.first_user_message,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::capacity)
+        .sum::<usize>();
+        let path = summary
+            .rollout_path
+            .as_ref()
+            .map_or(0, |path| path.capacity());
+        (std::mem::size_of::<(Self, CodexTaskIdentity)>()
+            + summary.id.capacity()
+            + summary.title.capacity()
+            + text
+            + path) as u64
+    }
 }
 
 fn thread_title_expression(columns: &HashSet<String>) -> String {
@@ -29,37 +63,61 @@ fn thread_title_expression(columns: &HashSet<String>) -> String {
     .to_string()
 }
 
-pub(super) fn read_thread_rows_filtered(
-    paths: &CodexPaths,
-    archived_filter: Option<bool>,
-) -> Result<Vec<LocalThreadRow>> {
-    read_thread_rows_inner(paths, None, archived_filter, true)
-        .map(|rows| rows.into_iter().map(|(r, _)| r).collect())
+type ThreadRows = Vec<(LocalThreadRow, CodexTaskIdentity)>;
+
+/// Every visible thread as the state database last recorded it. Opening that database
+/// after Codex has closed it writes new WAL and shared-memory files, even read-only,
+/// so a poll that finds it unchanged must not open it.
+static ROWS_CACHE: StampedCache<SqliteReadStampPair, Arc<ThreadRows>> =
+    StampedCache::new(2, crate::resource_limits::CODEX_THREAD_ROWS_CACHE_BYTES);
+
+pub(super) fn evict_idle(max_idle: Duration) {
+    ROWS_CACHE.evict_idle(max_idle);
 }
 
-pub(super) fn read_thread_rows_matching(
+fn read_all_thread_rows(paths: &CodexPaths) -> Result<Arc<ThreadRows>> {
+    let db = paths.state_db();
+    let before = FileStamp::sqlite_read_pair(&db);
+    if let Some(rows) = before.as_ref().and_then(|stamp| ROWS_CACHE.get(&db, stamp)) {
+        return Ok(rows);
+    }
+    let rows = Arc::new(read_thread_rows(paths, None)?);
+    if let Some(stamp) =
+        before.filter(|before| FileStamp::sqlite_read_pair(&db).as_ref() == Some(before))
+    {
+        let bytes = rows.iter().map(|(row, _)| row.heap_bytes()).sum();
+        ROWS_CACHE.insert(db, stamp, rows.clone(), bytes);
+    }
+    Ok(rows)
+}
+
+pub(super) fn read_thread_rows_filtered(
     paths: &CodexPaths,
-    id: Option<&str>,
+    archived: bool,
 ) -> Result<Vec<LocalThreadRow>> {
-    read_thread_rows_inner(paths, id, None, true)
-        .map(|rows| rows.into_iter().map(|(r, _)| r).collect())
+    Ok(read_all_thread_rows(paths)?
+        .iter()
+        .filter(|(row, _)| row.archived() == archived)
+        .map(|(row, _)| row.clone())
+        .collect())
+}
+
+/// Rechecks before a write or a push must see the database as it is now.
+pub(super) fn read_thread_row(paths: &CodexPaths, id: &str) -> Result<Option<LocalThreadRow>> {
+    Ok(read_thread_rows(paths, Some(id))?.pop().map(|(row, _)| row))
 }
 
 pub(super) fn read_notification_thread_headers_with_identities(
     paths: &CodexPaths,
 ) -> Result<Vec<(ThreadSummary, CodexTaskIdentity)>> {
-    Ok(read_thread_rows_inner(paths, None, Some(false), false)?
-        .into_iter()
-        .map(|(row, identity)| (row.summary, identity))
+    Ok(read_all_thread_rows(paths)?
+        .iter()
+        .filter(|(row, _)| !row.archived())
+        .map(|(row, identity)| (row.summary.clone(), *identity))
         .collect())
 }
 
-fn read_thread_rows_inner(
-    paths: &CodexPaths,
-    id: Option<&str>,
-    archived_filter: Option<bool>,
-    include_list_extras: bool,
-) -> Result<Vec<(LocalThreadRow, CodexTaskIdentity)>> {
+fn read_thread_rows(paths: &CodexPaths, id: Option<&str>) -> Result<ThreadRows> {
     let db = paths.state_db();
     match std::fs::metadata(&db) {
         Ok(meta) if meta.is_file() => {}
@@ -72,16 +130,10 @@ fn read_thread_rows_inner(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| format!("open {}", db.display()))?;
-    let has_threads = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='threads'",
-        [],
-        |row| row.get::<_, i64>(0),
-    )? > 0;
-    if !has_threads {
+    let columns = table_columns(&conn, "threads")?;
+    if columns.is_empty() {
         return Ok(Vec::new());
     }
-
-    let columns = table_columns(&conn, "threads")?;
     let title_expr = thread_title_expression(&columns);
     let updated_expr = first_existing(&columns, &["updated_at", "last_activity_at", "created_at"])
         .unwrap_or("NULL")
@@ -116,11 +168,8 @@ fn read_thread_rows_inner(
     let agent_path_expr = coalesce_non_empty(&columns, &["agent_path", "agentPath"]);
     let agent_nickname_expr = coalesce_non_empty(&columns, &["agent_nickname", "agentNickname"]);
     let agent_role_expr = coalesce_non_empty(&columns, &["agent_role", "agentRole"]);
-    let first_user_message_expr = if include_list_extras {
-        first_existing(&columns, &["first_user_message"]).unwrap_or("NULL")
-    } else {
-        "NULL"
-    };
+    let first_user_message_expr =
+        first_existing(&columns, &["first_user_message"]).unwrap_or("NULL");
     let spawned_children = match id {
         Some(target_id) => {
             if is_spawned_child(&conn, target_id)? {
@@ -174,11 +223,6 @@ fn read_thread_rows_inner(
         } else {
             ThreadStatus::Recent
         };
-        if let Some(want_archived) = archived_filter {
-            if matches!(status, ThreadStatus::Archived) != want_archived {
-                return Ok(None);
-            }
-        }
         let identity = classify_codex_task_identity(
             source.as_deref(),
             origin_raw.as_deref(),
@@ -321,14 +365,6 @@ fn is_spawned_child(conn: &Connection, target_id: &str) -> Result<bool> {
     if trimmed.is_empty() {
         return Ok(false);
     }
-    let has_table = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='thread_spawn_edges'",
-        [],
-        |row| row.get::<_, i64>(0),
-    )? > 0;
-    if !has_table {
-        return Ok(false);
-    }
     let cols = table_columns(conn, "thread_spawn_edges")?;
     if !cols.contains("child_thread_id") {
         return Ok(false);
@@ -342,14 +378,6 @@ fn is_spawned_child(conn: &Connection, target_id: &str) -> Result<bool> {
 }
 
 fn read_spawn_edge_children(conn: &Connection) -> Result<HashSet<String>> {
-    let has_table = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='thread_spawn_edges'",
-        [],
-        |row| row.get::<_, i64>(0),
-    )? > 0;
-    if !has_table {
-        return Ok(HashSet::new());
-    }
     let cols = table_columns(conn, "thread_spawn_edges")?;
     if !cols.contains("child_thread_id") {
         return Ok(HashSet::new());
@@ -366,4 +394,46 @@ fn read_spawn_edge_children(conn: &Connection) -> Result<HashSet<String>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unchanged_state_database_is_not_reopened_and_every_commit_is_seen() {
+        let home = std::env::temp_dir().join(format!("agenthub-rows-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = CodexPaths::new(&home);
+        let conn = Connection::open(paths.state_db()).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, source TEXT, archived_at INTEGER); INSERT INTO threads VALUES ('a','First','cli',NULL);").unwrap();
+        let titles = |rows: &ThreadRows| {
+            rows.iter()
+                .map(|(row, _)| row.summary.title.clone())
+                .collect::<Vec<_>>()
+        };
+        let first = read_all_thread_rows(&paths).unwrap();
+        assert!(Arc::ptr_eq(&first, &read_all_thread_rows(&paths).unwrap()));
+
+        // A commit that only reached the WAL, then one written after a checkpoint.
+        conn.execute("UPDATE threads SET title='Second'", [])
+            .unwrap();
+        assert_eq!(titles(&read_all_thread_rows(&paths).unwrap()), ["Second"]);
+        conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE); UPDATE threads SET archived_at=1767225600;",
+        )
+        .unwrap();
+        assert!(read_thread_rows_filtered(&paths, false).unwrap().is_empty());
+        assert_eq!(read_thread_rows_filtered(&paths, true).unwrap().len(), 1);
+
+        // With Codex gone the first read may leave a new, empty WAL behind; then it settles.
+        drop(conn);
+        read_all_thread_rows(&paths).unwrap();
+        let closed = read_all_thread_rows(&paths).unwrap();
+        assert!(Arc::ptr_eq(&closed, &read_all_thread_rows(&paths).unwrap()));
+        let conn = Connection::open(paths.state_db()).unwrap();
+        conn.execute("DELETE FROM threads", []).unwrap();
+        assert!(read_all_thread_rows(&paths).unwrap().is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

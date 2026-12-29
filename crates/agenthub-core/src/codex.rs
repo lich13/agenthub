@@ -70,6 +70,7 @@ pub(crate) fn evict_idle_detail_cache(max_idle: std::time::Duration) {
     rollout_events::evict_idle_scan_cache(max_idle);
     session_index::evict_idle_index_cache(max_idle);
     subagents::evict_idle(max_idle);
+    thread_rows::evict_idle(max_idle);
 }
 
 pub fn list_threads(
@@ -97,7 +98,7 @@ fn list_threads_inner(
     limit: usize,
     include_storage: bool,
 ) -> Result<Vec<ThreadSummary>> {
-    let rows = read_thread_rows_filtered(paths, Some(archived))?;
+    let rows = read_thread_rows_filtered(paths, archived)?;
     let session_index = read_session_index(paths).unwrap_or_default();
     let canonical_home = (!is_macos_network_volume_path(&paths.home))
         .then(|| fs::canonicalize(&paths.home).ok())
@@ -172,7 +173,7 @@ fn list_threads_inner(
 }
 
 pub fn local_thread_summary(paths: &CodexPaths, id: &str) -> Result<Option<ThreadSummary>> {
-    let Some(mut row) = thread_rows::read_thread_rows_matching(paths, Some(id))?.pop() else {
+    let Some(mut row) = thread_rows::read_thread_row(paths, id)? else {
         return Ok(None);
     };
     let index = read_session_index(paths).unwrap_or_default();
@@ -203,7 +204,7 @@ fn resolve_missing_notification_rollout_path(
     }
 }
 
-/// Batch notification header + task identity read on a single SQLite connection.
+/// Header and task identity of every unarchived thread, with each rollout located anew.
 pub fn notification_thread_headers_with_identities(
     paths: &CodexPaths,
 ) -> Result<Vec<(ThreadSummary, CodexTaskIdentity)>> {
@@ -218,10 +219,9 @@ pub fn notification_thread_headers_with_identities(
 /// Recheck one notification source without loading other threads or history.
 pub fn notification_thread_header(paths: &CodexPaths, id: &str) -> Result<Option<ThreadSummary>> {
     let mut canonical_home = None;
-    Ok(thread_rows::read_thread_rows_matching(paths, Some(id))?
-        .into_iter()
+    Ok(thread_rows::read_thread_row(paths, id)?
         .map(|row| row.summary)
-        .find(|thread| !matches!(thread.status, ThreadStatus::Archived))
+        .filter(|thread| !matches!(thread.status, ThreadStatus::Archived))
         .map(|mut summary| {
             resolve_missing_notification_rollout_path(paths, &mut canonical_home, &mut summary);
             summary

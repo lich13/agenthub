@@ -1,4 +1,4 @@
-use super::{thread_rows::read_thread_rows_matching, CodexPaths, ThreadStatus};
+use super::{thread_rows::read_thread_row, CodexPaths, ThreadStatus};
 use crate::system::ParsedVersion;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::de::DeserializeOwned;
@@ -136,9 +136,7 @@ async fn rename_with_client(
     ensure!(!name.is_empty(), "thread title cannot be empty");
     ensure!(!id.trim().is_empty(), "thread_id is required");
     ensure!(
-        !read_thread_rows_matching(paths, Some(id))?
-            .iter()
-            .any(|row| row.summary.status == ThreadStatus::Archived),
+        read_thread_row(paths, id)?.is_none_or(|row| row.summary.status != ThreadStatus::Archived),
         "Archived tasks must be restored before renaming"
     );
     let deadline = Instant::now() + timeout;
