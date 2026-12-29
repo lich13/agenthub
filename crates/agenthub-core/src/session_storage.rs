@@ -265,22 +265,12 @@ impl Cache {
     }
 
     fn evict_idle(&self, max_idle: std::time::Duration) -> usize {
-        let Ok(mut entries) = self.entries.lock() else {
-            return 0;
-        };
-        let before = entries.len();
         let now = Instant::now();
-        entries.retain(|entry| {
-            entry.queued || now.saturating_duration_since(entry.last_accessed) < max_idle
-        });
-        let evicted = before - entries.len();
-        if evicted > 0 {
-            if entries.capacity() > entries.len().saturating_mul(4).max(16) {
-                entries.shrink_to_fit();
-            }
-            crate::note_cache_eviction();
-        }
-        evicted
+        self.entries.lock().map_or(0, |mut entries| {
+            crate::lru::retain(&mut entries, |entry| {
+                entry.queued || now.saturating_duration_since(entry.last_accessed) < max_idle
+            })
+        })
     }
 }
 

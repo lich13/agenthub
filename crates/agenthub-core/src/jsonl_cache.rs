@@ -569,27 +569,13 @@ impl<S: Default> JsonlCache<S> {
         let Ok(mut entries) = self.entries.lock() else {
             return 0;
         };
-        let before = entries.len();
         let now_ms = monotonic_ms();
         let max_idle_ms = max_idle.as_millis() as u64;
-        entries.retain(|entry| {
+        crate::lru::retain(&mut entries, |entry| {
             Arc::strong_count(entry) > 1
                 || now_ms.saturating_sub(entry.last_accessed_ms.load(Ordering::Relaxed))
                     < max_idle_ms
-        });
-        let evicted = before - entries.len();
-        if evicted > 0 {
-            if entries.capacity() > entries.len().saturating_mul(4).max(16) {
-                entries.shrink_to_fit();
-            }
-            if let Ok(mut lineage) = self.lineage.lock() {
-                if lineage.capacity() > lineage.len().saturating_mul(4).max(32) {
-                    lineage.shrink_to_fit();
-                }
-            }
-            crate::note_cache_eviction();
-        }
-        evicted
+        })
     }
 }
 
