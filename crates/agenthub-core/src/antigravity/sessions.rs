@@ -2442,10 +2442,9 @@ pub(crate) fn probe_live_stream_snapshots_batch(
             .unwrap_or_default();
         let ctx = super::TrajectoryLivenessContext {
             has_active_subagents: subagents.values().any(|s| s.active),
-            has_active_child_processes: false,
             now_ms: Some(now_ms),
             subagents,
-            tasks: BTreeMap::new(),
+            ..Default::default()
         };
         if let Ok(snap) = super::snapshot_with_context(id, summary, &resp, &ctx) {
             out.insert(id.to_owned(), snap);

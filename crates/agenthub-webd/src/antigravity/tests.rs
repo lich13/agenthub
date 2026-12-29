@@ -324,9 +324,10 @@ fn ps_etime_parser_handles_mm_ss_hh_mm_ss_and_days() {
 #[test]
 fn untracked_child_process_matcher_isolates_current_turn_command_from_other_sessions_and_daemons() {
     let now_ms = 1_800_000_000_000_i64;
-    let spawn_ms = now_ms - 30_000; // spawned 30s ago
-    let specs = vec![antigravity::UntrackedCommandSpec {
-        spawn_ms,
+    let moved_ms = now_ms - 30_000;
+    let mut specs = vec![antigravity::UntrackedCommandSpec {
+        created_ms: moved_ms,
+        moved_ms,
         command_line: "cd /workspace && cargo build --release -p app".into(),
     }];
 
@@ -350,7 +351,7 @@ fn untracked_child_process_matcher_isolates_current_turn_command_from_other_sess
         now_ms,
     ));
 
-    // Grandchild (shell -> cargo build) spawned inside [spawn_ms - 5s, spawn_ms + 15s] matches!
+    // Grandchild (shell -> cargo build) spawned around the move to the background matches!
     let matching_table = format!(
         "{unrelated_table}  205   100       00:29 /bin/zsh -c cd /workspace && cargo build --release -p app\n  206   205       00:28 cargo build --release -p app\n"
     );
@@ -360,6 +361,17 @@ fn untracked_child_process_matcher_isolates_current_turn_command_from_other_sess
         &specs,
         now_ms,
     ));
+
+    // The agent may wait on a command for a while before it moves on without it.
+    let waited_table =
+        format!("{unrelated_table}  205   100       01:10 cargo build --release -p app\n");
+    for (created_ms, matched) in [(moved_ms, false), (moved_ms - 40_000, true)] {
+        specs[0].created_ms = created_ms;
+        assert_eq!(
+            ps_table_matches_untracked_commands(&waited_table, 100, &specs, now_ms),
+            matched
+        );
+    }
 }
 
 #[tokio::test]

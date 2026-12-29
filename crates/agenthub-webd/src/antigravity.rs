@@ -1,7 +1,7 @@
 //! Local-only, allowlisted access to the already running Antigravity App.
 use agenthub_core::{
     antigravity,
-    native_probe::{NativeScan, NativeStreamSnapshot},
+    native_probe::{BackgroundWork, NativeScan, NativeStreamSnapshot},
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -391,7 +391,7 @@ fn process_rows_match(
     if root_pid == 0 || specs.is_empty() {
         return false;
     }
-    const MAX_COMMAND_AGE_MS: i64 = 4 * 3_600 * 1_000;
+    const MAX_COMMAND_AGE_MS: i64 = agenthub_core::native_probe::BACKGROUND_HOLD_CAP_MS;
     const EARLY_CLOCK_SLACK_MS: i64 = 5_000;
     const LATE_SPAWN_WINDOW_MS: i64 = 15_000;
     let mut descendants = BTreeSet::new();
@@ -418,20 +418,19 @@ fn process_rows_match(
         }
         let start_ms = now_ms.saturating_sub(*elapsed_ms);
         specs.iter().any(|spec| {
-            spec.spawn_ms > 0
-                && start_ms >= spec.spawn_ms.saturating_sub(EARLY_CLOCK_SLACK_MS)
-                && start_ms <= spec.spawn_ms.saturating_add(LATE_SPAWN_WINDOW_MS)
+            start_ms >= spec.created_ms.saturating_sub(EARLY_CLOCK_SLACK_MS)
+                && start_ms <= spec.moved_ms.saturating_add(LATE_SPAWN_WINDOW_MS)
                 && process_command_matches_spec(cmd, &spec.command_line)
         })
     })
 }
 
 // One lazy snapshot belongs to one root load, including all inspected children.
-// An unavailable process table is also consumed once; the next load tries again.
+// A table that cannot be read proves no command ended; the next load retries.
 #[derive(Default)]
-struct ProcessSnapshot(Option<Vec<ProcessRow>>);
+struct ProcessSnapshot(Option<Option<Vec<ProcessRow>>>);
 impl ProcessSnapshot {
-    async fn matches(
+    async fn may_run(
         &mut self,
         root_pid: u32,
         specs: Vec<antigravity::UntrackedCommandSpec>,
@@ -443,15 +442,15 @@ impl ProcessSnapshot {
         let cached = self.0.take();
         let (rows, matched) = agenthub_core::read_tasks::spawn_blocking(move || {
             let rows = cached.unwrap_or_else(|| {
-                read_ps_process_table()
-                    .map(|table| parse_process_table(&table))
-                    .unwrap_or_default()
+                read_ps_process_table().map(|table| parse_process_table(&table))
             });
-            let matched = process_rows_match(&rows, root_pid, &specs, now_ms);
+            let matched = rows
+                .as_deref()
+                .is_none_or(|rows| process_rows_match(rows, root_pid, &specs, now_ms));
             (rows, matched)
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or((None, true));
         self.0 = Some(rows);
         matched
     }
@@ -807,28 +806,60 @@ pub(crate) async fn scan() -> Result<NativeScan> {
     }
 }
 
+/// The running app instance that has a conversation loaded.
+struct LiveOwner {
+    client: reqwest::Client,
+    endpoint: Endpoint,
+    port: u16,
+    summaries: Value,
+}
+
+enum Owner {
+    Live(LiveOwner),
+    /// Several instances have it loaded; none of them can be trusted.
+    Several,
+    None,
+}
+
+/// Fails when no instance answers.
+async fn session_owner(cascade_id: &str) -> Result<Owner> {
+    let (client, instances) = connect_all().await?;
+    let mut matching = instances
+        .into_iter()
+        .filter(|(_, _, value)| value["trajectorySummaries"].get(cascade_id).is_some());
+    Ok(match (matching.next(), matching.next()) {
+        (Some((endpoint, port, summaries)), None) => Owner::Live(LiveOwner {
+            client,
+            endpoint,
+            port,
+            summaries,
+        }),
+        (Some(_), Some(_)) => Owner::Several,
+        (None, _) => Owner::None,
+    })
+}
+
 pub(crate) async fn scan_one(cascade_id: &str) -> Result<NativeScan> {
     if antigravity::sessions::AntigravityPaths::is_cli_only_session_default(cascade_id) {
         return scan_offline_one_with_retry(cascade_id, false).await;
     }
-    let Ok((client, instances)) = connect_all().await else {
-        return scan_offline_one_with_retry(cascade_id, !cfg!(target_os = "macos")).await;
+    let LiveOwner {
+        client,
+        endpoint,
+        port,
+        mut summaries,
+    } = match session_owner(cascade_id).await {
+        Ok(Owner::Live(owner)) => owner,
+        Ok(Owner::Several) => {
+            return Ok(NativeScan {
+                errors: 1,
+                ..Default::default()
+            })
+        }
+        Ok(Owner::None) | Err(_) => {
+            return scan_offline_one_with_retry(cascade_id, !cfg!(target_os = "macos")).await
+        }
     };
-    let mut matching: Vec<(Endpoint, u16, Value)> = instances
-        .into_iter()
-        .filter(|(_, _, summaries)| summaries["trajectorySummaries"].get(cascade_id).is_some())
-        .collect();
-    if matching.is_empty() {
-        return scan_offline_one_with_retry(cascade_id, !cfg!(target_os = "macos")).await;
-    }
-    if matching.len() > 1 {
-        return Ok(NativeScan {
-            streams: Vec::new(),
-            errors: 1,
-            needs_followup: false,
-        });
-    }
-    let (endpoint, port, mut summaries) = matching.remove(0);
     let mut last_scan = NativeScan::default();
     for attempt in 0..8 {
         if attempt > 0 {
@@ -884,17 +915,15 @@ async fn fetch_subagent_trajectory(
     Ok(std::mem::take(steps))
 }
 
-async fn inspect_steps_background_tasks(
+async fn inspect_background_tasks(
     processes: &mut ProcessSnapshot,
     pid: u32,
-    id: &str,
-    summary_traj_id: &str,
-    steps: &[Value],
+    work: &antigravity::TurnPendingWork,
     now_ms: i64,
 ) -> (BTreeMap<String, antigravity::TaskLiveness>, bool) {
     let mut tasks = BTreeMap::new();
     let mut has_active_child_processes = false;
-    let pending_logs = antigravity::collect_pending_task_logs(id, summary_traj_id, steps);
+    let pending_logs = work.task_logs();
     if !pending_logs.is_empty() {
         tasks = agenthub_core::read_tasks::spawn_blocking(move || {
             pending_logs
@@ -905,10 +934,9 @@ async fn inspect_steps_background_tasks(
         .await
         .unwrap_or_default();
     }
-    let untracked_specs =
-        antigravity::collect_untracked_task_commands(id, summary_traj_id, steps, &tasks);
+    let untracked_specs = work.untracked_commands(&tasks);
     if !untracked_specs.is_empty() {
-        has_active_child_processes = processes.matches(pid, untracked_specs, now_ms).await;
+        has_active_child_processes = processes.may_run(pid, untracked_specs, now_ms).await;
     }
     (tasks, has_active_child_processes)
 }
@@ -963,20 +991,11 @@ async fn load_trajectory_with_context(
     if inspect_background && recent_activity {
         if let Some(steps) = response["trajectory"]["steps"].as_array() {
             let summary_traj_id = summary["trajectoryId"].as_str().unwrap_or("");
-            (tasks, has_active_child_processes) = inspect_steps_background_tasks(
-                &mut processes,
-                pid,
-                id,
-                summary_traj_id,
-                steps,
-                now_ms,
-            )
-            .await;
+            let work = antigravity::collect_turn_pending_work(id, summary_traj_id, &[], steps);
+            (tasks, has_active_child_processes) =
+                inspect_background_tasks(&mut processes, pid, &work, now_ms).await;
 
-            let mut queue: VecDeque<String> =
-                antigravity::collect_pending_subagent_ids(id, summary_traj_id, steps)
-                    .into_iter()
-                    .collect();
+            let mut queue: VecDeque<String> = work.subagent_ids().map(str::to_owned).collect();
             let mut visited: BTreeSet<String> = queue.iter().cloned().collect();
             visited.insert(id.to_owned());
             struct InspectedSubagent {
@@ -999,17 +1018,12 @@ async fn load_trajectory_with_context(
                     .and_then(|s| s["trajectoryId"].as_str())
                     .unwrap_or("")
                     .to_owned();
-                let (sub_tasks, sub_active_children) = inspect_steps_background_tasks(
-                    &mut processes,
-                    pid,
-                    &sub_id,
-                    &sub_traj_id,
-                    &sub_steps,
-                    now_ms,
-                )
-                .await;
-                let mut children =
-                    antigravity::collect_pending_subagent_ids(&sub_id, &sub_traj_id, &sub_steps);
+                let work =
+                    antigravity::collect_turn_pending_work(&sub_id, &sub_traj_id, &[], &sub_steps);
+                let (sub_tasks, sub_active_children) =
+                    inspect_background_tasks(&mut processes, pid, &work, now_ms).await;
+                let mut children: BTreeSet<String> =
+                    work.subagent_ids().map(str::to_owned).collect();
                 let settled_senders: BTreeSet<&str> = sub_steps
                     .iter()
                     .filter(|s| s["type"] == "CORTEX_STEP_TYPE_SYSTEM_MESSAGE")
@@ -1052,7 +1066,7 @@ async fn load_trajectory_with_context(
                 }
                 inspected_subagents.push(InspectedSubagent {
                     id: sub_id.clone(),
-                    work: antigravity::collect_turn_pending_work(&sub_id, &sub_traj_id, &sub_steps),
+                    work,
                     tasks: sub_tasks,
                     active_children: sub_active_children,
                     children,
@@ -1085,8 +1099,40 @@ async fn load_trajectory_with_context(
         now_ms: Some(now_ms),
         subagents,
         tasks,
+        ..Default::default()
     };
     Ok((response, ctx))
+}
+
+/// Loads a conversation from its instance with everything its state depends on.
+async fn load_live_conversation(
+    owner: &LiveOwner,
+    cascade_id: &str,
+) -> Result<(Value, Value, antigravity::TrajectoryLivenessContext)> {
+    let summaries = owner.summaries["trajectorySummaries"]
+        .as_object()
+        .context("missing Antigravity summaries")?;
+    let summary = summaries
+        .get(cascade_id)
+        .context("missing Antigravity session")?;
+    let subagents = collect_subagents_by_root(summaries)
+        .remove(cascade_id)
+        .unwrap_or_default();
+    let (response, ctx) = load_trajectory_with_context(
+        &owner.client,
+        owner.port,
+        &owner.endpoint.token,
+        owner.endpoint.pid,
+        cascade_id,
+        summary,
+        summaries,
+        &index_children_by_parent(summaries),
+        subagents,
+        jiff::Timestamp::now().as_millisecond(),
+        true,
+    )
+    .await?;
+    Ok((summary.clone(), response, ctx))
 }
 
 pub(crate) async fn diagnose(cascade_id: &str, db: &agenthub_core::db::PanelDb) -> Result<Value> {
@@ -1095,42 +1141,17 @@ pub(crate) async fn diagnose(cascade_id: &str, db: &agenthub_core::db::PanelDb) 
         cascade_id,
     )?;
     if !antigravity::sessions::AntigravityPaths::is_cli_only_session_default(cascade_id) {
-        if let Ok((client, instances)) = connect_all().await {
-            let mut matching: Vec<(Endpoint, u16, Value)> = instances
-                .into_iter()
-                .filter(|(_, _, v)| v["trajectorySummaries"].get(cascade_id).is_some())
-                .collect();
-            if matching.len() > 1 {
-                anyhow::bail!("Antigravity session {cascade_id} is loaded in multiple instances");
+        match session_owner(cascade_id).await {
+            Ok(Owner::Live(owner)) => {
+                let (summary, response, ctx) = load_live_conversation(&owner, cascade_id).await?;
+                return antigravity::diagnose_trajectory(
+                    cascade_id, &summary, &response, &ctx, db_cursor,
+                );
             }
-            if let Some((endpoint, port, value)) = matching.pop() {
-                if let Some(summaries) = value["trajectorySummaries"].as_object() {
-                    if let Some(summary) = summaries.get(cascade_id) {
-                        let subagents = collect_subagents_by_root(summaries)
-                            .get(cascade_id)
-                            .cloned()
-                            .unwrap_or_default();
-                        let now_ms = jiff::Timestamp::now().as_millisecond();
-                        let (response, ctx) = load_trajectory_with_context(
-                            &client,
-                            port,
-                            &endpoint.token,
-                            endpoint.pid,
-                            cascade_id,
-                            summary,
-                            summaries,
-                            &index_children_by_parent(summaries),
-                            subagents,
-                            now_ms,
-                            true,
-                        )
-                        .await?;
-                        return antigravity::diagnose_trajectory(
-                            cascade_id, summary, &response, &ctx, db_cursor,
-                        );
-                    }
-                }
+            Ok(Owner::Several) => {
+                anyhow::bail!("Antigravity session {cascade_id} is loaded in multiple instances")
             }
+            Ok(Owner::None) | Err(_) => {}
         }
     }
     let offline = scan_offline_stores(Some(cascade_id), true).await?;
@@ -1148,17 +1169,31 @@ pub(crate) async fn diagnose(cascade_id: &str, db: &agenthub_core::db::PanelDb) 
         "eventsCount": stream.events.len(),
     }))
 }
+/// Whether an event was read from the conversation's files, not from the app.
+fn is_offline_event(delivery: &agenthub_core::db::NativeDelivery) -> bool {
+    delivery.event.turn_id.starts_with("cli-")
+        || antigravity::sessions::AntigravityPaths::is_cli_only_session_default(&delivery.thread_id)
+}
+
 /// The background work the turn behind a held completion left running.
 pub(crate) async fn background_work(
-    _delivery: &agenthub_core::db::NativeDelivery,
-) -> Result<agenthub_core::native_probe::BackgroundWork> {
-    Ok(agenthub_core::native_probe::BackgroundWork::Unknown)
+    delivery: &agenthub_core::db::NativeDelivery,
+) -> Result<BackgroundWork> {
+    if is_offline_event(delivery) {
+        return Ok(BackgroundWork::Unknown);
+    }
+    let id = delivery.thread_id.as_str();
+    match session_owner(id).await {
+        Ok(Owner::Live(owner)) => {
+            let (summary, response, ctx) = load_live_conversation(&owner, id).await?;
+            antigravity::background_work(id, &summary, &response, &ctx, &delivery.event)
+        }
+        Ok(Owner::Several | Owner::None) | Err(_) => Ok(BackgroundWork::Unknown),
+    }
 }
 
 pub(crate) async fn source_current(delivery: &agenthub_core::db::NativeDelivery) -> Result<bool> {
-    if delivery.event.turn_id.starts_with("cli-")
-        || antigravity::sessions::AntigravityPaths::is_cli_only_session_default(&delivery.thread_id)
-    {
+    if is_offline_event(delivery) {
         let scan = scan_offline_stores(
             Some(&delivery.thread_id),
             !cfg!(target_os = "macos")
@@ -1169,23 +1204,17 @@ pub(crate) async fn source_current(delivery: &agenthub_core::db::NativeDelivery)
         .await?;
         return super::provider_monitor::native_event_current(&scan, delivery);
     }
-    let (client, instances) = connect_all().await?;
-    let mut matching: Vec<(Endpoint, u16, Value)> = instances
-        .into_iter()
-        .filter(|(_, _, v)| v["trajectorySummaries"].get(&delivery.thread_id).is_some())
-        .collect();
-    if matching.len() > 1 {
-        anyhow::bail!("Antigravity native owner ambiguous across instances");
-    }
-    let Some((endpoint, port, summaries)) = matching.pop() else {
-        return Ok(false);
+    let owner = match session_owner(&delivery.thread_id).await? {
+        Owner::Live(owner) => owner,
+        Owner::Several => anyhow::bail!("Antigravity native owner ambiguous across instances"),
+        Owner::None => return Ok(false),
     };
     let scan = scan_at(
-        &client,
-        port,
-        &endpoint.token,
-        endpoint.pid,
-        &summaries,
+        &owner.client,
+        owner.port,
+        &owner.endpoint.token,
+        owner.endpoint.pid,
+        &owner.summaries,
         Some(&delivery.thread_id),
     )
     .await?;
