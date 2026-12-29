@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::task::AbortHandle;
+use tokio::{task::AbortHandle, time::Instant};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +129,22 @@ pub(crate) fn format_payloads(machine: &str, events: &[Event]) -> Vec<CiNotifica
         .collect()
 }
 
+/// The selected machine has CI monitoring off, so its snapshots hold nothing to observe. A write
+/// sent from here may turn it on and ends the pause at once; anything else is noticed within a
+/// minute.
+#[derive(Clone, Copy)]
+struct Paused {
+    until: Instant,
+    revision: u64,
+    writes: u64,
+}
+
+impl Paused {
+    fn holds(&self, now: Instant, revision: u64, writes: u64) -> bool {
+        now < self.until && (self.revision, self.writes) == (revision, writes)
+    }
+}
+
 pub(crate) fn start(
     state: DesktopState,
     remote: RemoteConnections,
@@ -137,7 +153,8 @@ pub(crate) fn start(
 ) -> AbortHandle {
     tokio::spawn(async move {
         let mut observer = Observer::default();
-        let mut maintenance_at = tokio::time::Instant::now();
+        let mut paused: Option<Paused> = None;
+        let mut maintenance_at = Instant::now();
         let mut interval = tokio::time::interval(Duration::from_secs(
             agenthub_core::github_ci::ACTIVE_POLL_SECONDS as u64,
         ));
@@ -147,20 +164,25 @@ pub(crate) fn start(
             if host.is_closing() {
                 break;
             }
-            if tokio::time::Instant::now() >= maintenance_at {
+            if Instant::now() >= maintenance_at {
                 let _ = agenthub_core::read_tasks::spawn_blocking(|| {
                     agenthub_core::evict_idle_detail_caches(
                         agenthub_core::resource_limits::DETAIL_CACHE_IDLE_TTL,
                     );
                 })
                 .await;
-                maintenance_at = tokio::time::Instant::now() + Duration::from_secs(60);
+                maintenance_at = Instant::now() + Duration::from_secs(60);
             }
             // Parallel preview isolation suppresses duplicate CI push notifications.
             if isolated {
                 continue;
             }
             let source = remote.view();
+            let writes = remote.finished_writes();
+            if paused.is_some_and(|paused| paused.holds(Instant::now(), source.revision, writes)) {
+                continue;
+            }
+            paused = None;
             let config = state.config();
             let result = if source.target == MachineTarget::Remote {
                 Some(
@@ -202,6 +224,13 @@ pub(crate) fn start(
             };
             if remote.is_current(source.revision) {
                 if let Some(Ok(snapshot)) = result {
+                    if !snapshot.enabled {
+                        paused = Some(Paused {
+                            until: Instant::now() + Duration::from_secs(60),
+                            revision: source.revision,
+                            writes,
+                        });
+                    }
                     let machine = source
                         .active_machine_name
                         .as_deref()

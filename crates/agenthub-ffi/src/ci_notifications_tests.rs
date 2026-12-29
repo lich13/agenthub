@@ -379,3 +379,17 @@ fn observed_in_progress_run_finishing_after_unchanged_polls_still_notifies() {
     assert_eq!(events[0].run.id, 2);
     assert!(observer.observe(0, &state).is_empty());
 }
+
+#[test]
+fn a_machine_with_ci_off_is_asked_again_after_a_write_a_switch_or_a_minute() {
+    let now = Instant::now();
+    let paused = Paused {
+        until: now + Duration::from_secs(60),
+        revision: 3,
+        writes: 7,
+    };
+    assert!(paused.holds(now + Duration::from_secs(5), 3, 7));
+    assert!(!paused.holds(now + Duration::from_secs(5), 3, 8));
+    assert!(!paused.holds(now + Duration::from_secs(5), 4, 7));
+    assert!(!paused.holds(now + Duration::from_secs(60), 3, 7));
+}
