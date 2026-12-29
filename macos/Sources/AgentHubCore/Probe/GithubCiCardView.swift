@@ -136,6 +136,20 @@ struct GithubCiCardView: View {
         return "已选 \(configured.count) 个仓库（\(preview)）"
     }
 
+    static func summary(
+        runs: [GithubCiRun], login: String?, monitoring: Bool, busy: Bool, error: String?
+    ) -> StatusSummaryView.Content {
+        let failed = runs.filter { GithubCiDomain.runStatus($0).tone == .danger }.count
+        let hasError = error?.isEmpty == false
+        let account = login.map { "@\($0)" }
+            ?? (busy ? "读取账号中" : !monitoring && !hasError ? "待启用扫描" : "未登录")
+        return .init(
+            chip: hasError ? "异常" : failed > 0 ? "失败 \(failed)" : nil,
+            tone: .danger,
+            details: [account] + (runs.isEmpty ? [] : ["\(runs.count) 次运行"])
+        )
+    }
+
     @ViewBuilder
     private var ciTogglePair: some View {
         HStack(spacing: 8) {
@@ -202,34 +216,20 @@ struct GithubCiCardView: View {
             configured: configured,
             filterBots: draft?.githubCiFilterBots ?? true
         )
-        let failedCount = runs.reduce(into: 0) { count, run in
-            if GithubCiDomain.runStatus(run).tone == .danger { count += 1 }
-        }
         let selectorSummary = Self.formatRepoSelectorSummary(configured)
-
-        let accountText: String = if let login = snapshot?.account?.login {
-            "@\(login)"
-        } else if busy {
-            "读取账号中"
-        } else if !(draft?.notifyGithubCi ?? false) && errorMessage == nil && snapshot?.error == nil {
-            "待启用扫描"
-        } else {
-            "未登录"
-        }
 
         CollapsiblePanelCard(
             title: "GitHub CI",
             icon: .github,
             isExpanded: expandedBinding,
             summaryBadges: {
-                StatusChip(accountText, tone: snapshot?.account != nil ? .info : .neutral)
-                    .help(snapshot?.account?.login ?? accountText)
-                StatusChip("\(runs.count) 次运行", tone: .neutral)
-                if let err = errorMessage ?? snapshot?.error, !err.isEmpty {
-                    StatusChip("异常", tone: .danger)
-                } else if failedCount > 0 {
-                    StatusChip("失败 \(failedCount)", tone: .danger)
-                }
+                StatusSummaryView(Self.summary(
+                    runs: runs,
+                    login: snapshot?.account?.login,
+                    monitoring: draft?.notifyGithubCi ?? false,
+                    busy: busy,
+                    error: errorMessage ?? snapshot?.error
+                ))
             },
             headerTrailing: {
                 HStack(spacing: 6) {
@@ -439,11 +439,6 @@ struct GithubCiCardView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .top, spacing: 10) {
                 HStack(alignment: .top, spacing: 8) {
-                    Circle()
-                        .fill(statusDotColor(for: runState.tone))
-                        .frame(width: 8, height: 8)
-                        .padding(.top, 5)
-
                     if let url = URL(string: run.htmlUrl), !run.htmlUrl.isEmpty {
                         Button {
                             NSWorkspace.shared.open(url)
@@ -470,7 +465,9 @@ struct GithubCiCardView: View {
                     }
 
                     if run.isBot {
-                        StatusChip("Bot", tone: .neutral)
+                        Text("Bot")
+                            .font(DesignFonts.body(12))
+                            .foregroundStyle(palette.textMuted.color)
                     }
                 }
                 Spacer(minLength: 8)
@@ -521,15 +518,6 @@ struct GithubCiCardView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
-    }
-
-    private func statusDotColor(for tone: StatusChipTone) -> Color {
-        switch tone {
-        case .success: palette.okFg.color
-        case .danger: palette.errFg.color
-        case .warning: palette.warnFg.color
-        default: palette.textMuted.color
-        }
     }
 
     private func addQueryRepo(catalog: [GithubCiRepoOption], configured: [String]) {

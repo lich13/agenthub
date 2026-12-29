@@ -293,48 +293,41 @@ struct StatusChip: View {
     }
 }
 
-struct MetricCard: View {
-    @Environment(\.agentHubPalette) private var palette
-    let label: String
-    let value: String
-    var tone: StatusChipTone?
+/// Panel and row summaries carry at most one status chip; everything else is quiet text.
+struct StatusSummaryView: View {
+    struct Content: Equatable {
+        var chip: String?
+        var tone: StatusChipTone = .neutral
+        var details: [String] = []
 
-    init(label: String, value: String, tone: StatusChipTone? = nil) {
-        self.label = label
-        self.value = value
-        self.tone = tone
+        /// `counts` runs from most to least severe: the first non-zero entry becomes the chip and zeros disappear.
+        static func counts(_ counts: [(label: String, count: Int, tone: StatusChipTone)]) -> Content {
+            let present = counts.filter { $0.count > 0 }
+            guard let first = present.first else { return Content() }
+            return Content(
+                chip: "\(first.label) \(first.count)",
+                tone: first.tone,
+                details: present.dropFirst().map { "\($0.label) \($0.count)" }
+            )
+        }
     }
 
+    @Environment(\.agentHubPalette) private var palette
+    let content: Content
+
+    init(_ content: Content) { self.content = content }
+
     var body: some View {
-        let valueColor: RGBAColor = switch tone {
-        case .success: palette.okFg
-        case .warning: palette.warnFg
-        case .danger: palette.errFg
-        case .info: palette.accent
-        default: palette.textPrimary
+        if let chip = content.chip {
+            StatusChip(chip, tone: content.tone)
         }
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
+        if !content.details.isEmpty {
+            Text(content.details.joined(separator: " · "))
                 .font(DesignFonts.body(12))
                 .foregroundStyle(palette.textMuted.color)
                 .lineLimit(1)
-            Text(value)
-                .font(DesignFonts.body(14, weight: .semibold))
-                .foregroundStyle(valueColor.color)
-                .lineLimit(2)
-                .minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .truncationMode(.middle)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(palette.elevated.color)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(palette.borderStrong.color, lineWidth: 1)
-        )
     }
 }
 

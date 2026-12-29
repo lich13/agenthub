@@ -22,22 +22,27 @@ private struct PendingHookDialog: Equatable, Sendable {
     }
 }
 
-private enum HostIntegrationEntryKind: Equatable {
-    case codex(hookStatus: String?, actualCount: Int, staleCount: Int, path: String, unavailable: Bool)
-    case providerHook(provider: String, status: ClaudeHooksStatus?, path: String, error: String?)
-    case piExtension(installed: Bool, count: Int, path: String, error: String?)
-    case upgradeRequired
-    case dshDirect(path: String)
-}
+/// One row of the Hooks panel. Only `summary` may show a chip; path, notes and actions are the same for every host.
+private struct HostIntegrationEntry: Identifiable {
+    struct Actions {
+        let writeTitle: String
+        let removeTitle: String
+        var canWrite = true
+        let canRemove: Bool
+    }
 
-private struct HostIntegrationEntry: Identifiable, Equatable {
     let id: String
     let brand: AgentBrandId
     let name: String
-    let isReady: Bool
-    let hasError: Bool
-    let needsRepair: Bool
-    let kind: HostIntegrationEntryKind
+    let summary: StatusSummaryView.Content
+    var isReady = false
+    var hasError = false
+    var needsRepair = false
+    var needsUpgrade = false
+    var configPath: String?
+    var error: String?
+    var notes: [String] = []
+    var actions: Actions?
 }
 
 /// The job last started from this page. A new start drops the previous job first, so an earlier result
@@ -172,101 +177,139 @@ struct ProbeWorkspaceView: View {
     }
 
     private var visibleHostEntries: [HostIntegrationEntry] {
-        var items: [HostIntegrationEntry] = []
-
-        let codexHookStatus = status?.hookStatus
-        let codexManaged = (codexHookStatus == "managed")
-        let codexUnavailable = (codexHookStatus == nil && statusError != nil)
-        let codexStale = (codexHookStatus == "stale")
-        items.append(
-            HostIntegrationEntry(
-                id: "codex",
-                brand: .codex,
-                name: "Codex",
-                isReady: codexManaged,
-                hasError: codexUnavailable,
-                needsRepair: codexStale,
-                kind: .codex(
-                    hookStatus: codexHookStatus,
-                    actualCount: status?.actualCommands?.count ?? 0,
-                    staleCount: status?.staleCommandCount ?? 0,
-                    path: status?.codexHooksPath ?? "未返回路径",
-                    unavailable: codexUnavailable
-                )
-            )
-        )
+        var items = [codexHostEntry]
 
         let hooksAvailable = store.capabilities.providerHooksAvailable(target: store.target)
-        let hooksNeedUpgrade = store.capabilities.providerHooksNeedUpgrade(target: store.target)
-        if hooksAvailable || hooksNeedUpgrade {
+        if hooksAvailable || store.capabilities.providerHooksNeedUpgrade(target: store.target) {
             for p in ProviderHooksClient.visibleProviders(store.capabilities) {
                 guard hooksAvailable else {
-                    items.append(
-                        HostIntegrationEntry(
-                            id: p.id,
-                            brand: p.brand,
-                            name: p.name,
-                            isReady: false,
-                            hasError: false,
-                            needsRepair: false,
-                            kind: .upgradeRequired
-                        )
-                    )
+                    items.append(HostIntegrationEntry(
+                        id: p.id, brand: p.brand, name: p.name,
+                        summary: .init(chip: "远端服务待升级", tone: .warning), needsUpgrade: true
+                    ))
                     continue
                 }
                 let st = hookStatuses[p.id]
-                let err = hookErrors[p.id]
-                let path = st?.configPath ?? (err == nil ? "未返回路径" : "状态不可用")
-                items.append(
-                    HostIntegrationEntry(
-                        id: p.id,
-                        brand: p.brand,
-                        name: p.name,
-                        isReady: (st?.installed ?? false) && err == nil,
-                        hasError: err != nil,
-                        needsRepair: st?.attentionNotes.isEmpty == false,
-                        kind: .providerHook(provider: p.id, status: st, path: path, error: err)
+                items.append(managedHostEntry(
+                    id: p.id, brand: p.brand, name: p.name, unit: "条托管",
+                    actions: .init(
+                        writeTitle: st?.installed == true ? "重新写入 Hook" : "写入通知 Hook",
+                        removeTitle: "移除 Hook",
+                        canWrite: st?.installBlocked != true,
+                        canRemove: st?.canRemove ?? false
                     )
-                )
+                ))
             }
         }
 
         if store.capabilities.dshNotifications {
-            items.append(
-                HostIntegrationEntry(
-                    id: "dsh",
-                    brand: .dsh,
-                    name: "DeepSeek Harness",
-                    isReady: statusError == nil,
-                    hasError: false,
-                    needsRepair: false,
-                    kind: .dshDirect(path: status?.dshSessionsPath ?? "")
-                )
-            )
+            items.append(HostIntegrationEntry(
+                id: "dsh", brand: .dsh, name: "DeepSeek Harness",
+                summary: .init(chip: "原生直连", tone: .success),
+                isReady: statusError == nil,
+                configPath: status?.dshSessionsPath ?? ""
+            ))
         }
 
         if store.capabilities.piExtensionAvailable(target: store.target) {
             let st = hookStatuses[PiExtensionClient.hookKey]
-            let err = hookErrors[PiExtensionClient.hookKey]
             let installed = st?.installed ?? false
-            items.append(
-                HostIntegrationEntry(
-                    id: PiExtensionClient.hookKey,
-                    brand: .pi,
-                    name: "Pi",
-                    isReady: installed && err == nil,
-                    hasError: err != nil,
-                    needsRepair: false,
-                    kind: .piExtension(
-                        installed: installed,
-                        count: st?.managedCount ?? 0,
-                        path: st?.configPath ?? (err == nil ? "未返回路径" : "状态不可用"),
-                        error: err
-                    )
+            items.append(managedHostEntry(
+                id: PiExtensionClient.hookKey, brand: .pi, name: "Pi", unit: nil,
+                actions: .init(
+                    writeTitle: installed ? "重新安装扩展" : "安装通知扩展",
+                    removeTitle: "移除扩展",
+                    canRemove: installed || (st?.managedCount ?? 0) > 0
                 )
-            )
+            ))
         }
         return items
+    }
+
+    private var codexHostEntry: HostIntegrationEntry {
+        let hookStatus = status?.hookStatus
+        let managed = hookStatus == "managed"
+        let unavailable = hookStatus == nil && statusError != nil
+        let commandCount = status?.actualCommands?.count ?? 0
+        let details = commandCount > 0 ? ["\(commandCount) 条命令"] : []
+        let summary: StatusSummaryView.Content = if unavailable {
+            .init(chip: "状态未知", tone: .danger)
+        } else if status == nil {
+            .init(details: ["正在读取…"])
+        } else {
+            .init(chip: probeStateLabel(hookStatus), tone: managed ? .success : .warning, details: details)
+        }
+        let writeTitle = switch hookStatus {
+        case "stale", "missing": "修复 Hook"
+        case "managed": "重新写入 Hook"
+        default: "写入通知 Hook"
+        }
+        return HostIntegrationEntry(
+            id: "codex", brand: .codex, name: "Codex",
+            summary: summary,
+            isReady: managed,
+            hasError: unavailable,
+            needsRepair: hookStatus == "stale",
+            configPath: status?.codexHooksPath,
+            actions: .init(
+                writeTitle: writeTitle,
+                removeTitle: "移除 Hook",
+                canRemove: managed || commandCount > 0 || (status?.staleCommandCount ?? 0) > 0
+            )
+        )
+    }
+
+    /// An integration this app writes and removes itself: provider Hooks and the Pi extension.
+    private func managedHostEntry(
+        id: String, brand: AgentBrandId, name: String, unit: String?, actions: HostIntegrationEntry.Actions
+    ) -> HostIntegrationEntry {
+        let st = hookStatuses[id]
+        let error = hookErrors[id]
+        let installed = st?.installed ?? false
+        let notes = unit == nil ? [] : st?.attentionNotes ?? []
+        let summary: StatusSummaryView.Content = if error != nil {
+            .init(chip: "读取失败", tone: .danger)
+        } else if let st {
+            .init(
+                chip: (unit == nil ? nil : st.attentionLabel) ?? (installed ? "已安装" : "未安装"),
+                tone: installed && notes.isEmpty ? .success : .warning,
+                details: unit.flatMap { st.managedCount > 0 ? ["\(st.managedCount) \($0)"] : nil } ?? []
+            )
+        } else {
+            .init(details: ["正在读取…"])
+        }
+        return HostIntegrationEntry(
+            id: id, brand: brand, name: name,
+            summary: summary,
+            isReady: installed && error == nil,
+            hasError: error != nil,
+            needsRepair: !notes.isEmpty,
+            configPath: st?.configPath,
+            error: error,
+            notes: notes,
+            actions: actions
+        )
+    }
+
+    private var barkSummary: StatusSummaryView.Content {
+        guard let draft else {
+            return .init(chip: loadingStatus ? "读取中" : "不可用", tone: settingsError == nil ? .neutral : .danger)
+        }
+        let url = draft.barkServerUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = url.isEmpty ? [] : [URL(string: url)?.host ?? url]
+        guard draft.barkEnabled else { return .init(chip: "已停用", details: host) }
+        guard settingsSync.barkKeyState == .saved else {
+            let key = settingsSync.barkKeyState.badge
+            return .init(chip: key.label, tone: key.tone, details: host)
+        }
+        return .init(chip: "已启用", tone: .success, details: host)
+    }
+
+    private var eventsSummary: StatusSummaryView.Content {
+        if eventsError != nil { return .init(chip: "读取失败", tone: .danger) }
+        guard eventsLoaded, let latest = events.first else { return .init() }
+        let bark = ProbeFormatting.barkBadge(latest)
+        return .init(chip: bark.label, tone: bark.tone, details: ["\(events.count) 条"])
     }
 
     var body: some View {
@@ -429,13 +472,11 @@ struct ProbeWorkspaceView: View {
             Text("Probe")
                 .font(DesignFonts.body(22, weight: .semibold))
                 .foregroundStyle(palette.textPrimary.color)
-            if let incidentCount = status?.errorMonitorIncidentCount, incidentCount > 0 {
-                StatusChip("错误 \(incidentCount)", tone: .danger)
-            }
-            if let warnings = status?.discoveryWarnings, !warnings.isEmpty {
-                StatusChip("目录告警 \(warnings.count)", tone: .warning)
-                    .help(warnings.joined(separator: "；"))
-            }
+            StatusSummaryView(.counts([
+                ("错误", status?.errorMonitorIncidentCount ?? 0, .danger),
+                ("目录告警", status?.discoveryWarnings?.count ?? 0, .warning),
+            ]))
+            .help(status?.discoveryWarnings?.joined(separator: "；") ?? "")
             Spacer()
             Button {
                 Task { await refreshAll(force: true) }
@@ -664,30 +705,12 @@ struct ProbeWorkspaceView: View {
 
     @ViewBuilder
     private func barkPanelBody(draft: ProbeSettingsDraft?, isNarrow: Bool) -> some View {
-        let trimmedUrl = (draft?.barkServerUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let hostText: String? = {
-            guard !trimmedUrl.isEmpty else { return nil }
-            return URL(string: trimmedUrl)?.host ?? trimmedUrl
-        }()
-
         CollapsiblePanelCard(
             title: "Bark",
             icon: .cloud,
             isExpanded: sectionBinding(.bark),
             summaryBadges: {
-                if let d = draft {
-                    StatusChip(d.barkEnabled ? "已启用" : "已停用", tone: d.barkEnabled ? .success : .neutral)
-                    let keyBadge = settingsSync.barkKeyState.badge
-                    StatusChip(keyBadge.label, tone: keyBadge.tone)
-                    if let hostText, !hostText.isEmpty {
-                        StatusChip(hostText, tone: .neutral)
-                    }
-                } else {
-                    StatusChip(
-                        loadingStatus ? "读取中" : "不可用",
-                        tone: settingsError == nil ? .neutral : .danger
-                    )
-                }
+                StatusSummaryView(barkSummary)
             },
             headerTrailing: {
                 HStack(spacing: 6) {
@@ -782,29 +805,20 @@ struct ProbeWorkspaceView: View {
     @ViewBuilder
     private func hostMatrixSection(isNarrow: Bool) -> some View {
         let entries = visibleHostEntries
-        let readyCount = entries.filter(\.isReady).count
-        let anyError = entries.contains(where: \.hasError)
-        let anyRepair = entries.contains(where: \.needsRepair)
-        let summaryTone: StatusChipTone = if anyError {
-            .danger
-        } else if readyCount == entries.count {
-            .success
+        let ready = "已就绪 \(entries.filter(\.isReady).count)/\(entries.count)"
+        let summary: StatusSummaryView.Content = if entries.contains(where: \.hasError) {
+            .init(chip: "读取失败", tone: .danger, details: [ready])
+        } else if entries.contains(where: \.needsRepair) {
+            .init(chip: "需修复", tone: .warning, details: [ready])
         } else {
-            .warning
+            .init(details: [ready])
         }
 
         CollapsiblePanelCard(
             title: "Hooks 与宿主接入",
             icon: .gitFork,
             isExpanded: sectionBinding(.hosts),
-            summaryBadges: {
-                StatusChip("已就绪 \(readyCount)/\(entries.count)", tone: summaryTone)
-                if anyError {
-                    StatusChip("读取失败", tone: .danger)
-                } else if anyRepair {
-                    StatusChip("需修复", tone: .warning)
-                }
-            }
+            summaryBadges: { StatusSummaryView(summary) }
         ) {
             VStack(alignment: .leading, spacing: 10) {
                 VStack(spacing: 0) {
@@ -823,7 +837,7 @@ struct ProbeWorkspaceView: View {
                         .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
                 )
 
-                if entries.contains(where: { $0.kind == .upgradeRequired }) {
+                if entries.contains(where: \.needsUpgrade) {
                     providerHooksUpgradeNotice
                 }
             }
@@ -850,265 +864,17 @@ struct ProbeWorkspaceView: View {
 
     @ViewBuilder
     private func hostEntryRow(_ entry: HostIntegrationEntry, isNarrow: Bool) -> some View {
-        switch entry.kind {
-        case let .codex(hookStatus, actualCount, staleCount, path, unavailable):
-            let managed = (hookStatus == "managed")
-            let canRemove = managed || actualCount > 0 || staleCount > 0
-            let writeTitle = (hookStatus == "stale" || hookStatus == "missing")
-                ? "修复 Hook"
-                : (managed ? "重新写入 Hook" : "写入通知 Hook")
-            let writeBtn = Button(writeTitle) {
-                pendingHookDialog = PendingHookDialog(
-                    provider: "codex",
-                    name: "Codex",
-                    action: "install",
-                    path: status?.codexHooksPath ?? "",
-                    revision: store.revision
-                )
-            }
-            .buttonStyle(SecondaryButtonStyle())
-            .disabled(jobBusy)
-
-            let removeBtn = Button("移除 Hook") {
-                pendingHookDialog = PendingHookDialog(
-                    provider: "codex",
-                    name: "Codex",
-                    action: "remove",
-                    path: status?.codexHooksPath ?? "",
-                    revision: store.revision
-                )
-            }
-            .buttonStyle(SecondaryButtonStyle())
-            .disabled(jobBusy || !canRemove)
-
-            if isNarrow {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        AgentBrandIcon(entry.brand, size: 16)
-                        Text(entry.name)
-                            .font(DesignFonts.body(13, weight: .semibold))
-                            .foregroundStyle(palette.textPrimary.color)
-                        StatusChip(
-                            unavailable ? "状态未知" : probeStateLabel(hookStatus),
-                            tone: unavailable ? .danger : (managed ? .success : .warning)
-                        )
-                        StatusChip("\(actualCount) 条命令", tone: .neutral)
-                        Spacer(minLength: 8)
-                        Text(path)
-                            .font(DesignFonts.mono(11))
-                            .foregroundStyle(palette.textMuted.color)
-                            .lineLimit(1)
-                            .help(path)
-                    }
-                    FlowButtonRow(spacing: 8, lineSpacing: 8) {
-                        writeBtn
-                        removeBtn
-                    }
-                }
-                .padding(12)
-            } else {
-                HStack(spacing: 8) {
-                    AgentBrandIcon(entry.brand, size: 16)
-                    Text(entry.name)
-                        .font(DesignFonts.body(13, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary.color)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    StatusChip(
-                        unavailable ? "状态未知" : probeStateLabel(hookStatus),
-                        tone: unavailable ? .danger : (managed ? .success : .warning)
-                    )
-                    StatusChip("\(actualCount) 条命令", tone: .neutral)
-                    Text(path)
-                        .font(DesignFonts.mono(11))
-                        .foregroundStyle(palette.textMuted.color)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                        .help(path)
-                    HStack(spacing: 6) {
-                        writeBtn
-                        removeBtn
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-            }
-
-        case let .providerHook(provider, st, path, hookErr):
-            let installed = st?.installed ?? false
-            let count = st?.managedCount ?? 0
-            managedIntegrationRow(
-                entry,
-                provider: provider,
-                installed: installed,
-                stateChip: providerHookStateChip(st),
-                countChip: "\(count) 条托管",
-                canInstall: st?.installBlocked != true,
-                canRemove: st?.canRemove ?? false,
-                path: path,
-                hookErr: hookErr,
-                notes: st?.attentionNotes ?? [],
-                writeTitle: installed ? "重新写入 Hook" : "写入通知 Hook",
-                removeTitle: "移除 Hook",
-                isNarrow: isNarrow
-            )
-
-        case let .piExtension(installed, count, path, hookErr):
-            managedIntegrationRow(
-                entry,
-                provider: PiExtensionClient.hookKey,
-                installed: installed,
-                stateChip: nil,
-                countChip: nil,
-                canInstall: true,
-                canRemove: installed || count > 0,
-                path: path,
-                hookErr: hookErr,
-                notes: [],
-                writeTitle: installed ? "重新安装扩展" : "安装通知扩展",
-                removeTitle: "移除扩展",
-                isNarrow: isNarrow
-            )
-
-        case .upgradeRequired:
+        let loading = !entry.hasError && entry.summary.chip == nil
+        let path = entry.configPath ?? (entry.hasError ? "状态不可用" : loading || entry.needsUpgrade ? "" : "未返回路径")
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 AgentBrandIcon(entry.brand, size: 16)
                 Text(entry.name)
                     .font(DesignFonts.body(13, weight: .semibold))
                     .foregroundStyle(palette.textPrimary.color)
-                StatusChip("远端服务待升级", tone: .warning)
-                Spacer(minLength: 8)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-
-        case let .dshDirect(path):
-            HStack(spacing: 8) {
-                AgentBrandIcon(entry.brand, size: 16)
-                Text(entry.name)
-                    .font(DesignFonts.body(13, weight: .semibold))
-                    .foregroundStyle(palette.textPrimary.color)
-                StatusChip("原生直连", tone: .success)
-                StatusChip("无需写入", tone: .neutral)
-                Spacer(minLength: 8)
-                if !path.isEmpty {
-                    Text(path)
-                        .font(DesignFonts.mono(11))
-                        .foregroundStyle(palette.textMuted.color)
-                        .lineLimit(1)
-                        .help(path)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-        }
-    }
-
-    private func providerHookStateChip(_ st: ClaudeHooksStatus?) -> (text: String, tone: StatusChipTone)? {
-        guard let label = st?.attentionLabel else { return nil }
-        return (text: label, tone: .warning)
-    }
-
-    private func installedChip(_ installed: Bool) -> (text: String, tone: StatusChipTone) {
-        installed ? (text: "已安装", tone: .success) : (text: "未安装", tone: .warning)
-    }
-
-    /// Row for an integration this app writes and removes itself: provider Hooks and the Pi extension.
-    @ViewBuilder
-    private func managedIntegrationRow(
-        _ entry: HostIntegrationEntry,
-        provider: String,
-        installed: Bool,
-        stateChip: (text: String, tone: StatusChipTone)?,
-        countChip: String?,
-        canInstall: Bool,
-        canRemove: Bool,
-        path: String,
-        hookErr: String?,
-        notes: [String],
-        writeTitle: String,
-        removeTitle: String,
-        isNarrow: Bool
-    ) -> some View {
-        let writeBtn = Button(writeTitle) {
-            pendingHookDialog = PendingHookDialog(
-                provider: provider,
-                name: entry.name,
-                action: "install",
-                path: hookStatuses[provider]?.configPath ?? "",
-                revision: store.revision
-            )
-        }
-        .buttonStyle(SecondaryButtonStyle())
-        .disabled(hookBusy || !canInstall)
-
-        let removeBtn = Button(removeTitle) {
-            pendingHookDialog = PendingHookDialog(
-                provider: provider,
-                name: entry.name,
-                action: "remove",
-                path: hookStatuses[provider]?.configPath ?? "",
-                revision: store.revision
-            )
-        }
-        .buttonStyle(SecondaryButtonStyle())
-        .disabled(hookBusy || !canRemove)
-
-        let chip = stateChip ?? installedChip(installed)
-        if isNarrow || (hookErr?.isEmpty == false) || !notes.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    AgentBrandIcon(entry.brand, size: 16)
-                    Text(entry.name)
-                        .font(DesignFonts.body(13, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary.color)
-                    if hookErr != nil {
-                        StatusChip("读取失败", tone: .danger)
-                    } else {
-                        StatusChip(chip.text, tone: chip.tone)
-                    }
-                    if let countChip {
-                        StatusChip(countChip, tone: .neutral)
-                    }
-                    Spacer(minLength: 8)
-                    Text(path)
-                        .font(DesignFonts.mono(11))
-                        .foregroundStyle(palette.textMuted.color)
-                        .lineLimit(1)
-                        .help(path)
-                }
-                if let hookErr, !hookErr.isEmpty {
-                    Text(hookErr)
-                        .font(DesignFonts.body(12))
-                        .foregroundStyle(palette.errFg.color)
-                } else {
-                    ForEach(notes, id: \.self) { note in
-                        Text(note)
-                            .font(DesignFonts.body(12))
-                            .foregroundStyle(palette.warnFg.color)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                FlowButtonRow(spacing: 8, lineSpacing: 8) {
-                    writeBtn
-                    removeBtn
-                }
-            }
-            .padding(12)
-        } else {
-            HStack(spacing: 8) {
-                AgentBrandIcon(entry.brand, size: 16)
-                Text(entry.name)
-                    .font(DesignFonts.body(13, weight: .semibold))
-                    .foregroundStyle(palette.textPrimary.color)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                StatusChip(chip.text, tone: chip.tone)
-                if let countChip {
-                    StatusChip(countChip, tone: .neutral)
-                }
+                    .fixedSize()
+                StatusSummaryView(entry.summary)
+                    .layoutPriority(1)
                 Text(path)
                     .font(DesignFonts.mono(11))
                     .foregroundStyle(palette.textMuted.color)
@@ -1116,15 +882,55 @@ struct ProbeWorkspaceView: View {
                     .truncationMode(.middle)
                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     .help(path)
-                HStack(spacing: 6) {
-                    writeBtn
-                    removeBtn
+                if !isNarrow {
+                    hostEntryActions(entry)
                 }
-                .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .frame(minHeight: LayoutMetrics.formControlHeight)
+            if let error = entry.error, !error.isEmpty {
+                Text(error)
+                    .font(DesignFonts.body(12))
+                    .foregroundStyle(palette.errFg.color)
+            } else {
+                ForEach(entry.notes, id: \.self) { note in
+                    Text(note)
+                        .font(DesignFonts.body(12))
+                        .foregroundStyle(palette.warnFg.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if isNarrow {
+                hostEntryActions(entry)
+            }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+    }
+
+    @ViewBuilder
+    private func hostEntryActions(_ entry: HostIntegrationEntry) -> some View {
+        if let actions = entry.actions {
+            // Codex Hooks are written by a background job; the others by one confirmed call.
+            let busy = entry.id == "codex" ? jobBusy : hookBusy
+            HStack(spacing: 6) {
+                Button(actions.writeTitle) { openHookDialog(entry, action: "install") }
+                    .disabled(busy || !actions.canWrite)
+                Button(actions.removeTitle) { openHookDialog(entry, action: "remove") }
+                    .disabled(busy || !actions.canRemove)
+            }
+            .buttonStyle(SecondaryButtonStyle())
+            .fixedSize()
+        }
+    }
+
+    private func openHookDialog(_ entry: HostIntegrationEntry, action: String) {
+        pendingHookDialog = PendingHookDialog(
+            provider: entry.id,
+            name: entry.name,
+            action: action,
+            path: entry.configPath ?? "",
+            revision: store.revision
+        )
     }
 
     @ViewBuilder
@@ -1149,9 +955,11 @@ struct ProbeWorkspaceView: View {
             icon: .activity,
             isExpanded: sectionBinding(.live),
             summaryBadges: {
-                StatusChip("运行中 \(running.count)", tone: running.isEmpty ? .neutral : .info)
-                StatusChip("\(SessionStatusLabels.replyNeeded) \(replyNeeded.count)", tone: replyNeeded.isEmpty ? .neutral : .warning)
-                StatusChip("异常 \(recoverable.count)", tone: recoverable.isEmpty ? .neutral : .danger)
+                StatusSummaryView(.counts([
+                    ("异常", recoverable.count, .danger),
+                    (SessionStatusLabels.replyNeeded, replyNeeded.count, .warning),
+                    ("运行中", running.count, .info),
+                ]))
             }
         ) {
             VStack(alignment: .leading, spacing: 8) {
@@ -1198,15 +1006,7 @@ struct ProbeWorkspaceView: View {
             isExpanded: sectionBinding(.events),
             hasBody: hasEventsBody,
             summaryBadges: {
-                if eventsError != nil {
-                    StatusChip("读取失败", tone: .danger)
-                } else if eventsLoaded {
-                    StatusChip("\(events.count) 条", tone: .neutral)
-                    if let latest = events.first {
-                        let bark = ProbeFormatting.barkBadge(latest)
-                        StatusChip(bark.label, tone: bark.tone)
-                    }
-                }
+                StatusSummaryView(eventsSummary)
             }
         ) {
             if let eventsError, !eventsError.isEmpty {
@@ -1232,12 +1032,9 @@ struct ProbeWorkspaceView: View {
                                     .font(DesignFonts.body(13, weight: .semibold))
                                     .foregroundStyle(palette.textPrimary.color)
                                 Spacer(minLength: 8)
-                                FlowButtonRow(spacing: 6, lineSpacing: 4) {
-                                    StatusChip(bark.label, tone: bark.tone)
-                                    if let dedupe {
-                                        StatusChip(dedupe.label, tone: dedupe.tone)
-                                    }
-                                }
+                                StatusSummaryView(.init(
+                                    chip: bark.label, tone: bark.tone, details: dedupe.map { [$0.label] } ?? []
+                                ))
                             }
                             if let summary = ev.summary ?? ev.message, !summary.isEmpty {
                                 Text(summary)

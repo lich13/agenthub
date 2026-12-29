@@ -8,6 +8,7 @@ struct JobHistorySectionView: View {
 
     @State private var internalExpanded: Bool = false
     @State private var jobs: [JobRecord] = []
+    @State private var loaded = false
     @State private var errorMessage: String?
     @State private var expandedJobIds: Set<String> = []
     @State private var lastMachineScope: String = ""
@@ -30,20 +31,20 @@ struct JobHistorySectionView: View {
         expandedBinding.wrappedValue
     }
 
+    private var summary: StatusSummaryView.Content {
+        guard let latest = jobs.first else { return .init() }
+        let badge = JobRecordRowView.statusBadge(latest.status)
+        let needsAttention = latest.status == "running" || latest.status == "failed"
+        return .init(chip: needsAttention ? badge.label : nil, tone: badge.tone, details: ["\(jobs.count) 条"])
+    }
+
     var body: some View {
         CollapsiblePanelCard(
             title: title,
             icon: .terminalSquare,
             isExpanded: expandedBinding,
             summaryBadges: {
-                if !jobs.isEmpty {
-                    StatusChip("\(jobs.count)", tone: .neutral)
-                }
-                if let latest = jobs.first, latest.status == "running" {
-                    StatusChip("运行中", tone: .warning)
-                } else if let latest = jobs.first, latest.status == "failed" {
-                    StatusChip("失败", tone: .danger)
-                }
+                StatusSummaryView(summary)
             }
         ) {
             if let errorMessage, !errorMessage.isEmpty {
@@ -52,9 +53,11 @@ struct JobHistorySectionView: View {
                     .foregroundStyle(palette.errFg.color)
             }
             if jobs.isEmpty {
-                Text("暂无作业记录")
-                    .font(DesignFonts.body(12))
-                    .foregroundStyle(palette.textMuted.color)
+                if errorMessage == nil {
+                    Text(loaded ? "暂无作业记录" : "正在读取…")
+                        .font(DesignFonts.body(12))
+                        .foregroundStyle(palette.textMuted.color)
+                }
             } else {
                 VStack(spacing: 8) {
                     ForEach(jobs) { job in
@@ -108,6 +111,7 @@ struct JobHistorySectionView: View {
             )
             guard store.revision == rev else { return }
             jobs = rows
+            loaded = true
             errorMessage = nil
         } catch {
             guard store.revision == rev else { return }

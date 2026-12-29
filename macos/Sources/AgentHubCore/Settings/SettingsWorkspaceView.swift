@@ -387,29 +387,17 @@ struct UnifiedThreadCleanupSection: View {
 
     private var busy: Bool { scanning || executing }
 
-    private func lookupScopePlan(_ meta: (scope: String, agentTitle: String, scopeBadge: String, label: String, brand: AgentBrandId, workspace: WorkspaceId)) -> UnifiedCleanupScopePlan? {
-        plan?.scopes.first(where: { $0.scope == meta.scope })
+    private var activeSelectedScopes: Set<String> {
+        Set(plan?.eligibleScopes(for: selectedScopes).map(\.scope) ?? [])
     }
 
-    private var activeSelectedScopes: [String] {
-        guard let plan else { return [] }
-        return plan.scopes
-            .filter { selectedScopes.contains($0.scope) && $0.supported && $0.scanned && $0.deletableCount > 0 }
-            .map(\.scope)
-    }
-
-    private var selectedDeletableCount: Int {
-        guard let plan else { return 0 }
-        return plan.scopes
-            .filter { activeSelectedScopes.contains($0.scope) }
-            .reduce(0) { $0 + $1.deletableCount }
-    }
-
-    private var selectedEstimatedBytes: Int64 {
-        guard let plan else { return 0 }
-        return plan.scopes
-            .filter { activeSelectedScopes.contains($0.scope) }
-            .reduce(0) { $0 + $1.estimatedBytes }
+    private var stage: (label: String, tone: StatusChipTone) {
+        if executing { return ("执行中", .warning) }
+        if scanning { return ("扫描中", .warning) }
+        if armed { return ("等待确认", .danger) }
+        if hiddenScanStopped { return ("已停止", .neutral) }
+        guard plan != nil else { return ("待扫描", .neutral) }
+        return activeSelectedScopes.isEmpty ? ("无可清理", .success) : ("可清理", .warning)
     }
 
     var body: some View {
@@ -417,48 +405,26 @@ struct UnifiedThreadCleanupSection: View {
             title: "全平台线程清理",
             icon: .sparkles,
             headerAction: {
-                let stageText: String = executing ? "执行中" : scanning ? "扫描中" : armed ? "等待确认" : hiddenScanStopped ? "已停止" : (plan != nil ? (selectedDeletableCount > 0 ? "可清理" : "无可清理") : "待扫描")
-                let tone: StatusChipTone = executing || scanning ? .warning : armed ? .danger : (plan != nil ? (selectedDeletableCount > 0 ? .warning : .success) : .neutral)
-                StatusChip(stageText, tone: tone)
+                StatusChip(stage.label, tone: stage.tone)
             }
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                let metricCols = isNarrow ? [GridItem(.flexible()), GridItem(.flexible())] : [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())]
-                LazyVGrid(columns: metricCols, spacing: 10) {
-                    MetricCard(
-                        label: "可清理会话",
-                        value: plan.map { "\(selectedDeletableCount) / \($0.totalDeletable)" } ?? "待扫描预览",
-                        tone: selectedDeletableCount > 0 ? .warning : nil
-                    )
-                    MetricCard(
-                        label: "预计释放空间",
-                        value: plan != nil ? CleanupFormatting.formatBytes(selectedEstimatedBytes) : "待扫描预览"
-                    )
-                    MetricCard(
-                        label: "已选平台范围",
-                        value: plan.map { "\(activeSelectedScopes.count) / \($0.scopes.filter(\.supported).count)" } ?? "待扫描预览"
-                    )
+                if let plan, plan.scopes.contains(where: \.scanned) {
+                    Text(plan.selectionSummary(for: selectedScopes))
+                        .font(DesignFonts.body(13, weight: .medium))
+                        .foregroundStyle(palette.textSecondary.color)
                 }
 
                 let scopeCols = isNarrow ? [GridItem(.flexible())] : [GridItem(.flexible()), GridItem(.flexible())]
                 LazyVGrid(columns: scopeCols, spacing: 10) {
                     ForEach(Self.scopesMeta, id: \.scope) { meta in
-                        let sp = lookupScopePlan(meta)
-                        let resolvedKey: String = sp?.scope ?? meta.scope
+                        let sp = plan?.scopes.first(where: { $0.scope == meta.scope })
                         let scopePalette = DesignPalette.resolve(scheme: palette.scheme, workspace: meta.workspace)
-                        let deletableCount: Int = sp?.deletableCount ?? 0
-                        let planTotalBytes: Int64 = plan?.totalEstimatedBytes ?? 0
-                        let scopeEstBytes: Int64 = sp?.estimatedBytes ?? 0
-                        let isScanned: Bool = (sp?.scanned == true)
-                        let canSelect: Bool = (sp?.supported == true) && isScanned && (deletableCount > 0)
-                        let isSelected: Bool = activeSelectedScopes.contains(resolvedKey)
-                        let totalEst: Int64 = max(Int64(1), planTotalBytes)
-                        let rawRatio: CGFloat = CGFloat(scopeEstBytes) / CGFloat(totalEst)
-                        let clampedRatio: CGFloat = max(CGFloat(0.06), min(CGFloat(1.0), rawRatio))
-                        let ratioPct: CGFloat = (isScanned && deletableCount > 0 && planTotalBytes > 0) ? clampedRatio : 0
+                        let isSelected = activeSelectedScopes.contains(meta.scope)
+                        let summary = scopeSummary(meta.scope, scopePlan: sp)
 
                         VStack(alignment: .leading, spacing: 10) {
-                            HStack(alignment: .top, spacing: 10) {
+                            HStack(alignment: .center, spacing: 10) {
                                 AgentBrandIcon(meta.brand, size: 17)
                                     .frame(width: 24, height: 24)
                                     .background(RoundedRectangle(cornerRadius: 7).fill(scopePalette.accentSoft.color))
@@ -476,89 +442,67 @@ struct UnifiedThreadCleanupSection: View {
                                             .background(Capsule().fill(palette.surface.color))
                                             .overlay(Capsule().strokeBorder(palette.borderStrong.color, lineWidth: 1))
                                     }
-                                    Text(scopeSummary(meta.scope, scopePlan: sp))
-                                        .font(DesignFonts.body(11))
-                                        .foregroundStyle(((sp?.deletableCount ?? 0) > 0 ? palette.warnFg : palette.textMuted).color)
-                                        .lineLimit(2)
+                                    if let summary {
+                                        Text(summary)
+                                            .font(DesignFonts.body(11))
+                                            .foregroundStyle((sp?.canClean == true ? palette.warnFg : palette.textMuted).color)
+                                            .lineLimit(2)
+                                    }
                                 }
 
                                 Spacer(minLength: 4)
 
-                                // 17x17pt Checkbox
-                                Button {
-                                    confirmation = nil
-                                    if isSelected {
-                                        selectedScopes.remove(resolvedKey)
-                                    } else if canSelect {
-                                        selectedScopes.insert(resolvedKey)
+                                if let sp, !sp.candidates.isEmpty {
+                                    Button {
+                                        candidatePage = 0
+                                        expandedScope = (expandedScope == meta.scope) ? nil : meta.scope
+                                    } label: {
+                                        Text(expandedScope == meta.scope ? "收起" : "详情")
+                                            .font(DesignFonts.body(11, weight: .medium))
+                                            .foregroundStyle(palette.textSecondary.color)
+                                            .padding(.horizontal, 8)
+                                            .frame(height: 24)
+                                            .contentShape(Rectangle())
                                     }
-                                } label: {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                            .fill((isSelected ? scopePalette.accent : palette.elevated).color)
-                                            .frame(width: 17, height: 17)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                                    .strokeBorder((isSelected ? scopePalette.accent : palette.borderStrong).color, lineWidth: 1)
-                                            )
-                                        if isSelected {
-                                            LucideIcon(.check, size: 11)
-                                                .foregroundStyle(palette.buttonFg.color)
-                                        }
-                                    }
-                                    .frame(width: 24, height: 24)
-                                    .contentShape(Rectangle())
+                                    .buttonStyle(PlainHitButtonStyle())
+                                    .accessibilityLabel("\(meta.label)\(expandedScope == meta.scope ? "收起" : "详情")")
                                 }
-                                .buttonStyle(PlainHitButtonStyle())
-                                .disabled(!canSelect || busy)
-                                .accessibilityLabel("选择 \(meta.label)")
+
+                                if sp?.canClean == true {
+                                    Button {
+                                        confirmation = nil
+                                        if isSelected {
+                                            selectedScopes.remove(meta.scope)
+                                        } else {
+                                            selectedScopes.insert(meta.scope)
+                                        }
+                                    } label: {
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                .fill((isSelected ? scopePalette.accent : palette.elevated).color)
+                                                .frame(width: 17, height: 17)
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                        .strokeBorder((isSelected ? scopePalette.accent : palette.borderStrong).color, lineWidth: 1)
+                                                )
+                                            if isSelected {
+                                                LucideIcon(.check, size: 11)
+                                                    .foregroundStyle(palette.buttonFg.color)
+                                            }
+                                        }
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(PlainHitButtonStyle())
+                                    .disabled(busy)
+                                    .accessibilityLabel("选择 \(meta.label)")
+                                }
                             }
 
-                            // 5pt scope usage ratio bar
                             if let sp, sp.scanned, !sp.issues.isEmpty {
                                 Text(sp.issues.joined(separator: "\n"))
                                     .font(DesignFonts.body(11))
                                     .foregroundStyle(palette.warnFg.color)
-                            }
-                            if ratioPct > 0 {
-                                GeometryReader { barGeo in
-                                    ZStack(alignment: .leading) {
-                                        Capsule()
-                                            .fill(palette.hover.color)
-                                            .frame(height: 5)
-                                        Capsule()
-                                            .fill(scopePalette.accent.color)
-                                            .frame(width: max(8, barGeo.size.width * ratioPct), height: 5)
-                                    }
-                                }
-                                .frame(height: 5)
-                            }
-
-                            if let sp, !sp.candidates.isEmpty {
-                                HStack {
-                                    Text("共 \(sp.candidates.count) 条候选")
-                                        .font(DesignFonts.body(11))
-                                        .foregroundStyle(palette.textMuted.color)
-                                    Spacer()
-                                    Button {
-                                        candidatePage = 0
-                                        expandedScope = (expandedScope == resolvedKey) ? nil : resolvedKey
-                                    } label: {
-                                        Text(expandedScope == resolvedKey ? "收起" : "详情")
-                                            .font(DesignFonts.body(11, weight: .medium))
-                                            .foregroundStyle(palette.textSecondary.color)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(Capsule().fill(palette.surface.color))
-                                            .overlay(Capsule().strokeBorder(palette.borderStrong.color, lineWidth: 1))
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(PlainHitButtonStyle())
-                                }
-                                .padding(.top, 4)
-                                .overlay(alignment: .top) {
-                                    Rectangle().fill(palette.borderSubtle.color).frame(height: 1)
-                                }
                             }
                         }
                         .padding(.horizontal, 14)
@@ -668,7 +612,7 @@ struct UnifiedThreadCleanupSection: View {
                             confirmation = (store.revision, request)
                         }
                         .buttonStyle(DangerButtonStyle(soft: true))
-                        .disabled(busy || selectedDeletableCount == 0)
+                        .disabled(busy || activeSelectedScopes.isEmpty)
                     } else {
                         Button("确认清理所选") {
                             Task { await executeCleanup() }
@@ -706,10 +650,8 @@ struct UnifiedThreadCleanupSection: View {
         }
     }
 
-    private func scopeSummary(_ scope: String, scopePlan: UnifiedCleanupScopePlan?) -> String {
-        guard let sp = scopePlan else {
-            return plan == nil ? "点击下方全平台扫描预览" : "未扫描"
-        }
+    private func scopeSummary(_ scope: String, scopePlan: UnifiedCleanupScopePlan?) -> String? {
+        guard let sp = scopePlan else { return plan == nil ? nil : "未扫描" }
         if !sp.supported { return sp.unavailableReason ?? "当前环境不支持" }
         if !sp.scanned {
             if scope == "codex_hidden" {
@@ -723,9 +665,11 @@ struct UnifiedThreadCleanupSection: View {
             }
             return sp.issues.first ?? "未深度扫描"
         }
+        let blocked = sp.candidates.count - sp.deletableCount
+        let blockedText = blocked > 0 ? " · \(blocked) 项不可清理" : ""
         return sp.deletableCount > 0
-            ? "\(sp.deletableCount) 项可清理 · \(CleanupFormatting.formatBytes(sp.estimatedBytes))"
-            : "无可清理项"
+            ? "\(sp.deletableCount) 项可清理 · \(CleanupFormatting.formatBytes(sp.estimatedBytes))\(blockedText)"
+            : "无可清理项\(blockedText)"
     }
 
     private func paginate<T>(_ items: [T], page: Int) -> ArraySlice<T> {
@@ -772,7 +716,7 @@ struct UnifiedThreadCleanupSection: View {
                         unified.replaceHidden(hidden)
                     }
                     plan = unified
-                    selectedScopes = Set(unified.scopes.filter { $0.supported && $0.scanned && $0.deletableCount > 0 }.map(\.scope))
+                    selectedScopes = Set(unified.scopes.filter(\.canClean).map(\.scope))
                     expandedScope = expandedScope ?? unified.scopes.first(where: { !$0.candidates.isEmpty })?.scope
                 }
             }
@@ -837,7 +781,7 @@ struct UnifiedThreadCleanupSection: View {
             )
             result = outcome
             plan?.apply(outcome)
-            selectedScopes = Set(activeSelectedScopes)
+            selectedScopes = activeSelectedScopes
             expandedScope = plan?.scopes.first(where: { !$0.candidates.isEmpty })?.scope
             resultPage = 0
             candidatePage = 0

@@ -862,6 +862,31 @@ final class ProbeAndSettingsConsoleTests: XCTestCase {
     }
 
     @MainActor
+    func testStatusSummariesShowOneChipAndHideZeroCounts() {
+        let live = StatusSummaryView.Content.counts([
+            ("异常", 0, .danger), (SessionStatusLabels.replyNeeded, 2, .warning), ("运行中", 5, .info),
+        ])
+        XCTAssertEqual(live, .init(chip: "待回复 2", tone: .warning, details: ["运行中 5"]))
+        XCTAssertEqual(StatusSummaryView.Content.counts([("异常", 0, .danger), ("运行中", 0, .info)]), .init())
+
+        let idle = GithubCiCardView.summary(runs: [], login: "fixture", monitoring: true, busy: false, error: nil)
+        XCTAssertNil(idle.chip)
+        XCTAssertEqual(idle.details, ["@fixture"])
+        let signedOut = GithubCiCardView.summary(runs: [], login: nil, monitoring: false, busy: false, error: "gh missing")
+        XCTAssertEqual(signedOut, .init(chip: "异常", tone: .danger, details: ["未登录"]))
+        let waiting = GithubCiCardView.summary(runs: [], login: nil, monitoring: false, busy: false, error: nil)
+        XCTAssertEqual(waiting.details, ["待启用扫描"])
+        let failed = GithubCiRun(
+            id: 1, repositoryId: 1, repositoryName: "example/repo", status: "completed", conclusion: "failure",
+            htmlUrl: "https://example.invalid/1", updatedAt: "2026-01-01T00:00:00Z"
+        )
+        XCTAssertEqual(
+            GithubCiCardView.summary(runs: [failed], login: "fixture", monitoring: true, busy: false, error: nil),
+            .init(chip: "失败 1", tone: .danger, details: ["@fixture", "1 次运行"])
+        )
+    }
+
+    @MainActor
     func testJobStatusBadgesAreLocalized() {
         XCTAssertEqual(
             ["running", "succeeded", "failed", "unexpected"].map { JobRecordRowView.statusBadge($0).label },
