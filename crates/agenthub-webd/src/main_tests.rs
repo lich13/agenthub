@@ -3120,3 +3120,96 @@ fn temp_test_dir(prefix: &str) -> PathBuf {
         .as_nanos();
     std::env::temp_dir().join(format!("{prefix}-{unique}"))
 }
+
+#[tokio::test]
+async fn passive_scan_pushes_each_interruption_once_across_ttl_restart_and_retention() {
+    let dir = temp_test_dir("agenthub-thread-scan-recoverable");
+    let codex_home = dir.join(".codex");
+    fs::create_dir_all(codex_home.join("sessions")).unwrap();
+    // A managed home lets the scan notice that the owning process is gone.
+    fs::write(codex_home.join("version.json"), "{}").unwrap();
+    fs::write(codex_home.join("session_index.jsonl"), b"").unwrap();
+    let rollout = codex_home.join("sessions").join("rollout-killed.jsonl");
+    let mut events = vec![json!({"type":"session_meta","payload":{"id":"thread-killed"}})];
+    let mut interrupt = |turn: &str, time: &str, text: &str| {
+        events.push(json!({"type":"event_msg","payload":{"type":"task_started","turn_id":turn}}));
+        events.push(json!({"type":"response_item","timestamp":time,"payload":{"type":"message","role":"assistant","content":[{"text":text}]}}));
+        let lines: String = events.iter().map(|event| format!("{event}\n")).collect();
+        fs::write(&rollout, lines).unwrap();
+        // Even beside an unrelated Codex process, a turn silent for this long is dead.
+        fs::File::options()
+            .write(true)
+            .open(&rollout)
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(7 * 3600))
+            .unwrap();
+    };
+    interrupt("turn-a", "2026-01-01T00:00:00Z", "正在处理。");
+    let conn = Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+    conn.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, source TEXT, thread_source TEXT, updated_at INTEGER, archived_at INTEGER, rollout_path TEXT);").unwrap();
+    conn.execute(
+        "INSERT INTO threads(id, title, source, thread_source, updated_at, rollout_path) VALUES('thread-killed', '中断线程', 'vscode', 'user', ?1, ?2)",
+        params![jiff::Timestamp::now().as_millisecond(), rollout.to_string_lossy()],
+    )
+    .unwrap();
+    let server = TestHttpServer::start_n(
+        6,
+        "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"code\":200}",
+    );
+    let mut config = test_config(codex_home);
+    config.probe.enabled = true;
+    config.probe.notifications.enabled = true;
+    config.probe.notifications.notify_codex = true;
+    config.probe.notifications.notify_recoverable = true;
+    config.probe.notifications.server_url = server.url();
+    let open = || {
+        PanelDb::open_with_secret_box(
+            dir.join("panel.sqlite"),
+            agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+        )
+        .unwrap()
+    };
+    open()
+        .set_secret_setting_bytes("probe_bark_device_key", b"fixture-device-key")
+        .unwrap();
+    let panel = Connection::open(dir.join("panel.sqlite")).unwrap();
+    let mut counts = Vec::new();
+    for step in [
+        "first scan",
+        "next scan",
+        "after the claim expired",
+        "after retention",
+        "interrupted again",
+        "scan after that",
+    ] {
+        match step {
+            "after the claim expired" => {
+                panel
+                    .execute("UPDATE probe_dedupe SET expires_at=0", [])
+                    .unwrap();
+            }
+            "after retention" => {
+                panel.execute_batch("UPDATE probe_dedupe SET expires_at=0; UPDATE probe_events SET created_at=1; UPDATE probe_notification_deliveries SET updated_ms=1; UPDATE settings SET updated_at=1 WHERE key LIKE 'probe_passive_sent_marker:%';").unwrap();
+                open().maintain_probe_events(30, 1000).unwrap();
+            }
+            "interrupted again" => interrupt("turn-b", "2026-01-02T00:00:00Z", "继续处理。"),
+            _ => {}
+        }
+        // Every scan reopens the database, as a restarted service does.
+        let state = passive_test_state(config.clone(), open(), &dir);
+        let recorded = run_probe_thread_scan_if_due(state).await.unwrap();
+        counts.push((step, recorded, server.request.try_iter().count()));
+    }
+    assert_eq!(
+        counts,
+        [
+            ("first scan", 1, 1),
+            ("next scan", 0, 0),
+            ("after the claim expired", 0, 0),
+            ("after retention", 0, 0),
+            ("interrupted again", 1, 1),
+            ("scan after that", 0, 0),
+        ]
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}

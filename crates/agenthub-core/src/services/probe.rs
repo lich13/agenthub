@@ -751,6 +751,18 @@ fn event_action_keys(
 pub fn probe_passive_unresolved_action_marker_key(
     event: &probe_core::ProbeBuiltEvent,
 ) -> Option<String> {
+    // An interrupted thread keeps that state until its next turn, which can outlive both the
+    // claim and the delivery record. Its last message tells one interruption from the next.
+    if event.kind == "recoverable" && event.payload["scan_source"] == "passive-scan" {
+        return Some(format!(
+            "probe_passive_sent_marker:recoverable:{}:{}:{}",
+            dedupe_component(event.thread_id.as_deref()?),
+            event.payload["notification_source_ms"]
+                .as_i64()
+                .unwrap_or(0),
+            event.payload["body_sha256"].as_str()?.get(..16)?,
+        ));
+    }
     if event.kind != "reply-needed" {
         return None;
     }
