@@ -17,7 +17,7 @@ final class ReaderContentRegressionTests: XCTestCase {
     }
 
     private func descendants<T: NSView>(of view: NSView, as type: T.Type) -> [T] {
-        view.subviews.flatMap { ($0 as? T).map { [$0] } ?? [] + descendants(of: $0, as: type) }
+        view.subviews.flatMap { [$0 as? T].compactMap { $0 } + descendants(of: $0, as: type) }
     }
 
     private func configuredCell(
@@ -112,6 +112,94 @@ final class ReaderContentRegressionTests: XCTestCase {
                 pngPath: pngDir.map { "\($0)/nested-markdown-\(scheme.rawValue).png" }
             )
         }
+    }
+
+    // MARK: - Timeline rail
+
+    private struct RailHost: View {
+        final class Model: ObservableObject {
+            @Published var entries: [TimelineEntry]
+            @Published var activeId: String?
+            init(_ entries: [TimelineEntry]) { self.entries = entries }
+        }
+
+        @ObservedObject var model: Model
+
+        var body: some View {
+            TimelineRailView(entries: model.entries, activeId: model.activeId, availableWidth: 800, onSelectEntry: { _ in })
+        }
+    }
+
+    func testTimelineRailKeepsTicksMountedWhileScrollingLongSessions() throws {
+        func entries(_ range: Range<Int>) -> [TimelineEntry] {
+            range.map { TimelineEntry(id: "t-\($0)", title: "Prompt \($0)", preview: nil) }
+        }
+        let model = RailHost.Model(entries(0 ..< 400))
+        let window = UnconstrainedOffscreenWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 34, height: 480), styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        let host = NSHostingView(rootView: RailHost(model: model))
+        window.contentView = host
+        defer { window.contentView = nil }
+
+        func settle() {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            host.layoutSubtreeIfNeeded()
+        }
+        func ticks(visibleOnly: Bool) -> [String] {
+            descendants(of: host, as: NSView.self).filter { view in
+                view.accessibilityLabel()?.hasPrefix("时间线：") == true && (!visibleOnly || !view.visibleRect.isEmpty)
+            }.compactMap { $0.accessibilityLabel() }
+        }
+        settle()
+        let scroll = try XCTUnwrap(descendants(of: host, as: NSScrollView.self).first)
+        func scrollTo(_ y: CGFloat) {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            settle()
+        }
+
+        for tick in [150, 260, 390, 40] {
+            scrollTo(min(CGFloat(tick) * 12, CGFloat(model.entries.count) * 12 - scroll.contentView.bounds.height))
+            XCTAssertTrue(ticks(visibleOnly: true).contains("时间线：Prompt \(tick)"), "Tick \(tick) must be mounted when scrolled to")
+            XCTAssertLessThanOrEqual(ticks(visibleOnly: false).count, 100, "Mounted markers stay bounded")
+        }
+
+        // Keyboard jumps reach entries outside the mounted window and keep focus on a visible tick.
+        func press(_ keyCode: UInt16) throws {
+            let focused = try XCTUnwrap(window.firstResponder as? NSView)
+            focused.keyDown(with: try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: keyCode
+            )))
+            settle()
+        }
+        window.makeFirstResponder(try XCTUnwrap(descendants(of: host, as: NSView.self).first {
+            $0.accessibilityLabel() == "时间线：Prompt 40"
+        }))
+        settle()
+        for (keyCode, expected) in [(UInt16(119), 399), (126, 398), (115, 0), (125, 1)] {
+            try press(keyCode)
+            XCTAssertEqual((window.firstResponder as? NSView)?.accessibilityLabel(), "时间线：Prompt \(expected)")
+            XCTAssertTrue(ticks(visibleOnly: true).contains("时间线：Prompt \(expected)"))
+        }
+        window.makeFirstResponder(nil)
+        settle()
+        model.activeId = "t-300"
+        settle()
+        XCTAssertTrue(ticks(visibleOnly: true).contains("时间线：Prompt 300"), "The rail follows the active prompt")
+
+        // A refresh that appends a prompt must not blank the scrolled position.
+        scrollTo(200 * 12)
+        model.entries = entries(0 ..< 401)
+        settle()
+        XCTAssertTrue(ticks(visibleOnly: true).contains("时间线：Prompt 210"))
+
+        // Switching to a shorter session clamps the scroll offset and the window together.
+        model.entries = entries(0 ..< 60)
+        settle()
+        XCTAssertFalse(ticks(visibleOnly: true).isEmpty)
     }
 
     private func stage(_ view: NSView, scheme: ColorSchemeKind) -> NSView {
