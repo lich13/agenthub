@@ -263,15 +263,24 @@ fn registry(paths: &DshPaths) -> Result<Option<Registry>> {
     }))
 }
 
-fn header(path: &Path, compressed: bool, id: &str) -> Result<Option<String>> {
-    let file = regular_file(path)?;
-    let reader: Box<dyn Read> = if compressed {
+/// Reads a log through all of its frames when it is compressed.
+fn log_reader(file: File, compressed: bool) -> Result<Box<dyn Read>> {
+    Ok(if compressed {
         Box::new(zstd::stream::read::Decoder::new(file)?)
     } else {
         Box::new(file)
-    };
+    })
+}
+
+fn first_line(path: &Path, compressed: bool) -> Result<Vec<u8>> {
+    let reader = log_reader(regular_file(path)?, compressed)?;
     let mut line = Vec::new();
     BufReader::new(reader.take(HEADER_LIMIT + 1)).read_until(b'\n', &mut line)?;
+    Ok(line)
+}
+
+fn header(path: &Path, compressed: bool, id: &str) -> Result<Option<String>> {
+    let line = first_line(path, compressed)?;
     ensure!(
         line.len() as u64 <= HEADER_LIMIT && line.ends_with(b"\n"),
         "DSH 会话头不完整或过大"

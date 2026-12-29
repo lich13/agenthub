@@ -7,15 +7,16 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use super::{
-    directory, ensure_no_running_dsh_process, file_stamp, leaf_first, once_a_second, read_bounded,
-    registry, regular_file, remove_cache, remove_references, remove_session, save_registry,
-    standard_layout, valid_id, DshPaths, BATCH_TTL, HEADER_LIMIT, RESUME_PINS,
+    directory, ensure_no_running_dsh_process, file_stamp, first_line, leaf_first, log_reader,
+    once_a_second, read_bounded, registry, regular_file, remove_cache, remove_references,
+    remove_session, save_registry, standard_layout, valid_id, DshPaths, BATCH_TTL, HEADER_LIMIT,
+    RESUME_PINS,
 };
 use crate::{
     provider_sessions::{
@@ -144,14 +145,7 @@ fn pick_generation(session_dir: &Path) -> Result<Option<(u32, bool, PathBuf)>> {
 }
 
 fn read_header_json(path: &Path, compressed: bool, expected_id: &str) -> Result<Value> {
-    let file = regular_file(path)?;
-    let reader: Box<dyn Read> = if compressed {
-        Box::new(zstd::stream::read::Decoder::new(file)?)
-    } else {
-        Box::new(file)
-    };
-    let mut line = Vec::new();
-    BufReader::new(reader.take(HEADER_LIMIT + 1)).read_until(b'\n', &mut line)?;
+    let line = first_line(path, compressed)?;
     ensure!(
         !line.is_empty() && line.len() as u64 <= HEADER_LIMIT,
         "DSH 会话头不完整或过大"
@@ -229,154 +223,46 @@ fn decode_log_lines_checked(
     for_append: bool,
     mut on_line: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<bool> {
-    let mut file = regular_file(path)?;
+    let file = regular_file(path)?;
     ensure!(
         file.metadata()?.len() <= LOG_FILE_LIMIT,
         "DSH 会话日志超出读取上限"
     );
-
+    let mut reader = BufReader::with_capacity(
+        64 * 1024,
+        log_reader(file, compressed)?.take(LOG_FILE_LIMIT + 1),
+    );
+    let mut line = Vec::new();
+    let mut total = 0;
     let mut needs_newline = false;
-    let mut line_buf = Vec::new();
-    let mut emit_record = |raw: &[u8], ended_with_nl: bool| -> Result<()> {
-        needs_newline = !ended_with_nl;
-        if !raw.iter().all(u8::is_ascii_whitespace) {
+    loop {
+        line.clear();
+        let frame_open = match reader.read_until(b'\n', &mut line) {
+            Ok(_) => false,
+            Err(error) if compressed && error.kind() == ErrorKind::UnexpectedEof => {
+                ensure!(!for_append, "DSH Zstandard 尾帧不完整，已拒绝改名");
+                true
+            }
+            Err(error) if compressed && error.kind() == ErrorKind::Other => {
+                bail!("DSH Zstandard 帧损坏")
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if line.is_empty() {
+            break;
+        }
+        total += line.len() as u64;
+        ensure!(total <= LOG_FILE_LIMIT, "DSH 会话日志超出读取上限");
+        needs_newline = !line.ends_with(b"\n");
+        if !line.iter().all(u8::is_ascii_whitespace) {
             if for_append {
-                serde_json::from_slice::<serde::de::IgnoredAny>(raw)
+                serde_json::from_slice::<serde::de::IgnoredAny>(&line)
                     .context("DSH 会话日志记录损坏，已拒绝改名")?;
             }
-            on_line(raw)?;
+            on_line(&line)?;
         }
-        Ok(())
-    };
-    if compressed {
-        let mut dctx =
-            zstd::zstd_safe::DCtx::try_create().context("初始化 DSH Zstandard 解码器失败")?;
-        let mut in_chunk = vec![0u8; zstd::zstd_safe::DCtx::in_size().max(64 * 1024)];
-        let mut out_chunk = vec![0u8; zstd::zstd_safe::DCtx::out_size().max(64 * 1024)];
-        let mut in_pos = 0usize;
-        let mut in_len = 0usize;
-        let mut total_comp_read = 0u64;
-        let mut decoded_total = 0u64;
-        let mut reached_eof = false;
-        let magic = [0x28, 0xb5, 0x2f, 0xfd];
-
-        loop {
-            // Ensure up to 4 bytes are available at the start of each concatenated frame.
-            while !reached_eof && (in_len - in_pos) < 4 {
-                if in_pos > 0 {
-                    in_chunk.copy_within(in_pos..in_len, 0);
-                    in_len -= in_pos;
-                    in_pos = 0;
-                }
-                let n = file.read(&mut in_chunk[in_len..])?;
-                if n == 0 {
-                    reached_eof = true;
-                    break;
-                }
-                total_comp_read = total_comp_read.saturating_add(n as u64);
-                ensure!(
-                    total_comp_read <= LOG_FILE_LIMIT,
-                    "DSH 会话日志超出读取上限"
-                );
-                in_len += n;
-            }
-            let avail = in_len - in_pos;
-            if avail == 0 {
-                break;
-            }
-            let prefix = &in_chunk[in_pos..in_pos + avail.min(4)];
-            ensure!(prefix == &magic[..prefix.len()], "DSH Zstandard 帧损坏");
-            if avail < 4 {
-                ensure!(!for_append, "DSH Zstandard 尾帧不完整，已拒绝改名");
-                break;
-            }
-
-            let mut saved_line_len = line_buf.len();
-            loop {
-                let (hint, consumed_in, produced_out) = {
-                    let mut in_buf = zstd::zstd_safe::InBuffer::around(&in_chunk[in_pos..in_len]);
-                    let mut out_buf = zstd::zstd_safe::OutBuffer::around(out_chunk.as_mut_slice());
-                    let hint = dctx
-                        .decompress_stream(&mut out_buf, &mut in_buf)
-                        .map_err(|_| anyhow::anyhow!("DSH Zstandard 帧损坏"))?;
-                    (hint, in_buf.pos(), out_buf.pos())
-                };
-                in_pos += consumed_in;
-                if produced_out > 0 {
-                    decoded_total = decoded_total.saturating_add(produced_out as u64);
-                    ensure!(
-                        decoded_total <= LOG_FILE_LIMIT,
-                        "DSH 解压后会话日志超出读取上限"
-                    );
-                    let mut slice = &out_chunk[..produced_out];
-                    while let Some(nl) = slice.iter().position(|&b| b == b'\n') {
-                        saved_line_len = 0;
-                        if line_buf.is_empty() {
-                            emit_record(&slice[..nl], true)?;
-                        } else {
-                            line_buf.extend_from_slice(&slice[..nl]);
-                            emit_record(&line_buf, true)?;
-                            line_buf.clear();
-                        }
-                        slice = &slice[nl + 1..];
-                    }
-                    if !slice.is_empty() {
-                        line_buf.extend_from_slice(slice);
-                    }
-                }
-                if hint == 0 {
-                    break;
-                }
-                if in_pos < in_len || produced_out == out_chunk.len() {
-                    ensure!(consumed_in > 0 || produced_out > 0, "DSH Zstandard 帧损坏");
-                    continue;
-                }
-                if reached_eof {
-                    ensure!(!for_append, "DSH Zstandard 尾帧不完整，已拒绝改名");
-                    line_buf.truncate(saved_line_len);
-                    break;
-                }
-                let n = file.read(&mut in_chunk)?;
-                if n == 0 {
-                    reached_eof = true;
-                    ensure!(!for_append, "DSH Zstandard 尾帧不完整，已拒绝改名");
-                    line_buf.truncate(saved_line_len);
-                    break;
-                }
-                total_comp_read = total_comp_read.saturating_add(n as u64);
-                ensure!(
-                    total_comp_read <= LOG_FILE_LIMIT,
-                    "DSH 会话日志超出读取上限"
-                );
-                in_pos = 0;
-                in_len = n;
-            }
-            if reached_eof && in_pos == in_len {
-                break;
-            }
-        }
-        if !line_buf.is_empty() {
-            emit_record(&line_buf, false)?;
-            line_buf.clear();
-        }
-    } else {
-        let mut reader = BufReader::with_capacity(64 * 1024, file.take(LOG_FILE_LIMIT + 1));
-        let mut total_read = 0u64;
-        loop {
-            line_buf.clear();
-            let n = reader.read_until(b'\n', &mut line_buf)?;
-            if n == 0 {
-                break;
-            }
-            total_read = total_read.saturating_add(n as u64);
-            ensure!(total_read <= LOG_FILE_LIMIT, "DSH 会话日志超出读取上限");
-            let ended_with_nl = line_buf.last() == Some(&b'\n');
-            let raw = if ended_with_nl {
-                &line_buf[..line_buf.len() - 1]
-            } else {
-                &line_buf[..]
-            };
-            emit_record(raw, ended_with_nl)?;
+        if frame_open {
+            break;
         }
     }
     Ok(needs_newline)
