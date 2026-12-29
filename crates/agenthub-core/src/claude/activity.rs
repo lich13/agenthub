@@ -112,6 +112,20 @@ pub(super) fn test_owner(id: Option<&str>, cwd: &Path) {
 }
 #[cfg(test)]
 pub(super) fn test_owner_with_status(id: Option<&str>, cwd: &Path, status: Option<&str>) {
+    test_owner_reporting(id, cwd, status, None);
+}
+/// A machine without any Claude process, whatever runs the tests.
+#[cfg(test)]
+pub(super) fn test_no_process() {
+    TEST_SNAPSHOT.with(|slot| *slot.borrow_mut() = Some(Snapshot::new(Some(vec![]), vec![])));
+}
+#[cfg(test)]
+pub(super) fn test_owner_reporting(
+    id: Option<&str>,
+    cwd: &Path,
+    status: Option<&str>,
+    status_updated_at: Option<i64>,
+) {
     let date = "Tue Oct 20 08:00:00 2026";
     invalidate_readonly_snapshot_cache();
     TEST_SNAPSHOT.with(|slot| {
@@ -138,7 +152,7 @@ pub(super) fn test_owner_with_status(id: Option<&str>, cwd: &Path, status: Optio
                     started_at: started_ms(date).unwrap() + 500,
                     pid_domain: domain.clone().unwrap(),
                     status: status.map(str::to_owned),
-                    status_updated_at: None,
+                    status_updated_at,
                     updated_at: None,
                     file_matches_pid: true,
                 }],
@@ -684,14 +698,6 @@ impl Snapshot {
         result
     }
 }
-fn same_path(left: &Path, right: &Path) -> bool {
-    left == right
-        || left
-            .canonicalize()
-            .ok()
-            .zip(right.canonicalize().ok())
-            .is_some_and(|(a, b)| a == b)
-}
 fn is_claude_code_script(arg: &str) -> bool {
     (arg.contains("/@anthropic-ai/claude-code/") || arg.contains(r"\@anthropic-ai\claude-code\"))
         && (arg.ends_with("cli.js") || arg.ends_with("claude.exe"))
@@ -761,15 +767,14 @@ fn is_verified_claude_version_binary(
     home: Option<&Path>,
 ) -> bool {
     if home.is_some_and(|home| {
-        executable
-            .parent()
-            .is_some_and(|parent| same_path(parent, &home.join(".local/share/claude/versions")))
-            || home
-                .join(".local/bin/claude")
-                .canonicalize()
-                .ok()
-                .as_deref()
-                == Some(executable)
+        executable.parent().is_some_and(|parent| {
+            crate::platform::same_canonical_dir(parent, &home.join(".local/share/claude/versions"))
+        }) || home
+            .join(".local/bin/claude")
+            .canonicalize()
+            .ok()
+            .as_deref()
+            == Some(executable)
     }) {
         return true;
     }
@@ -899,12 +904,7 @@ fn parse_process_table(output: &[u8]) -> Option<Vec<Process>> {
         let Ok(pid) = fields[0].parse::<u32>() else {
             continue;
         };
-        let Some(started) =
-            jiff::civil::DateTime::strptime("%a %b %e %T %Y", fields[2..7].join(" "))
-                .ok()
-                .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt).ok())
-                .map(|ts| ts.as_millisecond())
-        else {
+        let Some(started) = started_ms(&fields[2..7].join(" ")) else {
             continue;
         };
         let mut args = fields[8..]

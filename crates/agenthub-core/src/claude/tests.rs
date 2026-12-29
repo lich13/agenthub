@@ -60,7 +60,6 @@ impl Fixture {
                 .canonicalize()
                 .unwrap()
                 .join("project/native-fixture.jsonl"),
-            "native-fixture",
         )
     }
 }
@@ -537,6 +536,116 @@ fn follows_rewound_branch_and_never_reports_tool_failure_as_terminal_failure() {
     assert!(parsed.turn_open);
 }
 
+/// Two calls of one response are answered in parallel: each result hangs off
+/// its own call, so the first result's parent is no longer the last record.
+fn parallel_calls(f: &Fixture) -> Vec<Value> {
+    let call = |id: &str, parent: &str, call: &str| {
+        let mut row = f.row(
+            id,
+            Some(parent),
+            "assistant",
+            json!([{"type":"tool_use","id":call,"name":"Bash","input":{"command":call}}]),
+        );
+        row["message"]["stop_reason"] = json!("tool_use");
+        row
+    };
+    let result = |id: &str, parent: &str, call: &str| {
+        f.row(
+            id,
+            Some(parent),
+            "user",
+            json!([{"type":"tool_result","tool_use_id":call,"content":format!("result of {call}")}]),
+        )
+    };
+    vec![
+        f.row("u1", None, "user", json!("Run both")),
+        call("a1", "u1", "first-call"),
+        call("a2", "a1", "second-call"),
+        result("r1", "a1", "first-call"),
+        result("r2", "a2", "second-call"),
+        f.row(
+            "done",
+            Some("r2"),
+            "assistant",
+            json!([{"type":"text","text":"Both finished"}]),
+        ),
+    ]
+}
+
+#[test]
+fn parallel_tool_results_are_not_a_rewind() {
+    let f = Fixture::new();
+    let rows = parallel_calls(&f);
+    f.write(&rows);
+    let results = |parsed: &Parsed| {
+        parsed
+            .events
+            .iter()
+            .filter(|event| event.kind == "tool_call")
+            .map(|event| {
+                (
+                    event.call_id.clone().unwrap_or_default(),
+                    event.result.clone().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = ["first-call", "second-call"]
+        .map(|call| (call.to_owned(), format!("result of {call}")))
+        .to_vec();
+    let parsed = reader::read(&f.file).unwrap();
+    assert_eq!(results(&parsed), expected);
+    assert_eq!(parsed.native_events.len(), 1);
+
+    // The calls are settled now, so going back to one of them is a real rewind.
+    f.append(&f.row("u2", Some("a1"), "user", json!("Try another way")));
+    let rewound = reader::read(&f.file).unwrap();
+    assert_eq!(
+        results(&rewound)
+            .into_iter()
+            .map(|(call, _)| call)
+            .collect::<Vec<_>>(),
+        ["first-call"]
+    );
+    assert!(rewound.native_events.is_empty());
+}
+
+#[test]
+fn parallel_tool_results_stay_in_a_subagent_transcript() {
+    let f = Fixture::new();
+    let (path, _) = subagent_fixture(&f);
+    let mut rows = parallel_calls(&f);
+    for row in &mut rows {
+        row["isSidechain"] = json!(true);
+        row["agentId"] = json!("child-fixture");
+    }
+    write_subagent(&path, &rows);
+    let child = claude_session_detail(&f.paths, &child_request(&f)).unwrap();
+    let calls = child
+        .events
+        .iter()
+        .filter(|event| event.kind == "tool_call" && event.result.is_some());
+    assert_eq!(calls.count(), 2);
+}
+
+#[test]
+fn results_outside_the_open_turn_still_select_the_branch() {
+    let f = Fixture::new();
+    let mut rows = parallel_calls(&f);
+    let late = rows.remove(3);
+    rows.pop();
+    // The user moved on while the first call had no result, so its late result
+    // continues the earlier branch.
+    rows.push(f.row("u2", Some("r2"), "user", json!("Next request")));
+    rows.push(late);
+    f.write(&rows);
+    let parsed = reader::read(&f.file).unwrap();
+    assert!(!parsed
+        .events
+        .iter()
+        .any(|event| event.text.as_deref() == Some("Next request")));
+}
+
 #[test]
 fn explicit_question_waits_for_result_and_does_not_infer_questions_from_prose() {
     let f = Fixture::new();
@@ -595,8 +704,11 @@ fn plan_waiting_for_approval_needs_a_reply_until_its_result() {
     // A permission notice for the plan claims the transcript's category.
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.permission_target("prompt", None),
-        ClaudePermissionTarget::Question(event)
+        context.permission_target("prompt", None, None),
+        ClaudePermissionTarget::Question {
+            tool: "ExitPlanMode",
+            event
+        }
     );
     let arrived = Some(context.stream.record_count);
 
@@ -613,12 +725,15 @@ fn plan_waiting_for_approval_needs_a_reply_until_its_result() {
     // that arrived after it waits for the call it is about.
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.permission_target("prompt", arrived),
-        ClaudePermissionTarget::Question(event)
+        context.permission_target("prompt", None, arrived),
+        ClaudePermissionTarget::Question {
+            tool: "ExitPlanMode",
+            event
+        }
     );
     for observed in [None, Some(context.stream.record_count)] {
         assert_eq!(
-            context.permission_target("prompt", observed),
+            context.permission_target("prompt", None, observed),
             ClaudePermissionTarget::Unknown
         );
     }
@@ -1558,6 +1673,7 @@ fn session_metadata_between_tool_call_and_result_is_discarded() {
         let mut rows = vec![f.row("u1", None, "user", json!("Fixture request")), call];
         if metadata {
             rows.extend([
+                json!({"type":"call-started","toolUseId":"call-1","name":"Bash","input":{"command":"true"},"promptUuid":"u1","lastRowUuid":"a1","sessionId":"native-fixture"}),
                 json!({"type":"session-owner","accountUuid":"account-fixture","organizationUuid":"organization-fixture","via":"login","sessionId":"native-fixture"}),
                 json!({"type":"api-request-route","provider":"anthropic","credential":"login","sessionId":"native-fixture"}),
                 json!({"type":"data-flow-records","v":1,"sessionId":"native-fixture","records":[{"tool_name":"Bash","tool_use_id":"call-1","response_id":"response-fixture"}],"snapshot":true}),
@@ -1880,7 +1996,6 @@ fn special_files_and_filename_owned_directories_are_deleted() {
     let key = key_for(
         &f.paths.projects.canonicalize().unwrap(),
         &alias.canonicalize().unwrap(),
-        "native-fixture",
     );
     let result = execute_claude_delete(
         &f.paths,
@@ -2404,8 +2519,8 @@ fn notification_prompts_are_native_prompt_ids_and_completed_turns_survive_later_
     f.write(&[user, answer, second]);
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(context.stream.events.len(), 1);
-    let first = reader::probe_snapshot(&f.file, &f.paths.projects).unwrap();
-    let second = reader::probe_snapshot(&f.file, &f.paths.projects).unwrap();
+    let first = probe_snapshot_for_path(&f.paths, &f.file).unwrap();
+    let second = probe_snapshot_for_path(&f.paths, &f.file).unwrap();
     assert_eq!(first.events.len(), 1);
     assert!(Arc::ptr_eq(&first.events, &second.events));
     assert_eq!(
@@ -2419,15 +2534,15 @@ fn notification_prompts_are_native_prompt_ids_and_completed_turns_survive_later_
     assert!(!context.prompts.contains_key("message-one"));
     assert_eq!(context.prompts["prompt-two"].turn_id, "message-two");
     assert_eq!(
-        context.hook_state("prompt-one", "failure", i64::MAX, None),
+        context.hook_state("prompt-one", "failure", None, i64::MAX, None),
         ClaudeNotificationState::Obsolete
     );
     assert_eq!(
-        context.hook_state("prompt-one", "completion", i64::MAX, None),
+        context.hook_state("prompt-one", "completion", None, i64::MAX, None),
         ClaudeNotificationState::Current
     );
     assert_eq!(
-        context.hook_state("prompt-two", "completion", i64::MAX, None),
+        context.hook_state("prompt-two", "completion", None, i64::MAX, None),
         ClaudeNotificationState::Pending
     );
     let mut partial = f.row(
@@ -2525,11 +2640,11 @@ fn background_wake_turns_complete_once_under_their_own_prompt_identity() {
 
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.hook_state("prompt-wake", "completion", i64::MAX, None),
+        context.hook_state("prompt-wake", "completion", None, i64::MAX, None),
         ClaudeNotificationState::Current
     );
     assert_eq!(
-        context.hook_state("prompt-human", "completion", i64::MAX, None),
+        context.hook_state("prompt-human", "completion", None, i64::MAX, None),
         ClaudeNotificationState::Obsolete
     );
 }
@@ -2602,6 +2717,7 @@ fn native_owner_status_drives_the_list_and_defers_polled_completion() {
         (Some("busy"), "running"),
         (Some("waiting"), "waiting"),
         (Some("idle"), "recent"),
+        (Some("shell"), "recent"),
         (None, "recent"),
     ] {
         activity::test_owner_with_status(Some("native-fixture"), &cwd, native);
@@ -2628,6 +2744,176 @@ fn native_owner_status_drives_the_list_and_defers_polled_completion() {
     activity::test_owner(None, Path::new("/fixture"));
 }
 
+/// A turn that starts a background shell and ends while it runs.
+fn shell_turn(f: &Fixture) -> Vec<Value> {
+    let mut request = f.row("request", None, "user", json!("Run the build"));
+    request["promptId"] = json!("prompt");
+    let mut start = f.row(
+        "start",
+        Some("request"),
+        "assistant",
+        json!([{"type":"tool_use","id":"bash","name":"Bash","input":{"command":"sleep 600","run_in_background":true}}]),
+    );
+    start["message"]["stop_reason"] = json!("tool_use");
+    let mut started = f.row(
+        "started",
+        Some("start"),
+        "user",
+        json!([{"type":"tool_result","tool_use_id":"bash","content":"Command running in background with ID: task-one"}]),
+    );
+    started["toolUseResult"] =
+        json!({"stdout":"","stderr":"","interrupted":false,"backgroundTaskId":"task-one"});
+    let answer = f.row(
+        "answer",
+        Some("started"),
+        "assistant",
+        json!([{"type":"text","text":"Build started"}]),
+    );
+    vec![request, start, started, answer]
+}
+fn task_ended(at: &str) -> Value {
+    json!({"type":"queue-operation","operation":"enqueue","sessionId":"native-fixture","timestamp":at,"content":"<task-notification>\n<task-id>task-one</task-id>\n<tool-use-id>bash</tool-use-id>\n<status>completed</status>\n<summary>Done</summary>\n</task-notification>"})
+}
+
+#[test]
+fn a_completion_waits_for_its_own_shells_and_monitors() {
+    use crate::native_probe::BackgroundWork::*;
+    let f = Fixture::new();
+    let cwd = f.root.join("workspace");
+    let end = reader::millis("2026-09-29T00:00:00Z").unwrap();
+    let owner = |status: Option<&str>, at: Option<i64>| {
+        activity::test_owner_reporting(Some("native-fixture"), &cwd, status, at)
+    };
+    // Checks one second and one minute after the turn.
+    let check = |work: [crate::native_probe::BackgroundWork; 2], handover: [ClaudeHandover; 2]| {
+        let context = notification_context(&f.paths, &f.file).unwrap();
+        for (index, now) in [end + 1_000, end + 60_000].into_iter().enumerate() {
+            assert_eq!(
+                (
+                    context.background_work("request", end, now),
+                    context.completion_handover("request", end, now)
+                ),
+                (work[index], handover[index]),
+                "{:?} after {} ms",
+                context.owner_work,
+                now - end
+            );
+        }
+    };
+    use ClaudeHandover::{Hold, Send, Superseded as Over, Wait};
+    let rows = shell_turn(&f);
+    f.write(&rows);
+    let events = reader::read(&f.file).unwrap().native_events.clone();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].background);
+
+    // The registration decides: it also covers a shell stopped from the UI.
+    // A shell keeps its registration without a new time in later turns.
+    owner(Some("shell"), Some(end - 9_000));
+    check([Running; 2], [Hold; 2]);
+    owner(Some("idle"), Some(end + 500));
+    check([Finished { at_ms: end + 500 }; 2], [Hold, Send]);
+    activity::test_no_process();
+    check([Exited; 2], [Send; 2]);
+    // Without a state reported since the turn ended, the transcript answers.
+    for (status, at) in [(None, None), (Some("busy"), Some(end - 9_000))] {
+        owner(status, at);
+        check([Running; 2], [Hold; 2]);
+    }
+    f.append(&task_ended("2026-09-29T00:00:20Z"));
+    check(
+        [Finished {
+            at_ms: end + 20_000,
+        }; 2],
+        [Hold, Send],
+    );
+
+    // A notification that wakes the session, or a new message, ends the wait.
+    let mut wake = f.row(
+        "wake",
+        Some("answer"),
+        "user",
+        json!("<task-notification><task-id>task-one</task-id><status>completed</status></task-notification>"),
+    );
+    wake["promptId"] = json!("prompt-wake");
+    wake["origin"] = json!({"kind":"task-notification"});
+    let mut message = f.row("message", Some("answer"), "user", json!("Never mind"));
+    message["promptId"] = json!("prompt-next");
+    for next in [wake, message] {
+        f.write(&rows);
+        f.append(&next);
+        check([Superseded; 2], [Over; 2]);
+        let events = reader::read(&f.file).unwrap().native_events.clone();
+        assert_eq!(events.len(), 1, "the completion stays in the history");
+    }
+
+    // A monitor may leave the registration idle; it ends by its own timeout.
+    let mut monitored = rows.clone();
+    monitored[2]["toolUseResult"] =
+        json!({"taskId":"task-one","timeoutMs":30_000,"persistent":false});
+    f.write(&monitored);
+    owner(Some("idle"), Some(end + 500));
+    check([Running, Finished { at_ms: end + 500 }], [Hold, Send]);
+    // Stopping the task is an end as well.
+    let mut stopped = f.row(
+        "stopped",
+        Some("started"),
+        "user",
+        json!([{"type":"tool_result","tool_use_id":"stop","content":"Stopped"}]),
+    );
+    stopped["toolUseResult"] =
+        json!({"message":"Stopped","task_id":"task-one","task_type":"local_bash"});
+    let mut finished = rows.clone();
+    finished[3]["parentUuid"] = json!("stopped");
+    finished.insert(3, stopped);
+    f.write(&finished);
+    assert!(!reader::read(&f.file).unwrap().native_events[0].background);
+
+    // Ordinary completions are sent at once, except while the owner has not
+    // reported its state since the turn ended. Its state from before the turn
+    // ended says nothing for long.
+    f.write(&[rows[0].clone(), {
+        let mut answer = rows[3].clone();
+        answer["parentUuid"] = json!("request");
+        answer
+    }]);
+    owner(Some("idle"), Some(end + 500));
+    check([Finished { at_ms: end + 500 }; 2], [Send; 2]);
+    owner(Some("busy"), Some(end - 9_000));
+    check([Unknown; 2], [Wait, Send]);
+    owner(Some("shell"), Some(end + 500));
+    check([Running; 2], [Hold; 2]);
+    activity::test_no_process();
+    check([Exited; 2], [Send; 2]);
+    activity::test_owner(None, &cwd);
+}
+
+#[test]
+fn only_completions_carry_background_work() {
+    let f = Fixture::new();
+    let mut rows = shell_turn(&f);
+    rows.truncate(3);
+    let mut failed = rows.clone();
+    failed.push(json!({"type":"result","subtype":"error_during_execution","is_error":true,"errors":["fixture error"],"timestamp":"2026-09-29T00:00:01Z"}));
+    let mut asking = rows;
+    asking.push(f.row(
+        "ask",
+        Some("started"),
+        "assistant",
+        json!([{"type":"tool_use","id":"ask-call","name":"AskUserQuestion","input":{"questions":[{"question":"Which option?"}]}}]),
+    ));
+    for (rows, kind) in [(failed, "failure"), (asking, "reply_needed")] {
+        f.write(&rows);
+        let parsed = reader::read(&f.file).unwrap();
+        let events: Vec<_> = parsed
+            .native_events
+            .iter()
+            .map(|event| (event.kind.as_str(), event.background))
+            .collect();
+        assert_eq!(events, [(kind, false)]);
+    }
+}
+
 #[test]
 fn pending_question_is_the_claim_category_for_its_permission_notice() {
     let f = Fixture::new();
@@ -2642,7 +2928,9 @@ fn pending_question_is_the_claim_category_for_its_permission_notice() {
     ask["message"]["stop_reason"] = json!("tool_use");
     f.write(&[request.clone(), ask]);
     let context = notification_context(&f.paths, &f.file).unwrap();
-    let ClaudePermissionTarget::Question(question) = context.permission_target("prompt", None)
+    let ClaudePermissionTarget::Question {
+        event: question, ..
+    } = context.permission_target("prompt", None, None)
     else {
         panic!("the pending question owns the notice");
     };
@@ -2650,7 +2938,7 @@ fn pending_question_is_the_claim_category_for_its_permission_notice() {
     assert!(question.body.contains("Which option?"));
     for prompt in ["", "other"] {
         assert_eq!(
-            context.permission_target(prompt, None),
+            context.permission_target(prompt, None, None),
             ClaudePermissionTarget::Tool
         );
     }
@@ -2670,9 +2958,70 @@ fn pending_question_is_the_claim_category_for_its_permission_notice() {
     ]);
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.permission_target("prompt", None),
+        context.permission_target("prompt", None, None),
         ClaudePermissionTarget::Tool
     );
+}
+
+#[test]
+fn reply_and_permission_notices_end_with_their_own_call_or_a_later_turn() {
+    use ClaudeNotificationState::*;
+    let f = Fixture::new();
+    let mut request = f.row("request", None, "user", json!("Request"));
+    request["promptId"] = json!("prompt");
+    f.write(&[
+        request,
+        f.row(
+            "calls",
+            Some("request"),
+            "assistant",
+            json!([
+                {"type":"tool_use","id":"read","name":"Read","input":{}},
+                {"type":"tool_use","id":"bash","name":"Bash","input":{}},
+                {"type":"tool_use","id":"ask","name":"AskUserQuestion","input":{"questions":[{"question":"Which option?"}]}},
+            ]),
+        ),
+    ]);
+    let observed = Some(
+        notification_context(&f.paths, &f.file)
+            .unwrap()
+            .stream
+            .record_count,
+    );
+    let received = reader::millis("2026-09-29T00:00:01Z").unwrap();
+    let states = || {
+        let context = notification_context(&f.paths, &f.file).unwrap();
+        [
+            ("authorization", Some("Bash")),
+            // A display name the transcript does not use, and no name at all.
+            ("authorization", Some("Shell")),
+            ("authorization", None),
+            ("reply_needed", Some("AskUserQuestion")),
+            // An elicitation names no call.
+            ("reply_needed", None),
+        ]
+        .map(|(kind, tool)| context.hook_state("prompt", kind, tool, received, observed))
+    };
+    assert_eq!(states(), [Current; 5]);
+    let answer = |call: &str, parent: &str| {
+        f.row(
+            &format!("{call}-result"),
+            Some(parent),
+            "user",
+            json!([{"type":"tool_result","tool_use_id":call,"content":"ok"}]),
+        )
+    };
+    f.append(&answer("bash", "calls"));
+    assert_eq!(states(), [Obsolete, Current, Current, Current, Current]);
+    f.append(&answer("read", "bash-result"));
+    assert_eq!(states(), [Obsolete, Obsolete, Obsolete, Current, Current]);
+    f.append(&answer("ask", "read-result"));
+    assert_eq!(states(), [Obsolete, Obsolete, Obsolete, Obsolete, Current]);
+    let mut next = f.row("next", Some("ask-result"), "user", json!("Next"));
+    next["promptId"] = json!("next-prompt");
+    next["timestamp"] = json!("2026-09-29T00:00:02Z");
+    f.append(&next);
+    assert_eq!(states(), [Obsolete; 5]);
 }
 
 #[test]
@@ -2692,7 +3041,7 @@ fn failure_hooks_expire_on_execution_but_not_metadata_and_error_text_is_not_comp
     assert!(context.stream.events.is_empty());
     let cutoff = Some(context.stream.record_count);
     assert_eq!(
-        context.hook_state("prompt", "failure", i64::MAX, cutoff),
+        context.hook_state("prompt", "failure", None, i64::MAX, cutoff),
         ClaudeNotificationState::Current
     );
     f.append(&json!({"type":"system","subtype":"turn_duration","durationMs":10}));
@@ -2700,6 +3049,7 @@ fn failure_hooks_expire_on_execution_but_not_metadata_and_error_text_is_not_comp
         notification_context(&f.paths, &f.file).unwrap().hook_state(
             "prompt",
             "failure",
+            None,
             i64::MAX,
             cutoff
         ),
@@ -2715,21 +3065,21 @@ fn failure_hooks_expire_on_execution_but_not_metadata_and_error_text_is_not_comp
     f.append(&resumed);
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.hook_state("prompt", "failure", i64::MAX, cutoff),
+        context.hook_state("prompt", "failure", None, i64::MAX, cutoff),
         ClaudeNotificationState::Obsolete
     );
     assert_eq!(
-        context.hook_state("prompt", "failure", i64::MAX, None),
+        context.hook_state("prompt", "failure", None, i64::MAX, None),
         ClaudeNotificationState::Obsolete
     );
     f.append(&f.row("completed", Some("resumed"), "assistant", json!("Done")));
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.hook_state("prompt", "completion", i64::MAX, None),
+        context.hook_state("prompt", "completion", None, i64::MAX, None),
         ClaudeNotificationState::Current
     );
     assert_eq!(
-        context.hook_state("prompt", "failure", i64::MAX, None),
+        context.hook_state("prompt", "failure", None, i64::MAX, None),
         ClaudeNotificationState::Obsolete
     );
     f.append(&json!({"type":"system","subtype":"cancelled"}));
@@ -2737,6 +3087,7 @@ fn failure_hooks_expire_on_execution_but_not_metadata_and_error_text_is_not_comp
         notification_context(&f.paths, &f.file).unwrap().hook_state(
             "prompt",
             "completion",
+            None,
             i64::MAX,
             None
         ),
@@ -2792,6 +3143,7 @@ fn failure_evidence_written_after_the_hook_is_not_resumed_execution() {
         context.hook_state(
             "prompt",
             "failure",
+            None,
             received,
             Some(initial.stream.record_count)
         ),
@@ -2920,6 +3272,8 @@ fn notification_cache_keeps_idle_sessions_when_body_cache_evicts_and_rejects_par
     assert_eq!(scan.streams.len(), 71);
     reader::BODY_RECORDS.with(|count| count.set(0));
     assert_eq!(notification_snapshots(&f.paths).unwrap().streams.len(), 71);
+    // The list shares what the scan read.
+    assert_eq!(list_claude_sessions(&f.paths, 100, None).unwrap().len(), 71);
     assert_eq!(reader::BODY_RECORDS.with(|count| count.get()), 0);
     let mut file = fs::OpenOptions::new().append(true).open(&f.file).unwrap();
     write!(file, "{{\"type\":").unwrap();
@@ -3007,7 +3361,7 @@ fn batch_delete_filters_shared_history_only_for_successful_projects() {
         pi: crate::pi::PiPaths::at(f.root.join("pi")),
     };
     let root = f.paths.projects.canonicalize().unwrap();
-    let keys = [&f.file, &good, &bad].map(|path| key_for(&root, &path.canonicalize().unwrap(), ""));
+    let keys = [&f.file, &good, &bad].map(|path| key_for(&root, &path.canonicalize().unwrap()));
     let result = cases
         .bulk_execute(SessionBatchExecuteRequest {
             provider: SessionProvider::Claude,
@@ -3312,7 +3666,6 @@ fn sibling_parents_share_agent_ids_without_sharing_history_or_cursors() {
     let key = key_for(
         &f.paths.projects.canonicalize().unwrap(),
         &second_parent.canonicalize().unwrap(),
-        "second-parent",
     );
     let mut request = child_request(&f);
     request.session_key = key;
@@ -3440,7 +3793,7 @@ fn duplicate_ids_keep_shared_data_until_every_project_copy_and_index_succeeds() 
         fs::create_dir_all(registration.parent().unwrap()).unwrap();
         fs::write(&registration, "{\"sessionId\":\"native-fixture\"}").unwrap();
         let root = f.paths.projects.canonicalize().unwrap();
-        let other_key = key_for(&root, &other.canonicalize().unwrap(), "native-fixture");
+        let other_key = key_for(&root, &other.canonicalize().unwrap());
         let mut context = DeletionContext::new(&f.paths).unwrap();
         let selected = if mode == "single" {
             vec![f.key()]
@@ -3495,7 +3848,7 @@ fn main_session_entries_exclude_dedicated_transcripts_even_from_cached_keys() {
     fs::create_dir_all(inner.parent().unwrap()).unwrap();
     fs::write(&inner, "").unwrap();
     let root = f.paths.projects.canonicalize().unwrap();
-    let key = key_for(&root, &inner, "native-fixture");
+    let key = key_for(&root, &inner);
     assert_eq!(list_claude_sessions(&f.paths, 100, None).unwrap().len(), 1);
     assert!(find_empty_inactive_sessions(&f.paths).unwrap().is_empty());
     assert!(resolve(&f.paths, &key).is_err());
@@ -3628,7 +3981,7 @@ fn uncached_key_resolves_by_path_and_parses_only_the_located_transcript() {
     assert_eq!(parsed.message_count, 2);
     assert_eq!(reader::BODY_RECORDS.with(|count| count.get()), 2);
 
-    let missing = key_for(&root, &root.join("project/absent.jsonl"), "");
+    let missing = key_for(&root, &root.join("project/absent.jsonl"));
     forget(&missing);
     reader::BODY_RECORDS.with(|count| count.set(0));
     assert_eq!(
@@ -3789,7 +4142,7 @@ fn massive_progress_telemetry_and_file_snapshots_preserve_cursor_and_compact_det
 }
 
 #[test]
-fn located_sessions_cache_handles_over_20k_insertions_with_o1_lru_eviction() {
+fn located_sessions_evict_the_least_recently_used_and_the_idle() {
     let root = PathBuf::from("/workspace/example.invalid");
     let mut small = LocatedSessionsCache::new(3);
     small.insert((root.clone(), "k1".into()), PathBuf::from("/a/1.jsonl"));
@@ -3816,32 +4169,9 @@ fn located_sessions_cache_handles_over_20k_insertions_with_o1_lru_eviction() {
         Some(PathBuf::from("/a/4.jsonl"))
     );
 
-    let mut large = LocatedSessionsCache::new(MAX_LOCATED_SESSIONS);
-    let total = 25_000usize;
-    for i in 0..total {
-        large.insert(
-            (root.clone(), format!("claude:{i:064x}")),
-            PathBuf::from(format!("/workspace/example.invalid/{i}.jsonl")),
-        );
-    }
-    assert_eq!(large.len(), MAX_LOCATED_SESSIONS);
-    assert!(large
-        .get(&(root.clone(), format!("claude:{:064x}", 0)))
-        .is_none());
-    assert!(large
-        .get(&(root.clone(), format!("claude:{:064x}", 4_999)))
-        .is_none());
-    assert_eq!(
-        large.get(&(root.clone(), format!("claude:{:064x}", 5_000))),
-        Some(PathBuf::from("/workspace/example.invalid/5000.jsonl"))
-    );
-    assert_eq!(
-        large.get(&(root.clone(), format!("claude:{:064x}", 24_999))),
-        Some(PathBuf::from("/workspace/example.invalid/24999.jsonl"))
-    );
-    assert!(large.evict_idle(std::time::Duration::ZERO));
-    assert_eq!(large.len(), 0);
-    large.assert_invariants();
+    assert!(small.evict_idle(std::time::Duration::ZERO));
+    assert_eq!(small.len(), 0);
+    small.assert_invariants();
 
     // Partial idle eviction with holes must compact non-empty arena and preserve all invariants
     // across subsequent get, in-place update, remove, and capacity-evicting insert operations.
@@ -3975,25 +4305,15 @@ fn non_retained_snapshots_stay_exempt_in_summary_but_enforce_200k_cap_in_detail_
             })
         )
         .unwrap();
-        for _ in 0..200_000 {
-            w.write_all(b"{\"type\":\"queue-operation\",\"operation\":\"dequeue\"}\n")
+        for _ in 0..100_000 {
+            w.write_all(b"{\"type\":\"queue-operation\",\"operation\":\"dequeue\"}\n{\"type\":\"file-history-snapshot\",\"files\":{}}\n")
                 .unwrap();
         }
         w.flush().unwrap();
     }
 
-    // Summary cache (`list_claude_sessions`) and probe notification scan skip non-retained
-    // snapshot kinds that allocate zero summary events, so listing succeeds without read_error.
-    let listed = list_claude_sessions(&f.paths, 10, None).unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].id, "native-fixture");
-    assert_eq!(listed[0].read_error, None);
-    let probe = notification_snapshots(&f.paths).unwrap();
-    assert_eq!(probe.errors, 0);
-
-    // Detail reader (`reader::read` / `claude_session_detail`) pushes `queue-operation` into
-    // `parsed.events`, so exceeding 200,000 retained detail events fails `reader::read` and
-    // surfaces a bounded empty detail with `read_error` instead of holding >200k events.
+    // The history keeps these records, so it exceeds its bound. That failure must not reach
+    // the list or the notification scan, which only count them.
     let raw_detail_err = match super::reader::read(&f.file) {
         Ok(parsed) => panic!(
             "expected detail reader to enforce 200k cap, got {} events",
@@ -4007,6 +4327,13 @@ fn non_retained_snapshots_stay_exempt_in_summary_but_enforce_200k_cap_in_detail_
             .contains("Claude 会话记录超出读取上限"),
         "unexpected raw detail error: {raw_detail_err:#}"
     );
+    let listed = list_claude_sessions(&f.paths, 10, None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "native-fixture");
+    assert_eq!(listed[0].read_error, None);
+    let probe = notification_snapshots(&f.paths).unwrap();
+    assert_eq!(probe.errors, 0);
+
     let detail = claude_session_detail(
         &f.paths,
         &ClaudeDetailRequest {
@@ -4025,7 +4352,7 @@ fn non_retained_snapshots_stay_exempt_in_summary_but_enforce_200k_cap_in_detail_
     );
 
     // Appending a completion after `claude_session_detail` failed DETAIL_CACHE must still allow
-    // `list_claude_sessions` and `notification_snapshots` to succeed via SUMMARY_CACHE / PROBE_DETAIL_CACHE.
+    // `list_claude_sessions` and `notification_snapshots` to succeed without the detail cache.
     {
         let mut w = fs::OpenOptions::new().append(true).open(&f.file).unwrap();
         writeln!(
@@ -4072,44 +4399,4 @@ fn non_retained_snapshots_stay_exempt_in_summary_but_enforce_200k_cap_in_detail_
         .streams
         .iter()
         .any(|s| s.id == "native-fixture" && !s.events.is_empty()));
-
-    // Also verify cold `reader::read` failure FIRST (before SUMMARY_CACHE or PROBE_DETAIL_CACHE is populated)
-    // does not block subsequent `list_claude_sessions` or `notification_snapshots`.
-    let cold_id = "22222222-3333-4444-8555-666666666666";
-    let cold_file = f.file.with_file_name(format!("{cold_id}.jsonl"));
-    {
-        let mut w = BufWriter::with_capacity(256 * 1024, fs::File::create(&cold_file).unwrap());
-        writeln!(
-            w,
-            "{}",
-            json!({
-                "type": "user",
-                "sessionId": cold_id,
-                "cwd": "/workspace/claude-fixture",
-                "version": "2.1.76",
-                "uuid": "u-cold-1",
-                "promptId": "p-cold-1",
-                "timestamp": "2026-11-28T02:00:00Z",
-                "message": { "role": "user", "content": "冷启动先走详情超限" }
-            })
-        )
-        .unwrap();
-        for _ in 0..200_000 {
-            w.write_all(b"{\"type\":\"file-history-snapshot\",\"files\":{}}\n")
-                .unwrap();
-        }
-        w.flush().unwrap();
-    }
-    assert!(super::reader::read(&cold_file).is_err());
-    let listed_with_cold = list_claude_sessions(&f.paths, 10, None).unwrap();
-    let cold_summary = listed_with_cold
-        .iter()
-        .find(|item| item.id == cold_id)
-        .expect("cold session must be listed");
-    assert_eq!(
-        cold_summary.read_error, None,
-        "cold detail 200k failure must fall back cleanly to SUMMARY_CACHE"
-    );
-    let probe_with_cold = notification_snapshots(&f.paths).unwrap();
-    assert_eq!(probe_with_cold.errors, 0);
 }

@@ -8,7 +8,8 @@ struct TurnWindow<'a> {
     local_turn_start: usize,
     latest: &'a str,
     cascade_active: bool,
-    unsettled_background: bool,
+    awaits_subagents: bool,
+    background: bool,
     count: u64,
     ctx: &'a TrajectoryLivenessContext,
 }
@@ -53,7 +54,10 @@ impl TurnWindow<'_> {
                 hold_cursor: exec == self.latest,
             });
         }
-        if group.iter().any(|(_, step)| !settled(step)) {
+        if group
+            .iter()
+            .any(|(_, step)| !settled(step) && !step_is_running_task(step))
+        {
             return Err(Skipped {
                 reason: "group_has_unsettled_step",
                 hold_cursor: exec == self.latest,
@@ -136,15 +140,41 @@ impl TurnWindow<'_> {
 
         let (kind, body) =
             self.event_content(kind, group, local_last_idx, next_user_input_idx.is_some());
+        if let Some(next_ui_idx) = next_user_input_idx.filter(|_| kind == "completion") {
+            // Such a completion was held back and lapsed with the next input.
+            if self
+                .pending_work(&steps[..next_ui_idx])
+                .task_work(
+                    &self.ctx.tasks,
+                    self.ctx.has_active_child_processes,
+                    self.ctx.now_ms,
+                )
+                .outlived(timestamp_ms)
+            {
+                return Err(Skipped {
+                    reason: "background_work_outlived_replaced_turn",
+                    hold_cursor: false,
+                });
+            }
+        }
         Ok(NativeTurnEvent {
             prompt_id: None,
             position: *last_global_index as u64 + 1,
             turn_id: exec.into(),
             kind: kind.into(),
+            background: kind == "completion" && next_user_input_idx.is_none() && self.background,
             body,
             timestamp_ms,
-            background: false,
         })
+    }
+
+    fn pending_work(&self, steps: &[Value]) -> TurnPendingWork {
+        collect_turn_pending_work(
+            self.id,
+            self.summary_trajectory_id,
+            &self.ctx.earlier_tasks,
+            steps,
+        )
     }
 
     fn verify_terminal_turn(
@@ -161,7 +191,7 @@ impl TurnWindow<'_> {
             steps,
             ctx,
             cascade_active,
-            unsettled_background,
+            awaits_subagents,
             count,
             ..
         } = *self;
@@ -191,8 +221,11 @@ impl TurnWindow<'_> {
                     hold_cursor: false,
                 });
             }
-            if has_unsettled_background_work(id, summary_trajectory_id, &steps[..next_ui_idx], ctx)
-            {
+            if self.pending_work(&steps[..next_ui_idx]).awaits_subagents(
+                id,
+                &ctx.subagents,
+                ctx.now_ms,
+            ) {
                 return Err(Skipped {
                     reason: "prior_turn_has_pending_work",
                     hold_cursor: true,
@@ -211,9 +244,9 @@ impl TurnWindow<'_> {
                     hold_cursor: true,
                 });
             }
-            if unsettled_background {
+            if awaits_subagents {
                 return Err(Skipped {
-                    reason: "unsettled_background",
+                    reason: "awaiting_subagents",
                     hold_cursor: true,
                 });
             }
@@ -374,10 +407,12 @@ pub(super) fn evaluate_trajectory(
         || subagents_any_active
         || summary_status_active
         || response_status_active
-        || not_fully_idle
         || has_running_subagents
         || waiting_steps_non_empty;
-    let unsettled_background = has_unsettled_background_work(id, summary_trajectory_id, steps, ctx);
+    let work = collect_turn_pending_work(id, summary_trajectory_id, &ctx.earlier_tasks, steps);
+    let awaits_subagents = work.awaits_subagents(id, &ctx.subagents, ctx.now_ms);
+    let task_work = work.task_work(&ctx.tasks, ctx.has_active_child_processes, ctx.now_ms);
+    let background = not_fully_idle || task_work.may_wake(ctx.now_ms);
     let summary_modified_ms = native_probe::timestamp(&summary["lastModifiedTime"])
         .or_else(|| native_probe::timestamp(&summary["createdTime"]));
     let local_turn_start = steps
@@ -389,6 +424,17 @@ pub(super) fn evaluate_trajectory(
                 && step["type"] == "CORTEX_STEP_TYPE_USER_INPUT"
         })
         .map_or(0, |(idx, _)| idx + 1);
+    // Executions that ended; a command they left running holds nothing back.
+    let ended_executors: BTreeSet<&str> = executors
+        .iter()
+        .filter(|meta| {
+            !matches!(
+                meta["terminationReason"].as_str().unwrap_or(""),
+                "" | "EXECUTOR_TERMINATION_REASON_UNSPECIFIED"
+            )
+        })
+        .filter_map(|meta| meta["executionId"].as_str())
+        .collect();
     let mut by_execution: BTreeMap<&str, Vec<(usize, &Value)>> = BTreeMap::new();
     let mut events = Vec::new();
     let mut settled_count = count;
@@ -404,7 +450,7 @@ pub(super) fn evaluate_trajectory(
                 .or_default()
                 .push((global_index, step));
         }
-        if !settled(step) {
+        if !settled(step) && !(step_is_running_task(step) && ended_executors.contains(exec)) {
             settled_count = settled_count.min(global_index as u64);
         }
         if let Some(event) = interaction(step, global_index, summary_modified_ms)? {
@@ -438,7 +484,8 @@ pub(super) fn evaluate_trajectory(
         local_turn_start,
         latest,
         cascade_active,
-        unsettled_background,
+        awaits_subagents,
+        background,
         count,
         ctx,
     };
@@ -514,7 +561,6 @@ pub(super) fn evaluate_trajectory(
     if !want_diag {
         return Ok((snapshot, Value::Null));
     }
-    let pending = collect_turn_pending_work(id, summary_trajectory_id, steps);
     let executor_tail: Vec<Value> = executors
         .iter()
         .rev()
@@ -549,13 +595,14 @@ pub(super) fn evaluate_trajectory(
             "hasRunningSubagents": has_running_subagents,
             "waitingStepsNonEmpty": waiting_steps_non_empty,
         },
-        "unsettledBackground": {
-            "unsettled": unsettled_background,
+        "background": {
+            "awaitsSubagents": awaits_subagents,
+            "holdsCompletion": background,
             "nowMs": ctx.now_ms,
-            "lastRootStepMs": pending.last_root_step_ms,
+            "lastRootStepMs": work.last_root_step_ms,
             "hasActiveChildProcesses": ctx.has_active_child_processes,
-            "pendingTasksCount": pending.pending_tasks.len(),
-            "pendingSubagentsCount": pending.pending_subagents.len(),
+            "pendingTasksCount": work.pending_tasks.len(),
+            "pendingSubagentsCount": work.pending_subagents.len(),
         },
         "candidates": candidates,
     });

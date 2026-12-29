@@ -10,9 +10,9 @@ use super::{
 use crate::{
     file_stamp::{open_regular_nofollow, FileStamp},
     provider_sessions::{
-        history_weight, matches_query, paginate_provider_detail, ProviderDetailRequest,
-        ProviderHistoryEvent, ProviderHistorySnapshot, ProviderListRequest, ProviderSessionDetail,
-        ProviderSessionSummary, HISTORY_CACHE,
+        history_weight, matches_query, newest_first, paginate_provider_detail,
+        ProviderDetailRequest, ProviderHistoryEvent, ProviderHistorySnapshot, ProviderListRequest,
+        ProviderSessionDetail, ProviderSessionSummary, HISTORY_CACHE,
     },
     read_cache::ReadCache,
     services::sessions::{SessionBatchItem, SessionBatchItemResult},
@@ -398,35 +398,18 @@ fn clip_event_text(text: impl Into<String>) -> String {
     text
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EntryKind {
-    Message,
-    Compaction,
-    BranchSummary,
-    ContextEdit,
-    CustomMessage,
-    SessionInfo,
-    Other,
-}
-
+/// Who wrote a message that starts or ends a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     User,
     Assistant,
-    ToolResult,
-    BashExecution,
-    System,
-    Custom,
-    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopReason {
     Stop,
     Length,
-    ToolUse,
     Error,
-    Aborted,
     Other,
 }
 
@@ -438,8 +421,7 @@ pub(crate) struct BranchEntry {
     /// It only grows while the file is appended to.
     pub seq: usize,
     pub id: String,
-    pub kind: EntryKind,
-    /// Set for `message` entries.
+    /// Set for user and assistant messages.
     pub role: Option<Role>,
     /// Set for assistant messages.
     pub stop_reason: Option<StopReason>,
@@ -448,8 +430,6 @@ pub(crate) struct BranchEntry {
     /// replacement: Pi dropped it from the model context, as it does with a
     /// failed attempt before retrying.
     pub retracted: bool,
-    /// A user or assistant message with visible text.
-    pub has_text: bool,
 }
 
 /// The active branch of one session file as of one read.
@@ -458,15 +438,10 @@ pub(crate) struct BranchState {
     /// `native_probe::file_identity` of the session file.
     pub identity: String,
     pub session_id: String,
-    pub cwd: String,
-    pub version: u64,
     /// Entries in the whole file, the header excluded; the largest `seq`.
     pub record_count: usize,
-    pub leaf_id: Option<String>,
     /// Root first, leaf last.
     pub entries: Vec<BranchEntry>,
-    /// Tool calls of the last assistant message that have no result yet.
-    pub pending_tools: usize,
     /// Text of the last assistant message, at most 4000 characters.
     pub last_assistant_text: Option<String>,
     /// The file could not be read to its end; the branch may be incomplete.
@@ -511,7 +486,6 @@ struct Fold {
 struct Walk {
     entries: Vec<BranchEntry>,
     positions: HashMap<String, usize>,
-    pending: Vec<String>,
     tail: Tail,
     failed: Option<String>,
     message_count: usize,
@@ -526,100 +500,54 @@ impl Walk {
         let mut entry = BranchEntry {
             seq,
             id: id.to_owned(),
-            kind: match row["type"].as_str() {
-                Some("message") => EntryKind::Message,
-                Some("compaction") => EntryKind::Compaction,
-                Some("branch_summary") => EntryKind::BranchSummary,
-                Some("context_edit") => EntryKind::ContextEdit,
-                Some("custom_message") => EntryKind::CustomMessage,
-                Some("session_info") => EntryKind::SessionInfo,
-                _ => EntryKind::Other,
-            },
             role: None,
             stop_reason: None,
             timestamp_ms: entry_millis(row),
             retracted: false,
-            has_text: false,
         };
-        match entry.kind {
-            EntryKind::Message => {
-                let role = match message["role"].as_str() {
-                    Some("user") => Role::User,
-                    Some("assistant") => Role::Assistant,
-                    Some("toolResult") => Role::ToolResult,
-                    Some("bashExecution") => Role::BashExecution,
-                    Some("system") => Role::System,
-                    Some("custom") => Role::Custom,
-                    _ => Role::Other,
-                };
-                entry.role = Some(role);
-                match role {
-                    Role::User => {
-                        let text = collapse_whitespace(&crate::user_message::summary_text(
-                            &content_text(&message["content"], false),
-                        ));
-                        entry.has_text = !text.is_empty();
-                        self.message_count += 1;
-                        self.pending.clear();
-                        self.failed = None;
-                        self.tail = Tail::Open;
-                        if entry.has_text {
-                            self.first_user_text
-                                .get_or_insert_with(|| clip_chars(&text, 120));
-                            self.last_message = Some(clip_chars(&text, 200));
-                        }
-                    }
-                    Role::Assistant => {
-                        let stop = match message["stopReason"].as_str() {
-                            Some("stop") => StopReason::Stop,
-                            Some("length") => StopReason::Length,
-                            Some("toolUse") => StopReason::ToolUse,
-                            Some("error") => StopReason::Error,
-                            Some("aborted") => StopReason::Aborted,
-                            _ => StopReason::Other,
-                        };
-                        entry.stop_reason = Some(stop);
-                        let text = content_text(&message["content"], false);
-                        let text = text.trim();
-                        entry.has_text = !text.is_empty();
-                        self.message_count += 1;
-                        self.pending.clear();
-                        self.failed = None;
-                        self.tail = match stop {
-                            StopReason::ToolUse => {
-                                self.pending = message["content"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|block| block["type"] == "toolCall")
-                                    .map(|block| {
-                                        block["id"].as_str().unwrap_or_default().to_owned()
-                                    })
-                                    .collect();
-                                Tail::Open
-                            }
-                            StopReason::Error => {
-                                self.failed = Some(id.to_owned());
-                                Tail::Failed
-                            }
-                            _ => Tail::Settled,
-                        };
-                        self.last_assistant_text = entry.has_text.then(|| clip_chars(text, 4000));
-                        if entry.has_text {
-                            self.last_message = Some(clip_chars(&collapse_whitespace(text), 200));
-                        }
-                    }
-                    Role::ToolResult => {
-                        if let Some(call) = message["toolCallId"].as_str() {
-                            if let Some(at) = self.pending.iter().position(|id| id == call) {
-                                self.pending.remove(at);
-                            }
-                        }
-                    }
-                    _ => {}
+        match (row["type"].as_str(), message["role"].as_str()) {
+            (Some("message"), Some("user")) => {
+                entry.role = Some(Role::User);
+                let text = collapse_whitespace(&crate::user_message::summary_text(&content_text(
+                    &message["content"],
+                    false,
+                )));
+                self.message_count += 1;
+                self.failed = None;
+                self.tail = Tail::Open;
+                if !text.is_empty() {
+                    self.first_user_text
+                        .get_or_insert_with(|| clip_chars(&text, 120));
+                    self.last_message = Some(clip_chars(&text, 200));
                 }
             }
-            EntryKind::ContextEdit => {
+            (Some("message"), Some("assistant")) => {
+                entry.role = Some(Role::Assistant);
+                self.message_count += 1;
+                self.failed = None;
+                self.tail = Tail::Settled;
+                entry.stop_reason = Some(match message["stopReason"].as_str() {
+                    Some("stop") => StopReason::Stop,
+                    Some("length") => StopReason::Length,
+                    Some("error") => {
+                        self.failed = Some(id.to_owned());
+                        self.tail = Tail::Failed;
+                        StopReason::Error
+                    }
+                    Some("toolUse") => {
+                        self.tail = Tail::Open;
+                        StopReason::Other
+                    }
+                    _ => StopReason::Other,
+                });
+                let text = content_text(&message["content"], false);
+                let text = text.trim();
+                self.last_assistant_text = (!text.is_empty()).then(|| clip_chars(text, 4000));
+                if !text.is_empty() {
+                    self.last_message = Some(clip_chars(&collapse_whitespace(text), 200));
+                }
+            }
+            (Some("context_edit"), _) => {
                 if let Some(target) = row["targetId"].as_str() {
                     let retracted = row.get("replacement").is_some_and(Value::is_null);
                     if let Some(&at) = self.positions.get(target) {
@@ -673,12 +601,8 @@ fn load(path: &Path) -> Result<(Fold, BranchState)> {
     let branch = BranchState {
         identity: crate::native_probe::file_identity(path)?,
         session_id: index.header.id,
-        cwd: index.header.cwd,
-        version: index.header.version,
         record_count: index.entries.len(),
-        leaf_id: index.entries.last().map(|entry| entry.id.clone()),
         entries: walk.entries,
-        pending_tools: walk.pending.len(),
         last_assistant_text: walk.last_assistant_text,
         read_error: index.read_error,
     };
@@ -708,7 +632,23 @@ fn cached_fold(path: &Path) -> Result<Arc<Fold>> {
                     &fold.read_warning,
                 ])) as u64
         },
-        || load(path).map(|(fold, _)| fold),
+        || {
+            let before = FileStamp::of_nofollow(path);
+            let (fold, branch) = load(path)?;
+            // Notifications read the branch of a recent session right after
+            // the list folded it; keep what this read already parsed, unless
+            // the file moved on in between.
+            let now_ms = jiff::Timestamp::now().as_millisecond();
+            if modified_millis(path)
+                .is_some_and(|ms| now_ms - ms <= super::notifications::RECENT_MS)
+            {
+                let _ = BRANCH_CACHE.read(path, branch_weight, || {
+                    ensure!(FileStamp::of_nofollow(path) == before, "Pi 会话已变化");
+                    Ok(branch)
+                });
+            }
+            Ok(fold)
+        },
     )
 }
 
@@ -1264,15 +1204,7 @@ fn list(
         .map(|at| catalog.summary(at))
         .filter(|item| matches_query(item, request.q.as_deref()))
         .collect();
-    items.sort_by_cached_key(|item| {
-        (
-            std::cmp::Reverse(crate::timestamps::sort_key_nanos(
-                item.updated_at.as_deref(),
-            )),
-            item.session_key.clone(),
-        )
-    });
-    items.truncate(request.limit.unwrap_or(200).clamp(1, 1000));
+    newest_first(&mut items, request.limit);
     if with_storage {
         for item in &mut items {
             item.storage_size = Some(session_storage::file_size(&catalog.root, &item.path));
@@ -1327,16 +1259,8 @@ pub fn read_attachment(
 ) -> Result<crate::user_message::SessionAttachmentResponse> {
     let root = session_root(paths)?.context("会话消息已变化或不存在，请刷新会话")?;
     let path = locate(&root, &request.session_key)?;
-    let cwd = cached_fold(&path)?.cwd.clone();
-    let mut message = cached_events(&path)?
-        .events
-        .iter()
-        .filter_map(|event| event.user_message.as_ref())
-        .find(|message| message.id == request.message_id)
-        .cloned()
-        .context("会话消息已变化或不存在，请刷新会话")?;
-    message.refresh_files((!cwd.is_empty()).then_some(cwd.as_str()));
-    message.read_attachment(&request.attachment_id)
+    let fold = cached_fold(&path)?;
+    cached_events(&path)?.read_attachment(&fold.cwd, request)
 }
 
 pub fn load_all_events(paths: &PiPaths, key: &str) -> Result<Arc<Vec<ProviderHistoryEvent>>> {
@@ -1349,27 +1273,22 @@ pub fn load_all_events(paths: &PiPaths, key: &str) -> Result<Arc<Vec<ProviderHis
 pub(crate) fn branch_state(paths: &PiPaths, key: &str) -> Result<Arc<BranchState>> {
     let root = session_root(paths)?.with_context(|| format!("未找到 Pi 会话：{key}"))?;
     let path = locate(&root, key)?;
-    BRANCH_CACHE.read(
-        &path,
-        |state, _| {
-            (std::mem::size_of::<BranchState>()
-                + state.entries.capacity() * std::mem::size_of::<BranchEntry>()
-                + state
-                    .entries
-                    .iter()
-                    .map(|entry| entry.id.capacity())
-                    .sum::<usize>()
-                + state.identity.capacity()
-                + state.session_id.capacity()
-                + state.cwd.capacity()
-                + string_bytes(&[
-                    &state.leaf_id,
-                    &state.last_assistant_text,
-                    &state.read_error,
-                ])) as u64
-        },
-        || load(&path).map(|(_, branch)| branch),
-    )
+    BRANCH_CACHE.read(&path, branch_weight, || {
+        load(&path).map(|(_, branch)| branch)
+    })
+}
+
+fn branch_weight(state: &BranchState, _: u64) -> u64 {
+    (std::mem::size_of::<BranchState>()
+        + state.entries.capacity() * std::mem::size_of::<BranchEntry>()
+        + state
+            .entries
+            .iter()
+            .map(|entry| entry.id.capacity())
+            .sum::<usize>()
+        + state.identity.capacity()
+        + state.session_id.capacity()
+        + string_bytes(&[&state.last_assistant_text, &state.read_error])) as u64
 }
 
 /// One session as the notification scanner sees it, from one catalog read.
@@ -1686,46 +1605,41 @@ const BATCH_CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(1)
 /// rescanning every session and the process table for every item.
 pub struct DeleteBatch<'a> {
     paths: &'a PiPaths,
-    catalog: Option<(Option<Catalog>, std::time::Instant)>,
+    shared: Option<(Option<Catalog>, std::time::Instant)>,
 }
 
 impl<'a> DeleteBatch<'a> {
     pub fn new(paths: &'a PiPaths) -> Self {
         Self {
             paths,
-            catalog: None,
+            shared: None,
         }
+    }
+
+    fn catalog(&mut self, usable: impl FnOnce(&Catalog) -> bool) -> Result<Option<&Catalog>> {
+        let reuse = self.shared.as_ref().is_some_and(|(catalog, at)| {
+            at.elapsed() < BATCH_CATALOG_TTL && catalog.as_ref().is_some_and(usable)
+        });
+        if !reuse {
+            self.shared = Some((Catalog::read(self.paths, true)?, std::time::Instant::now()));
+        }
+        Ok(self
+            .shared
+            .as_ref()
+            .and_then(|(catalog, _)| catalog.as_ref()))
     }
 
     fn require(&mut self, key: &str) -> Result<(&Catalog, usize)> {
         validate_session_key(key)?;
-        let stale = |catalog: &Option<(Option<Catalog>, std::time::Instant)>| {
-            catalog.as_ref().is_none_or(|(read, at)| {
-                at.elapsed() >= BATCH_CATALOG_TTL
-                    || read
-                        .as_ref()
-                        .is_none_or(|read| !read.sessions.iter().any(|s| s.key == key))
-            })
-        };
+        let position = |catalog: &Catalog| catalog.sessions.iter().position(|s| s.key == key);
         // A session the shared catalog does not know yet gets one fresh look.
-        if stale(&self.catalog) {
-            self.catalog = Some((Catalog::read(self.paths, true)?, std::time::Instant::now()));
-        }
-        let catalog = self
-            .catalog
-            .as_ref()
-            .and_then(|(catalog, _)| catalog.as_ref())
-            .with_context(|| format!("未找到 Pi 会话：{key}"))?;
-        let at = catalog
-            .sessions
-            .iter()
-            .position(|session| session.key == key)
-            .with_context(|| format!("未找到 Pi 会话：{key}"))?;
-        Ok((catalog, at))
+        self.catalog(|catalog| position(catalog).is_some())?
+            .and_then(|catalog| Some((catalog, position(catalog)?)))
+            .with_context(|| format!("未找到 Pi 会话：{key}"))
     }
 
     /// Whether the session file is certainly gone.
-    fn gone(&self, key: &str) -> Result<bool> {
+    pub(crate) fn gone(&self, key: &str) -> Result<bool> {
         validate_session_key(key)?;
         Ok(match session_root(self.paths)? {
             None => true,
@@ -1762,11 +1676,53 @@ impl<'a> DeleteBatch<'a> {
         let path = locate(&catalog.root, key)?;
         Ok(deleted(remove_session(&catalog.root, &path).residuals))
     }
-}
 
-/// Deletes one session; see [`DeleteBatch::delete`].
-pub fn execute_batch_item(paths: &PiPaths, key: &str) -> Result<SessionBatchItemResult> {
-    DeleteBatch::new(paths).delete(key)
+    /// Sessions with a valid header but no user or assistant message anywhere
+    /// in the file, not held by any Pi process: summary, preview fingerprint,
+    /// bytes.
+    pub(crate) fn empty_sessions(&mut self) -> Result<Vec<(ProviderSessionSummary, String, u64)>> {
+        let Some(catalog) = self.catalog(|_| true)? else {
+            return Ok(Vec::new());
+        };
+        Ok((0..catalog.sessions.len())
+            .filter(|&at| is_empty_residue(&catalog.sessions[at], &catalog.activities[at]))
+            .filter_map(|at| {
+                let summary = catalog.summary(at);
+                let fingerprint = fingerprint(&summary.session_key, &summary.path).ok()?;
+                let (_, bytes) = session_delete::size(std::slice::from_ref(&summary.path));
+                Some((summary, fingerprint, bytes))
+            })
+            .collect())
+    }
+
+    /// Why Pi may still hold the session, if it may.
+    pub(crate) fn cleanup_block_reason(&mut self, key: &str) -> Option<String> {
+        let (catalog, at) = self.require(key).ok()?;
+        catalog.activities[at].block_reason("清理")
+    }
+
+    /// Deletes one previewed empty session, checked again right before
+    /// removal: still unoccupied, still empty, and unchanged since the
+    /// preview. A file that is already gone counts as deleted.
+    pub(crate) fn delete_empty(&mut self, key: &str, previewed: &str) -> Result<Outcome> {
+        if self.gone(key)? {
+            return Ok(Outcome::default());
+        }
+        let (catalog, at) = self.require(key)?;
+        if let Some(reason) = catalog.activities[at].block_reason("清理") {
+            bail!(reason);
+        }
+        let session = &catalog.sessions[at];
+        ensure!(
+            is_empty_residue(session, &catalog.activities[at]),
+            "Pi 会话已有对话内容，请重新预览"
+        );
+        ensure!(
+            fingerprint(key, &session.path)? == previewed,
+            "Pi 会话已变化，请重新预览"
+        );
+        Ok(remove_session(&catalog.root, &session.path))
+    }
 }
 
 /// Empty means every line was read: a corrupt line or an unfinished last
@@ -1778,78 +1734,4 @@ fn is_empty_residue(session: &Session, activity: &SessionActivity) -> bool {
         && fold.read_warning.is_none()
         && fold.ends_with_newline
         && activity.occupancy == Occupancy::Inactive
-}
-
-/// Sessions with a valid header but no user or assistant message anywhere in
-/// the file, not held by any Pi process: summary, preview fingerprint, bytes.
-pub(crate) fn find_empty_inactive_sessions(
-    paths: &PiPaths,
-) -> Result<Vec<(ProviderSessionSummary, String, u64)>> {
-    let Some(catalog) = Catalog::read(paths, true)? else {
-        return Ok(Vec::new());
-    };
-    Ok((0..catalog.sessions.len())
-        .filter(|&at| is_empty_residue(&catalog.sessions[at], &catalog.activities[at]))
-        .filter_map(|at| {
-            let summary = catalog.summary(at);
-            let fingerprint = fingerprint(&summary.session_key, &summary.path).ok()?;
-            let (_, bytes) = session_delete::size(std::slice::from_ref(&summary.path));
-            Some((summary, fingerprint, bytes))
-        })
-        .collect())
-}
-
-pub(crate) fn empty_cleanup_block_reason(paths: &PiPaths, key: &str) -> Option<String> {
-    let (catalog, at) = Catalog::require(paths, true, key).ok()?;
-    catalog.activities[at].block_reason("清理")
-}
-
-pub(crate) struct EmptyCleanupRequest {
-    pub key: String,
-    pub confirmed: bool,
-    pub fingerprint: String,
-}
-
-pub(crate) struct EmptyCleanupResult {
-    pub deleted: bool,
-    pub bytes: u64,
-    pub residuals: Vec<String>,
-}
-
-/// Deletes previewed empty sessions. Each one is checked again right before
-/// removal: still unoccupied, still empty, and unchanged since the preview.
-pub(crate) fn execute_empty_cleanup_batch(
-    paths: &PiPaths,
-    requests: Vec<EmptyCleanupRequest>,
-) -> Vec<Result<EmptyCleanupResult>> {
-    let mut batch = DeleteBatch::new(paths);
-    requests
-        .into_iter()
-        .map(|request| {
-            ensure!(request.confirmed, "Pi 清理需要明确确认");
-            let expected = request.fingerprint.trim();
-            ensure!(!expected.is_empty(), "Pi 清理缺少预览指纹，请重新预览");
-            let (catalog, at) = batch
-                .require(&request.key)
-                .context("Pi 会话文件已不存在，请重新预览")?;
-            if let Some(reason) = catalog.activities[at].block_reason("清理") {
-                bail!(reason);
-            }
-            let session = &catalog.sessions[at];
-            ensure!(
-                is_empty_residue(session, &catalog.activities[at]),
-                "Pi 会话已有对话内容，请重新预览"
-            );
-            ensure!(
-                fingerprint(&request.key, &session.path)? == expected,
-                "Pi 会话已变化，请重新预览"
-            );
-            let outcome = remove_session(&catalog.root, &session.path);
-            Ok(EmptyCleanupResult {
-                deleted: outcome.residuals.is_empty(),
-                bytes: outcome.bytes,
-                residuals: outcome.residuals,
-            })
-        })
-        .collect()
 }

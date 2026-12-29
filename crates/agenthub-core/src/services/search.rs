@@ -1,12 +1,22 @@
+use std::{borrow::Cow, sync::Arc};
+
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{claude, codex, grok, platform::PlatformPaths, services::sessions::SessionProvider};
+use crate::{
+    antigravity, claude, codex, dsh, grok, grokbot, pi,
+    platform::PlatformPaths,
+    provider_sessions::{ProviderHistoryEvent, ProviderListRequest, ProviderSessionSummary},
+    services::sessions::SessionProvider,
+    user_message::{self, UserContextKind, UserMessage},
+};
 
 const MAX_QUERY_BYTES: usize = 512;
 const MAX_RESULTS: usize = 200;
 const MAX_SESSIONS: usize = 200;
+/// One more than is searched, so that a longer list is noticed.
+const LISTED_SESSIONS: usize = MAX_SESSIONS + 1;
 const MAX_CLAUDE_PAGES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +35,15 @@ pub struct SessionSearchRequest {
     pub query: String,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
+}
+
+impl SessionSearchRequest {
+    /// The one session to search, when the search is not over the whole provider.
+    fn thread(&self) -> Option<&str> {
+        self.session_key
+            .as_deref()
+            .filter(|_| self.scope == SearchScope::Thread)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -58,10 +77,10 @@ pub struct SearchUseCases {
     codex: codex::CodexPaths,
     grok: grok::GrokPaths,
     claude: claude::ClaudePaths,
-    antigravity: crate::antigravity::sessions::AntigravityPaths,
-    dsh: crate::dsh::DshPaths,
-    pi: crate::pi::PiPaths,
-    grokbot: Option<crate::grokbot::GrokBotPaths>,
+    antigravity: antigravity::sessions::AntigravityPaths,
+    dsh: dsh::DshPaths,
+    pi: pi::PiPaths,
+    grokbot: Option<grokbot::GrokBotPaths>,
 }
 
 impl SearchUseCases {
@@ -70,11 +89,11 @@ impl SearchUseCases {
             codex,
             grok: grok::GrokPaths::default_for_user()?,
             claude: claude::ClaudePaths::default_for_user()?,
-            antigravity: crate::antigravity::sessions::AntigravityPaths::default_for_user()?,
-            dsh: crate::dsh::DshPaths::default_for_user()?,
-            pi: crate::pi::PiPaths::default_for_user()?,
+            antigravity: antigravity::sessions::AntigravityPaths::default_for_user()?,
+            dsh: dsh::DshPaths::default_for_user()?,
+            pi: pi::PiPaths::default_for_user()?,
             grokbot: (platform.kind == crate::platform::PlatformKind::Macos)
-                .then(crate::grokbot::GrokBotPaths::default_for_user)
+                .then(grokbot::GrokBotPaths::default_for_user)
                 .transpose()?,
         })
     }
@@ -82,22 +101,16 @@ impl SearchUseCases {
     #[cfg(test)]
     pub(crate) fn with_grokbot_for_test(
         root: &std::path::Path,
-        grokbot: crate::grokbot::GrokBotPaths,
+        grokbot: grokbot::GrokBotPaths,
     ) -> Self {
+        let paths = crate::services::cleanup::UnifiedCleanupPaths::isolated(root);
         Self {
-            codex: codex::CodexPaths::new(root.join("codex")),
-            grok: grok::GrokPaths {
-                home: root.join("grok"),
-            },
-            claude: claude::ClaudePaths {
-                config: root.join("claude"),
-                projects: root.join("claude/projects"),
-            },
-            antigravity: crate::antigravity::sessions::AntigravityPaths::offline(root.join("ag")),
-            dsh: crate::dsh::DshPaths {
-                home: root.join("dsh"),
-            },
-            pi: crate::pi::PiPaths::at(root.join("pi")),
+            codex: paths.codex,
+            grok: paths.grok,
+            claude: paths.claude,
+            antigravity: paths.antigravity,
+            dsh: paths.dsh,
+            pi: paths.pi,
             grokbot: Some(grokbot),
         }
     }
@@ -105,462 +118,328 @@ impl SearchUseCases {
     pub fn search(&self, request: SessionSearchRequest) -> Result<SessionSearchResponse> {
         validate_request(&request)?;
         let needle = request.query.trim().to_lowercase();
-        let mut matches = Vec::new();
-        let mut warnings = Vec::new();
+        let mut hits = Hits::new(&needle);
         match request.provider {
-            SessionProvider::Grokbot => {
-                self.search_grokbot(&request, &needle, &mut matches, &mut warnings)?
-            }
-            SessionProvider::Codex => {
-                self.search_codex(&request, &needle, &mut matches, &mut warnings)?
-            }
-            SessionProvider::Claude => {
-                self.search_claude(&request, &needle, &mut matches, &mut warnings)?
-            }
-            SessionProvider::Grok => {
-                self.search_grok(&request, &needle, &mut matches, &mut warnings)?
-            }
-            SessionProvider::Antigravity => {
-                self.search_antigravity(&request, &needle, &mut matches, &mut warnings)?
-            }
-            SessionProvider::Dsh => {
-                self.search_dsh(&request, &needle, &mut matches, &mut warnings)?
-            }
-            SessionProvider::Pi => {
-                self.search_pi(&request, &needle, &mut matches, &mut warnings)?
-            }
+            SessionProvider::Codex => self.search_codex(&request, &mut hits)?,
+            SessionProvider::Grok => self.search_grok(&request, &mut hits)?,
+            SessionProvider::Claude => self.search_claude(&request, &mut hits)?,
+            SessionProvider::Antigravity => hits.provider(
+                &request,
+                |key| {
+                    antigravity::sessions::session_summary_without_storage(&self.antigravity, key)
+                },
+                |list| {
+                    antigravity::sessions::list_sessions_without_storage(&self.antigravity, list)
+                },
+                |key| antigravity::sessions::load_all_events(&self.antigravity, key),
+                user_message::literal_searchable_text,
+            )?,
+            SessionProvider::Dsh => hits.provider(
+                &request,
+                |key| dsh::sessions::session_summary_without_storage(&self.dsh, key),
+                |list| dsh::sessions::list_sessions_without_storage(&self.dsh, list),
+                |key| dsh::sessions::load_all_events(&self.dsh, key),
+                user_message::searchable_text,
+            )?,
+            SessionProvider::Pi => hits.provider(
+                &request,
+                |key| pi::sessions::session_summary_without_storage(&self.pi, key),
+                |list| pi::sessions::list_sessions_without_storage(&self.pi, list),
+                |key| pi::sessions::load_all_events(&self.pi, key),
+                user_message::searchable_text,
+            )?,
+            SessionProvider::Grokbot => hits = self.search_grokbot(&request, &needle)?,
         }
+        let Hits {
+            results, warnings, ..
+        } = hits;
         let offset = request
             .cursor
             .as_deref()
             .unwrap_or("0")
             .parse::<usize>()
             .context("无效的搜索游标")?;
-        ensure!(offset <= matches.len(), "搜索游标已失效，请重新搜索");
+        ensure!(offset <= results.len(), "搜索游标已失效，请重新搜索");
         let limit = request.limit.unwrap_or(50).clamp(1, MAX_RESULTS);
-        let end = (offset + limit).min(matches.len());
-        let next_cursor = (end < matches.len()).then(|| end.to_string());
+        let end = (offset + limit).min(results.len());
+        let next_cursor = (end < results.len()).then(|| end.to_string());
         Ok(SessionSearchResponse {
             provider: request.provider,
             scope: request.scope,
             query: request.query.trim().to_string(),
-            results: matches[offset..end].to_vec(),
+            results: results[offset..end].to_vec(),
             next_cursor,
-            truncated: matches.len() >= MAX_RESULTS,
+            truncated: results.len() >= MAX_RESULTS,
             warnings,
         })
     }
 
-    fn search_codex(
-        &self,
-        request: &SessionSearchRequest,
-        needle: &str,
-        output: &mut Vec<SessionSearchResult>,
-        warnings: &mut Vec<String>,
-    ) -> Result<()> {
-        let summaries = if request.scope == SearchScope::Thread {
-            codex::local_thread_summary(&self.codex, request.session_key.as_deref().unwrap())?
+    fn search_codex(&self, request: &SessionSearchRequest, hits: &mut Hits) -> Result<()> {
+        let summaries = match request.thread() {
+            Some(key) => codex::local_thread_summary(&self.codex, key)?
                 .into_iter()
-                .collect()
-        } else {
-            codex::list_threads_without_storage(&self.codex, false, None, MAX_SESSIONS)?
+                .collect(),
+            None => codex::list_threads_without_storage(&self.codex, false, None, LISTED_SESSIONS)?,
         };
-        Self::search_summaries(
-            needle,
+        hits.sessions(
             summaries,
-            |summary| {
-                (
-                    summary.id.as_str(),
-                    summary.id.as_str(),
-                    summary.title.as_str(),
-                    summary.cwd.clone(),
-                    summary.updated_at.clone(),
-                )
+            |summary| Session {
+                key: &summary.id,
+                id: &summary.id,
+                title: &summary.title,
+                cwd: summary.cwd.as_deref(),
+                updated_at: summary.updated_at.as_deref(),
             },
-            |summary, output| {
+            |hits, summary, session| {
                 codex::visit_search_blocks(summary, |block| {
-                    if output.len() >= MAX_RESULTS {
-                        return false;
-                    }
-                    let corpus = codex_block_corpus(block);
-                    if let Some(snippet) = find_snippet(&corpus, needle) {
-                        push_result(
-                            output,
-                            &summary.id,
-                            &summary.id,
-                            &summary.title,
-                            summary.cwd.clone(),
-                            &block.kind,
-                            block.id.clone(),
-                            snippet,
-                            block.created_at.clone(),
-                        );
-                    }
-                    output.len() < MAX_RESULTS
+                    hits.check(
+                        session,
+                        &block.kind,
+                        &block.id,
+                        &codex_block_corpus(block),
+                        block.created_at.as_deref(),
+                    )
                 })
             },
-            output,
-            warnings,
         )
     }
 
-    fn search_grok(
-        &self,
-        request: &SessionSearchRequest,
-        needle: &str,
-        output: &mut Vec<SessionSearchResult>,
-        warnings: &mut Vec<String>,
-    ) -> Result<()> {
-        let summaries = if request.scope == SearchScope::Thread {
-            vec![grok::grok_session_summary(
-                &self.grok,
-                request.session_key.as_deref().unwrap(),
-            )?]
-        } else {
-            grok::list_grok_sessions_without_storage(&self.grok, MAX_SESSIONS, None)?
+    fn search_grok(&self, request: &SessionSearchRequest, hits: &mut Hits) -> Result<()> {
+        let summaries = match request.thread() {
+            Some(key) => vec![grok::grok_session_summary(&self.grok, key)?],
+            None => grok::list_grok_sessions_without_storage(&self.grok, LISTED_SESSIONS, None)?,
         };
-        Self::search_summaries(
-            needle,
+        hits.sessions(
             summaries,
-            |summary| {
-                (
-                    summary.id.as_str(),
-                    summary.id.as_str(),
-                    summary.title.as_str(),
-                    Some(summary.cwd.clone()),
-                    summary.updated_at.clone(),
-                )
+            |summary| Session {
+                key: &summary.id,
+                id: &summary.id,
+                title: &summary.title,
+                cwd: Some(&summary.cwd),
+                updated_at: summary.updated_at.as_deref(),
             },
-            |summary, output| {
+            |hits, summary, session| {
                 grok::visit_search_events(&summary.path, |index, event| {
-                    if output.len() >= MAX_RESULTS {
-                        return false;
-                    }
-                    let corpus = grok_event_corpus(event);
-                    if let Some(snippet) = find_snippet(&corpus, needle) {
-                        let position = event.call_id.clone().unwrap_or_else(|| {
-                            if event.id.is_empty() {
-                                format!("event:{index}")
-                            } else {
-                                event.id.clone()
-                            }
-                        });
-                        push_result(
-                            output,
-                            &summary.id,
-                            &summary.id,
-                            &summary.title,
-                            Some(summary.cwd.clone()),
-                            &event.kind,
-                            position,
-                            snippet,
-                            event.timestamp.clone(),
-                        );
-                    }
-                    output.len() < MAX_RESULTS
+                    let position = match &event.call_id {
+                        Some(call) => Cow::Borrowed(call.as_str()),
+                        None if event.id.is_empty() => format!("event:{index}").into(),
+                        None => Cow::Borrowed(event.id.as_str()),
+                    };
+                    hits.check(
+                        session,
+                        &event.kind,
+                        &position,
+                        &grok_event_corpus(event),
+                        event.timestamp.as_deref(),
+                    )
                 })
             },
-            output,
-            warnings,
         )
     }
 
-    fn search_claude(
-        &self,
-        request: &SessionSearchRequest,
-        needle: &str,
-        output: &mut Vec<SessionSearchResult>,
-        warnings: &mut Vec<String>,
-    ) -> Result<()> {
-        let summaries = if request.scope == SearchScope::Thread {
-            vec![claude::claude_session_summary_without_storage(
+    fn search_claude(&self, request: &SessionSearchRequest, hits: &mut Hits) -> Result<()> {
+        let summaries = match request.thread() {
+            Some(key) => vec![claude::claude_session_summary_without_storage(
                 &self.claude,
-                request.session_key.as_deref().unwrap(),
-            )?]
-        } else {
-            claude::list_claude_sessions_without_storage(&self.claude, MAX_SESSIONS, None)?
+                key,
+            )?],
+            None => {
+                claude::list_claude_sessions_without_storage(&self.claude, LISTED_SESSIONS, None)?
+            }
         };
-        Self::search_summaries(
-            needle,
+        hits.sessions(
             summaries,
-            |summary| {
-                (
-                    summary.session_key.as_str(),
-                    summary.id.as_str(),
-                    summary.title.as_str(),
-                    Some(summary.cwd.clone()),
-                    summary.updated_at.clone(),
-                )
+            |summary| Session {
+                key: &summary.session_key,
+                id: &summary.id,
+                title: &summary.title,
+                cwd: Some(&summary.cwd),
+                updated_at: summary.updated_at.as_deref(),
             },
-            |summary, output| {
+            |hits, summary, session| {
                 claude::visit_search_events(
                     &self.claude,
                     &summary.session_key,
                     MAX_CLAUDE_PAGES,
                     |event| {
-                        if output.len() >= MAX_RESULTS {
-                            return Ok(false);
-                        }
-                        let corpus = claude_event_corpus(event);
-                        if let Some(snippet) = find_snippet(&corpus, needle) {
-                            push_result(
-                                output,
-                                &summary.session_key,
-                                &summary.id,
-                                &summary.title,
-                                Some(summary.cwd.clone()),
-                                &event.kind,
-                                event.id.clone(),
-                                snippet,
-                                event.timestamp.clone(),
-                            );
-                        }
-                        Ok(output.len() < MAX_RESULTS)
+                        Ok(hits.check(
+                            session,
+                            &event.kind,
+                            &event.id,
+                            &claude_event_corpus(event),
+                            event.timestamp.as_deref(),
+                        ))
                     },
                 )
             },
-            output,
-            warnings,
         )
     }
 
-    fn search_antigravity(
+    fn search_grokbot<'a>(
         &self,
         request: &SessionSearchRequest,
-        needle: &str,
-        output: &mut Vec<SessionSearchResult>,
-        warnings: &mut Vec<String>,
-    ) -> Result<()> {
-        let summaries = if request.scope == SearchScope::Thread {
-            vec![
-                crate::antigravity::sessions::session_summary_without_storage(
-                    &self.antigravity,
-                    request.session_key.as_deref().unwrap(),
-                )?,
-            ]
-        } else {
-            crate::antigravity::sessions::list_sessions_without_storage(
-                &self.antigravity,
-                &crate::provider_sessions::ProviderListRequest {
-                    limit: Some(MAX_SESSIONS),
-                    ..Default::default()
-                },
-            )?
-        };
-        self.search_provider_events(
-            request,
-            needle,
-            summaries,
-            |key| crate::antigravity::sessions::load_all_events(&self.antigravity, key),
-            true,
-            output,
-            warnings,
-        )
-    }
-
-    fn search_dsh(
-        &self,
-        request: &SessionSearchRequest,
-        needle: &str,
-        output: &mut Vec<SessionSearchResult>,
-        warnings: &mut Vec<String>,
-    ) -> Result<()> {
-        let summaries = if request.scope == SearchScope::Thread {
-            vec![crate::dsh::sessions::session_summary_without_storage(
-                &self.dsh,
-                request.session_key.as_deref().unwrap(),
-            )?]
-        } else {
-            crate::dsh::sessions::list_sessions_without_storage(
-                &self.dsh,
-                &crate::provider_sessions::ProviderListRequest {
-                    limit: Some(MAX_SESSIONS),
-                    ..Default::default()
-                },
-            )?
-        };
-        self.search_provider_events(
-            request,
-            needle,
-            summaries,
-            |key| crate::dsh::sessions::load_all_events(&self.dsh, key),
-            false,
-            output,
-            warnings,
-        )
-    }
-
-    fn search_pi(
-        &self,
-        request: &SessionSearchRequest,
-        needle: &str,
-        output: &mut Vec<SessionSearchResult>,
-        warnings: &mut Vec<String>,
-    ) -> Result<()> {
-        let summaries = if request.scope == SearchScope::Thread {
-            vec![crate::pi::sessions::session_summary_without_storage(
-                &self.pi,
-                request.session_key.as_deref().unwrap(),
-            )?]
-        } else {
-            crate::pi::sessions::list_sessions_without_storage(
-                &self.pi,
-                &crate::provider_sessions::ProviderListRequest {
-                    limit: Some(MAX_SESSIONS),
-                    ..Default::default()
-                },
-            )?
-        };
-        self.search_provider_events(
-            request,
-            needle,
-            summaries,
-            |key| crate::pi::sessions::load_all_events(&self.pi, key),
-            false,
-            output,
-            warnings,
-        )
-    }
-
-    fn search_grokbot(
-        &self,
-        request: &SessionSearchRequest,
-        needle: &str,
-        output: &mut Vec<SessionSearchResult>,
-        warnings: &mut Vec<String>,
-    ) -> Result<()> {
-        let paths = self
-            .grokbot
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Grok Bot 仅限本机"))?;
-        let thread_key =
-            (request.scope == SearchScope::Thread).then(|| request.session_key.as_deref().unwrap());
-        for _ in 0..crate::grokbot::GROKBOT_VERIFY_ATTEMPTS {
-            let (summaries, mut search_roster) =
-                crate::grokbot::prepare_search(paths, thread_key, MAX_SESSIONS)?;
-            let mut attempt_matches = Vec::new();
-            let mut attempt_warnings = Vec::new();
-            match self.search_provider_events(
-                request,
-                needle,
+        needle: &'a str,
+    ) -> Result<Hits<'a>> {
+        let paths = self.grokbot.as_ref().context("Grok Bot 仅限本机")?;
+        for _ in 0..grokbot::GROKBOT_VERIFY_ATTEMPTS {
+            let (summaries, mut roster) =
+                grokbot::prepare_search(paths, request.thread(), LISTED_SESSIONS)?;
+            let mut hits = Hits::new(needle);
+            match hits.provider_events(
                 summaries,
-                |key| crate::grokbot::load_all_events_for_search(paths, &mut search_roster, key),
-                false,
-                &mut attempt_matches,
-                &mut attempt_warnings,
+                |key| grokbot::load_all_events_for_search(paths, &mut roster, key),
+                user_message::searchable_text,
             ) {
-                Ok(()) => {}
-                Err(err) if err.is::<crate::grokbot::GrokBotAccountChanged>() => continue,
-                Err(err) => return Err(err),
+                Err(err) if err.is::<grokbot::GrokBotAccountChanged>() => continue,
+                outcome => outcome?,
             }
-            if crate::grokbot::verify_search_scope_unchanged(paths, &search_roster)? {
-                *output = attempt_matches;
-                *warnings = attempt_warnings;
-                return Ok(());
+            if grokbot::verify_search_scope_unchanged(paths, &roster)? {
+                return Ok(hits);
             }
         }
         anyhow::bail!("Grok Bot 当前账户已切换，请重新搜索")
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn search_provider_events(
-        &self,
-        _request: &SessionSearchRequest,
-        needle: &str,
-        summaries: Vec<crate::provider_sessions::ProviderSessionSummary>,
-        mut load: impl FnMut(
-            &str,
-        ) -> Result<
-            std::sync::Arc<Vec<crate::provider_sessions::ProviderHistoryEvent>>,
-        >,
-        literal_user: bool,
-        output: &mut Vec<SessionSearchResult>,
-        warnings: &mut Vec<String>,
-    ) -> Result<()> {
-        Self::search_summaries(
+/// What a result repeats of the session it was found in.
+struct Session<'a> {
+    key: &'a str,
+    id: &'a str,
+    title: &'a str,
+    cwd: Option<&'a str>,
+    updated_at: Option<&'a str>,
+}
+
+struct Hits<'a> {
+    needle: &'a str,
+    results: Vec<SessionSearchResult>,
+    warnings: Vec<String>,
+}
+
+impl<'a> Hits<'a> {
+    fn new(needle: &'a str) -> Self {
+        Self {
             needle,
+            results: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Records a match in `corpus`; false once no further result fits.
+    fn check(
+        &mut self,
+        session: &Session,
+        kind: &str,
+        position: &str,
+        corpus: &str,
+        timestamp: Option<&str>,
+    ) -> bool {
+        if let Some(snippet) = find_snippet(corpus, self.needle) {
+            let result_id = format!("{}:{position}:{kind}", session.key);
+            if !self.results.iter().any(|item| item.result_id == result_id) {
+                self.results.push(SessionSearchResult {
+                    result_id,
+                    session_key: session.key.to_owned(),
+                    native_id: session.id.to_owned(),
+                    title: session.title.to_owned(),
+                    cwd: session.cwd.map(str::to_owned),
+                    match_kind: kind.to_owned(),
+                    position_key: position.to_owned(),
+                    snippet,
+                    timestamp: timestamp.map(str::to_owned),
+                });
+            }
+        }
+        self.results.len() < MAX_RESULTS
+    }
+
+    fn sessions<S>(
+        &mut self,
+        summaries: Vec<S>,
+        session_of: impl Fn(&S) -> Session<'_>,
+        mut visit_body: impl FnMut(&mut Self, &S, &Session) -> Result<()>,
+    ) -> Result<()> {
+        if summaries.len() > MAX_SESSIONS {
+            self.warn("会话较多，仅搜索最近 200 个会话");
+        }
+        for summary in summaries.iter().take(MAX_SESSIONS) {
+            let session = session_of(summary);
+            let metadata = [session.title, session.id, session.cwd.unwrap_or_default()].join(" ");
+            if !self.check(
+                &session,
+                "metadata",
+                "session",
+                &strip_memory_metadata(&metadata),
+                session.updated_at,
+            ) {
+                break;
+            }
+            match visit_body(self, summary, &session) {
+                Err(err) if err.is::<grokbot::GrokBotAccountChanged>() => return Err(err),
+                Err(_) => self.warn("部分记录无法读取，已跳过"),
+                Ok(()) => {}
+            }
+            if self.results.len() >= MAX_RESULTS {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn provider(
+        &mut self,
+        request: &SessionSearchRequest,
+        summary: impl FnOnce(&str) -> Result<ProviderSessionSummary>,
+        list: impl FnOnce(&ProviderListRequest) -> Result<Vec<ProviderSessionSummary>>,
+        load: impl FnMut(&str) -> Result<Arc<Vec<ProviderHistoryEvent>>>,
+        user_text: fn(&str) -> String,
+    ) -> Result<()> {
+        let summaries = match request.thread() {
+            Some(key) => vec![summary(key)?],
+            None => list(&ProviderListRequest {
+                limit: Some(LISTED_SESSIONS),
+                ..Default::default()
+            })?,
+        };
+        self.provider_events(summaries, load, user_text)
+    }
+
+    fn provider_events(
+        &mut self,
+        summaries: Vec<ProviderSessionSummary>,
+        mut load: impl FnMut(&str) -> Result<Arc<Vec<ProviderHistoryEvent>>>,
+        user_text: fn(&str) -> String,
+    ) -> Result<()> {
+        self.sessions(
             summaries,
-            |summary| {
-                (
-                    summary.session_key.as_str(),
-                    summary.id.as_str(),
-                    summary.title.as_str(),
-                    (!summary.cwd.is_empty()).then(|| summary.cwd.clone()),
-                    summary.updated_at.clone(),
-                )
+            |summary| Session {
+                key: &summary.session_key,
+                id: &summary.id,
+                title: &summary.title,
+                cwd: Some(summary.cwd.as_str()).filter(|cwd| !cwd.is_empty()),
+                updated_at: summary.updated_at.as_deref(),
             },
-            |summary, output| {
-                let events = load(&summary.session_key)?;
-                let cwd = (!summary.cwd.is_empty()).then(|| summary.cwd.clone());
-                for event in events.iter() {
-                    if output.len() >= MAX_RESULTS {
+            |hits, _, session| {
+                for event in load(session.key)?.iter() {
+                    if !hits.check(
+                        session,
+                        &event.kind,
+                        &event.id,
+                        &provider_event_corpus(event, user_text),
+                        event.timestamp.as_deref(),
+                    ) {
                         break;
-                    }
-                    let corpus = provider_event_corpus(event, literal_user);
-                    if let Some(snippet) = find_snippet(&corpus, needle) {
-                        push_result(
-                            output,
-                            &summary.session_key,
-                            &summary.id,
-                            &summary.title,
-                            cwd.clone(),
-                            &event.kind,
-                            event.id.clone(),
-                            snippet,
-                            event.timestamp.clone(),
-                        );
                     }
                 }
                 Ok(())
             },
-            output,
-            warnings,
         )
     }
 
-    fn search_summaries<S>(
-        needle: &str,
-        summaries: Vec<S>,
-        meta_of: impl Fn(&S) -> (&str, &str, &str, Option<String>, Option<String>),
-        mut visit_body: impl FnMut(&S, &mut Vec<SessionSearchResult>) -> Result<()>,
-        output: &mut Vec<SessionSearchResult>,
-        warnings: &mut Vec<String>,
-    ) -> Result<()> {
-        for summary in summaries {
-            if output.len() >= MAX_RESULTS {
-                break;
-            }
-            let (session_key, id, title, cwd, updated_at) = meta_of(&summary);
-            let metadata = strip_memory_metadata(&format!(
-                "{} {} {}",
-                title,
-                id,
-                cwd.as_deref().unwrap_or_default()
-            ));
-            if contains_folded(&metadata, needle) {
-                push_metadata(
-                    output,
-                    session_key,
-                    id,
-                    title,
-                    cwd,
-                    &metadata,
-                    needle,
-                    updated_at,
-                );
-            }
-            if output.len() >= MAX_RESULTS {
-                break;
-            }
-            match visit_body(&summary, output) {
-                Ok(()) => {}
-                Err(err) if err.is::<crate::grokbot::GrokBotAccountChanged>() => {
-                    return Err(err);
-                }
-                Err(_) => push_warning(warnings),
-            }
+    fn warn(&mut self, text: &str) {
+        if !self.warnings.iter().any(|warning| warning == text) {
+            self.warnings.push(text.to_owned());
         }
-        Ok(())
     }
 }
 
@@ -586,84 +465,44 @@ fn validate_request(request: &SessionSearchRequest) -> Result<()> {
     Ok(())
 }
 
-fn provider_event_corpus(
-    event: &crate::provider_sessions::ProviderHistoryEvent,
-    literal_user: bool,
+/// What the providers' events share: a compaction is found by its summary and a user message by
+/// what the user sees of it; `other` adds the visible parts of anything else.
+fn corpus(
+    kind: &str,
+    from_user: bool,
+    text: Option<&str>,
+    detail: Option<&str>,
+    message: Option<&UserMessage>,
+    user_text: fn(&str) -> String,
+    other: impl FnOnce(&mut String),
 ) -> String {
-    if matches!(event.kind.as_str(), "compaction" | "branch_summary") {
-        let text = event
-            .detail
-            .as_deref()
-            .or(event.text.as_deref())
-            .unwrap_or_default();
-        return strip_memory_metadata(text);
-    }
     let mut buf = String::new();
-    if let Some(user) = &event.user_message {
-        let text = if literal_user {
-            crate::user_message::literal_searchable_text(&user.text)
-        } else {
-            crate::user_message::searchable_text(&user.text)
-        };
-        buf.push_str(&text);
-        for block in &user.context_blocks {
-            if block.kind == crate::user_message::UserContextKind::Instructions {
+    if matches!(kind, "compaction" | "branch_summary") {
+        buf.push_str(detail.or(text).unwrap_or_default());
+    } else if let Some(message) = message {
+        buf.push_str(&user_text(&message.text));
+        for block in &message.context_blocks {
+            if block.kind == UserContextKind::Instructions {
                 push_non_empty(&mut buf, block.text.as_str());
             }
         }
-        for attachment in &user.attachments {
+        for attachment in &message.attachments {
             push_non_empty(&mut buf, attachment.name.as_str());
         }
-    } else if event.role.as_deref() == Some("user")
-        || matches!(event.kind.as_str(), "user_message" | "user_message_chunk")
-    {
-        let raw = event.text.as_deref().unwrap_or("");
-        buf.push_str(&if literal_user {
-            crate::user_message::literal_searchable_text(raw)
-        } else {
-            crate::user_message::searchable_text(raw)
-        });
+    } else if from_user || matches!(kind, "user_message" | "user_message_chunk") {
+        buf.push_str(&user_text(text.unwrap_or_default()));
     } else {
-        if matches!(event.kind.as_str(), "tool_call" | "tool_result") && event.role != event.text {
-            push_non_empty(&mut buf, event.role.as_deref());
-        }
-        push_non_empty(&mut buf, event.text.as_deref());
-        push_non_empty(&mut buf, event.detail.as_deref());
-        push_non_empty(&mut buf, event.result.as_deref());
-        if let Some(sub) = &event.subagent {
-            push_subagent_corpus(&mut buf, sub);
-        }
+        other(&mut buf);
     }
-    strip_memory_metadata(&buf)
+    without_memory_metadata(&buf).unwrap_or(buf)
 }
 
 fn push_non_empty<'a>(buf: &mut String, s: impl Into<Option<&'a str>>) {
-    if let Some(text) = s.into() {
-        if !text.trim().is_empty() {
-            if !buf.is_empty() {
-                buf.push('\n');
-            }
-            buf.push_str(text);
-        }
-    }
-}
-
-fn push_user_message_corpus(buf: &mut String, user: &crate::user_message::UserMessage) {
-    let text = crate::user_message::searchable_text(&user.text);
-    buf.push_str(&text);
-    for block in &user.context_blocks {
-        if block.kind == crate::user_message::UserContextKind::Instructions {
-            if !buf.is_empty() {
-                buf.push('\n');
-            }
-            buf.push_str(&block.text);
-        }
-    }
-    for attachment in &user.attachments {
+    if let Some(text) = s.into().filter(|text| !text.trim().is_empty()) {
         if !buf.is_empty() {
             buf.push('\n');
         }
-        buf.push_str(&attachment.name);
+        buf.push_str(text);
     }
 }
 
@@ -674,137 +513,113 @@ fn push_subagent_corpus(buf: &mut String, sub: &codex::subagents::SubagentActivi
     push_non_empty(buf, sub.delegation.as_deref());
 }
 
+fn provider_event_corpus(event: &ProviderHistoryEvent, user_text: fn(&str) -> String) -> String {
+    corpus(
+        &event.kind,
+        event.role.as_deref() == Some("user"),
+        event.text.as_deref(),
+        event.detail.as_deref(),
+        event.user_message.as_ref(),
+        user_text,
+        |buf| {
+            if matches!(event.kind.as_str(), "tool_call" | "tool_result")
+                && event.role != event.text
+            {
+                push_non_empty(buf, event.role.as_deref());
+            }
+            push_non_empty(buf, event.text.as_deref());
+            push_non_empty(buf, event.detail.as_deref());
+            push_non_empty(buf, event.result.as_deref());
+            if let Some(sub) = &event.subagent {
+                push_subagent_corpus(buf, sub);
+            }
+        },
+    )
+}
+
 fn codex_block_corpus(block: &codex::MessageBlock) -> String {
-    if matches!(block.kind.as_str(), "compaction" | "branch_summary") {
-        return strip_memory_metadata(block.text.as_deref().unwrap_or_default());
-    }
-    let mut buf = String::new();
-    if let Some(user) = &block.user_message {
-        push_user_message_corpus(&mut buf, user);
-    } else if block.role == "user"
-        || matches!(block.kind.as_str(), "user_message" | "user_message_chunk")
-    {
-        buf.push_str(&crate::user_message::searchable_text(
-            block.text.as_deref().unwrap_or(""),
-        ));
-    } else {
-        if let Some(sub) = &block.subagent {
-            push_subagent_corpus(&mut buf, sub);
-        }
-        push_non_empty(&mut buf, block.tool_name.as_deref());
-        push_non_empty(&mut buf, block.text.as_deref());
-        push_non_empty(&mut buf, block.summary.as_deref());
-        push_non_empty(&mut buf, block.input.as_deref());
-        for ans in &block.answers {
-            for a in &ans.answers {
-                push_non_empty(&mut buf, a.as_str());
+    corpus(
+        &block.kind,
+        block.role == "user",
+        block.text.as_deref(),
+        None,
+        block.user_message.as_ref(),
+        user_message::searchable_text,
+        |buf| {
+            if let Some(sub) = &block.subagent {
+                push_subagent_corpus(buf, sub);
             }
-            push_non_empty(&mut buf, ans.note.as_deref());
-        }
-        for q in &block.questions {
-            push_non_empty(&mut buf, q.header.as_deref());
-            push_non_empty(&mut buf, q.question.as_str());
-            for opt in &q.options {
-                push_non_empty(&mut buf, opt.label.as_str());
-                push_non_empty(&mut buf, opt.description.as_deref());
+            push_non_empty(buf, block.tool_name.as_deref());
+            push_non_empty(buf, block.text.as_deref());
+            push_non_empty(buf, block.summary.as_deref());
+            push_non_empty(buf, block.input.as_deref());
+            for answer in &block.answers {
+                for text in &answer.answers {
+                    push_non_empty(buf, text.as_str());
+                }
+                push_non_empty(buf, answer.note.as_deref());
             }
-        }
-    }
-    strip_memory_metadata(&buf)
+            for question in &block.questions {
+                push_non_empty(buf, question.header.as_deref());
+                push_non_empty(buf, question.question.as_str());
+                for option in &question.options {
+                    push_non_empty(buf, option.label.as_str());
+                    push_non_empty(buf, option.description.as_deref());
+                }
+            }
+        },
+    )
 }
 
 fn claude_event_corpus(event: &claude::ClaudeHistoryEvent) -> String {
-    if matches!(event.kind.as_str(), "compaction" | "branch_summary") {
-        let text = event
-            .detail
-            .as_deref()
-            .or(event.text.as_deref())
-            .unwrap_or_default();
-        return strip_memory_metadata(text);
-    }
-    let mut buf = String::new();
-    if let Some(user) = &event.user_message {
-        push_user_message_corpus(&mut buf, user);
-    } else if event.role.as_deref() == Some("user")
-        || matches!(event.kind.as_str(), "user_message" | "user_message_chunk")
-    {
-        buf.push_str(&crate::user_message::searchable_text(
-            event.text.as_deref().unwrap_or(""),
-        ));
-    } else {
-        if matches!(
-            event.kind.as_str(),
-            "tool_call" | "tool_result" | "tool_reference"
-        ) && event.role != event.text
-        {
-            push_non_empty(&mut buf, event.role.as_deref());
-        }
-        push_non_empty(&mut buf, event.text.as_deref());
-        push_non_empty(&mut buf, event.detail.as_deref());
-        push_non_empty(&mut buf, event.result.as_deref());
-    }
-    strip_memory_metadata(&buf)
+    corpus(
+        &event.kind,
+        event.role.as_deref() == Some("user"),
+        event.text.as_deref(),
+        event.detail.as_deref(),
+        event.user_message.as_ref(),
+        user_message::searchable_text,
+        |buf| {
+            if matches!(
+                event.kind.as_str(),
+                "tool_call" | "tool_result" | "tool_reference"
+            ) && event.role != event.text
+            {
+                push_non_empty(buf, event.role.as_deref());
+            }
+            push_non_empty(buf, event.text.as_deref());
+            push_non_empty(buf, event.detail.as_deref());
+            push_non_empty(buf, event.result.as_deref());
+        },
+    )
 }
 
 fn grok_event_corpus(event: &grok::GrokHistoryEvent) -> String {
-    if matches!(event.kind.as_str(), "compaction" | "branch_summary") {
-        let text = event
-            .detail
-            .as_deref()
-            .or(event.text.as_deref())
-            .unwrap_or_default();
-        return strip_memory_metadata(text);
-    }
-    let mut buf = String::new();
-    if let Some(user) = &event.user_message {
-        push_user_message_corpus(&mut buf, user);
-    } else if matches!(event.kind.as_str(), "user_message" | "user_message_chunk") {
-        buf.push_str(&crate::user_message::searchable_text(
-            event.text.as_deref().unwrap_or(""),
-        ));
-    } else {
-        push_non_empty(&mut buf, event.text.as_deref());
-        if event.kind.starts_with("tool_") && event.method.as_deref() != Some("session/update") {
-            push_non_empty(&mut buf, event.method.as_deref());
-        }
-        push_non_empty(&mut buf, event.detail.as_deref());
-    }
-    strip_memory_metadata(&buf)
+    corpus(
+        &event.kind,
+        false,
+        event.text.as_deref(),
+        event.detail.as_deref(),
+        event.user_message.as_ref(),
+        user_message::searchable_text,
+        |buf| {
+            push_non_empty(buf, event.text.as_deref());
+            if event.kind.starts_with("tool_") && event.method.as_deref() != Some("session/update")
+            {
+                push_non_empty(buf, event.method.as_deref());
+            }
+            push_non_empty(buf, event.detail.as_deref());
+        },
+    )
 }
 
-fn push_warning(warnings: &mut Vec<String>) {
-    if warnings.len() < 8
-        && !warnings
-            .iter()
-            .any(|warning| warning == "部分记录无法读取，已跳过")
-    {
-        warnings.push("部分记录无法读取，已跳过".to_string());
-    }
-}
-
-fn find_ascii_case_insensitive_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    if haystack.len() < needle.len() {
-        return None;
-    }
-    let first_lower = needle[0].to_ascii_lowercase();
-    let first_upper = needle[0].to_ascii_uppercase();
-    let max_start = haystack.len() - needle.len();
-    for i in 0..=max_start {
-        let b = haystack[i];
-        if (b == first_lower || b == first_upper)
-            && haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(&needle[1..])
-        {
-            return Some(i);
-        }
-    }
-    None
-}
-
-fn contains_ascii_case_insensitive_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    find_ascii_case_insensitive_bytes(haystack, needle).is_some()
+fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let (first, rest) = needle.split_first()?;
+    let starts = haystack.len().checked_sub(rest.len())?;
+    haystack[..starts].iter().enumerate().position(|(i, byte)| {
+        byte.eq_ignore_ascii_case(first)
+            && haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
+    })
 }
 
 /// True when `c` has no Unicode uppercase equivalents that fold into it (e.g. CJK/Hangul/Kana/digits).
@@ -821,38 +636,41 @@ fn has_ascii_folding_non_ascii(haystack: &str) -> bool {
         .any(|c| matches!(c, '\u{0130}' | '\u{017F}' | '\u{212A}'))
 }
 
-pub(crate) fn contains_folded_str(haystack: &str, needle_lower: &str) -> bool {
-    contains_folded(haystack, needle_lower)
+/// Where a lowercase needle starts, or `None` when only a folded copy of the haystack can tell.
+fn find_unfolded(haystack: &str, needle: &str) -> Option<Option<usize>> {
+    if needle.is_ascii() {
+        (haystack.is_ascii() || !has_ascii_folding_non_ascii(haystack))
+            .then(|| find_ascii_case_insensitive(haystack.as_bytes(), needle.as_bytes()))
+    } else {
+        needle
+            .chars()
+            .all(is_caseless_non_combining_char)
+            .then(|| haystack.find(needle))
+    }
 }
 
-fn contains_folded(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if needle_lower.is_ascii() {
-        if haystack.is_ascii() || !has_ascii_folding_non_ascii(haystack) {
-            return contains_ascii_case_insensitive_bytes(
-                haystack.as_bytes(),
-                needle_lower.as_bytes(),
-            );
-        }
-    } else if needle_lower.chars().all(is_caseless_non_combining_char) {
-        return haystack.contains(needle_lower);
-    }
-    haystack.to_lowercase().contains(needle_lower)
+/// `needle_lower` is lowercase and not empty.
+pub(crate) fn contains_folded_str(haystack: &str, needle_lower: &str) -> bool {
+    find_unfolded(haystack, needle_lower).map_or_else(
+        || haystack.to_lowercase().contains(needle_lower),
+        |hit| hit.is_some(),
+    )
 }
 
 fn might_contain_memory_metadata(bytes: &[u8]) -> bool {
-    contains_ascii_case_insensitive_bytes(bytes, b"memory_citation")
-        || contains_ascii_case_insensitive_bytes(bytes, b"oai-mem-citation")
-        || contains_ascii_case_insensitive_bytes(bytes, b"citation_entries")
-        || contains_ascii_case_insensitive_bytes(bytes, b"rollout_ids")
-        || contains_ascii_case_insensitive_bytes(bytes, b"<external_codex_apps_")
+    ["citation", "rollout_ids", "<external_codex_apps_"]
+        .iter()
+        .any(|token| find_ascii_case_insensitive(bytes, token.as_bytes()).is_some())
 }
 
-pub(crate) fn strip_memory_metadata(input: &str) -> String {
+pub(crate) fn strip_memory_metadata(input: &str) -> Cow<'_, str> {
+    without_memory_metadata(input).map_or(Cow::Borrowed(input), Cow::Owned)
+}
+
+/// `None` when the text has nothing to leave out.
+fn without_memory_metadata(input: &str) -> Option<String> {
     if !might_contain_memory_metadata(input.as_bytes()) {
-        return input.to_owned();
+        return None;
     }
     let mut result = String::with_capacity(input.len());
     let mut fence: Option<(u8, usize)> = None;
@@ -907,25 +725,21 @@ pub(crate) fn strip_memory_metadata(input: &str) -> String {
                 continue;
             }
         }
+        let next_char = cursor + input[cursor..].chars().next().map_or(1, char::len_utf8);
         if !metadata_depth.is_empty() {
-            let token = &lower[cursor..];
-            if let Some((true, name, end)) = match_metadata_tag(token) {
-                if let Some(index) = metadata_depth.iter().rposition(|item| *item == name) {
-                    metadata_depth.truncate(index);
+            cursor = match match_metadata_tag(&lower[cursor..]) {
+                Some((true, name, end)) => {
+                    if let Some(index) = metadata_depth.iter().rposition(|item| *item == name) {
+                        metadata_depth.truncate(index);
+                    }
+                    cursor + end
                 }
-                cursor += end;
-                continue;
-            }
-            if let Some((false, name, end)) = match_metadata_tag(token) {
-                metadata_depth.push(name);
-                cursor += end;
-                continue;
-            }
-            cursor += input[cursor..]
-                .chars()
-                .next()
-                .map(char::len_utf8)
-                .unwrap_or(1);
+                Some((false, name, end)) => {
+                    metadata_depth.push(name);
+                    cursor + end
+                }
+                None => next_char,
+            };
             continue;
         }
         if input[cursor..].starts_with('`') {
@@ -946,29 +760,15 @@ pub(crate) fn strip_memory_metadata(input: &str) -> String {
                 continue;
             }
         }
-        if let Some((closing, name, end)) = match_metadata_tag(&lower[cursor..]) {
-            if !closing {
-                metadata_depth.push(name);
-                cursor += end;
-                continue;
-            }
+        if let Some((false, name, end)) = match_metadata_tag(&lower[cursor..]) {
+            metadata_depth.push(name);
+            cursor += end;
+            continue;
         }
-        result.push_str(
-            &input[cursor
-                ..cursor
-                    + input[cursor..]
-                        .chars()
-                        .next()
-                        .map(char::len_utf8)
-                        .unwrap_or(1)],
-        );
-        cursor += input[cursor..]
-            .chars()
-            .next()
-            .map(char::len_utf8)
-            .unwrap_or(1);
+        result.push_str(&input[cursor..next_char]);
+        cursor = next_char;
     }
-    result
+    Some(result)
 }
 
 // Match only the complete native transport envelope. Examples and incomplete
@@ -1022,14 +822,9 @@ fn match_metadata_tag(input: &str) -> Option<(bool, &'static str, usize)> {
     if closing {
         cursor += 1;
     }
-    let names: [(&str, &str); 3] = [
-        ("oai-mem-citation", "oai-mem-citation"),
-        ("citation_entries", "citation_entries"),
-        ("rollout_ids", "rollout_ids"),
-    ];
-    let (_, name) = names
-        .iter()
-        .find(|(prefix, _)| input[cursor..].starts_with(prefix))?;
+    let name = ["oai-mem-citation", "citation_entries", "rollout_ids"]
+        .into_iter()
+        .find(|name| input[cursor..].starts_with(name))?;
     cursor += name.len();
     while cursor < input.len() {
         if input[cursor..].starts_with('>') {
@@ -1043,150 +838,39 @@ fn match_metadata_tag(input: &str) -> Option<(bool, &'static str, usize)> {
     None
 }
 
-fn format_snippet_window(text: &str, start: usize, end: usize) -> String {
-    text.get(start..end)
-        .unwrap_or(text)
-        .replace('\n', " ")
-        .trim()
-        .to_string()
-}
-
+/// The text around the first match of a lowercase needle.
 fn find_snippet(text: &str, needle: &str) -> Option<String> {
     const PRE_CHARS: usize = 90;
     const POST_CHARS: usize = 160;
-    if needle.is_empty() {
-        let end = text
-            .char_indices()
-            .nth(POST_CHARS)
-            .map_or(text.len(), |(idx, _)| idx);
-        return Some(format_snippet_window(text, 0, end));
-    }
-
-    let ascii_fast = needle.is_ascii() && (text.is_ascii() || !has_ascii_folding_non_ascii(text));
-    if ascii_fast {
-        let match_start = find_ascii_case_insensitive_bytes(text.as_bytes(), needle.as_bytes())?;
-        let match_end = match_start + needle.len();
-        let start = text[..match_start]
-            .char_indices()
-            .rev()
-            .nth(PRE_CHARS - 1)
-            .map_or(0, |(idx, _)| idx);
-        let end = text[match_end..]
-            .char_indices()
-            .nth(POST_CHARS)
-            .map_or(text.len(), |(idx, _)| match_end + idx);
-        return Some(format_snippet_window(text, start, end));
-    }
-
-    if needle.chars().all(is_caseless_non_combining_char) {
-        let match_start = text.find(needle)?;
-        let match_end = match_start + needle.len();
-        let start = text[..match_start]
-            .char_indices()
-            .rev()
-            .nth(PRE_CHARS - 1)
-            .map_or(0, |(idx, _)| idx);
-        let end = text[match_end..]
-            .char_indices()
-            .nth(POST_CHARS)
-            .map_or(text.len(), |(idx, _)| match_end + idx);
-        return Some(format_snippet_window(text, start, end));
-    }
-
-    // General Unicode case-folding single-pass scan with fixed stack ring buffer (zero per-char heap allocs).
-    let folded_needle: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-    if folded_needle.is_empty() {
-        return Some(format_snippet_window(text, 0, text.len()));
-    }
-    let needle_len = folded_needle.len();
-    let lower = text.to_lowercase();
-    let folded_needle_str: String = folded_needle.iter().collect();
-    let byte_hit = lower.find(&folded_needle_str)?;
-    let folded_start = lower[..byte_hit].chars().count();
-    let folded_end = folded_start + needle_len;
-    let target_start = folded_start.saturating_sub(PRE_CHARS);
-    let target_end = folded_end.saturating_add(POST_CHARS);
-
-    let mut folded_pos = 0usize;
-    let mut start_byte = None;
-    let mut end_byte = None;
-    for (source_index, ch) in text.char_indices() {
-        for _ in ch.to_lowercase() {
-            if start_byte.is_none() && folded_pos >= target_start {
-                start_byte = Some(source_index);
-            }
-            if end_byte.is_none() && folded_pos >= target_end {
-                end_byte = Some(source_index);
-                break;
-            }
-            folded_pos += 1;
-        }
-        if end_byte.is_some() {
-            break;
-        }
-    }
-    Some(format_snippet_window(
-        text,
-        start_byte.unwrap_or(0),
-        end_byte.unwrap_or(text.len()),
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_metadata(
-    output: &mut Vec<SessionSearchResult>,
-    key: &str,
-    native_id: &str,
-    title: &str,
-    cwd: Option<String>,
-    metadata: &str,
-    needle: &str,
-    timestamp: Option<String>,
-) {
-    let snippet = find_snippet(metadata, needle).unwrap_or_else(|| metadata.to_string());
-    push_result(
-        output,
-        key,
-        native_id,
-        title,
-        cwd,
-        "metadata",
-        "session".to_string(),
-        snippet,
-        timestamp,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_result(
-    output: &mut Vec<SessionSearchResult>,
-    key: &str,
-    native_id: &str,
-    title: &str,
-    cwd: Option<String>,
-    kind: &str,
-    position: String,
-    snippet: String,
-    timestamp: Option<String>,
-) {
-    if output.len() >= MAX_RESULTS {
-        return;
-    }
-    let result_id = format!("{key}:{position}:{kind}");
-    if output.iter().any(|item| item.result_id == result_id) {
-        return;
-    }
-    output.push(SessionSearchResult {
-        result_id,
-        session_key: key.to_string(),
-        native_id: native_id.to_string(),
-        title: title.to_string(),
-        cwd,
-        match_kind: kind.to_string(),
-        position_key: position,
-        snippet,
-        timestamp,
-    });
+    let (start, end) = if let Some(hit) = find_unfolded(text, needle) {
+        let start = hit?;
+        let end = start + needle.len();
+        (
+            text[..start]
+                .char_indices()
+                .rev()
+                .nth(PRE_CHARS - 1)
+                .map_or(0, |(index, _)| index),
+            text[end..]
+                .char_indices()
+                .nth(POST_CHARS)
+                .map_or(text.len(), |(index, _)| end + index),
+        )
+    } else {
+        // Folding can change lengths, so the window is counted in folded characters and mapped
+        // back onto the source.
+        let folded = text.to_lowercase();
+        let hit = folded[..folded.find(needle)?].chars().count();
+        let from = hit.saturating_sub(PRE_CHARS);
+        let to = hit + needle.chars().count() + POST_CHARS;
+        let source = |position: usize| {
+            text.char_indices()
+                .flat_map(|(index, ch)| ch.to_lowercase().map(move |_| index))
+                .nth(position)
+        };
+        (source(from).unwrap_or(0), source(to).unwrap_or(text.len()))
+    };
+    Some(text[start..end].replace('\n', " ").trim().to_owned())
 }
 
 #[cfg(test)]
@@ -1195,24 +879,12 @@ mod tests {
     use serde_json::json;
 
     fn isolated_service(root: &std::path::Path) -> SearchUseCases {
-        SearchUseCases {
-            codex: codex::CodexPaths::new(root.join("codex")),
-            grok: grok::GrokPaths {
-                home: root.join("grok"),
-            },
-            claude: claude::ClaudePaths {
-                config: root.join("claude"),
-                projects: root.join("claude/projects"),
-            },
-            antigravity: crate::antigravity::sessions::AntigravityPaths::offline(root.join("ag")),
-            dsh: crate::dsh::DshPaths {
-                home: root.join("dsh"),
-            },
-            pi: crate::pi::PiPaths::at(root.join("pi")),
-            grokbot: Some(crate::grokbot::GrokBotPaths {
+        SearchUseCases::with_grokbot_for_test(
+            root,
+            grokbot::GrokBotPaths {
                 persistence: root.join("grokbot"),
-            }),
-        }
+            },
+        )
     }
 
     #[test]
@@ -1349,60 +1021,156 @@ mod tests {
     }
 
     #[test]
-    fn search_stops_reading_history_at_result_limit_in_native_order() {
-        let root = std::env::temp_dir().join("agenthub-search-fixture");
+    fn provider_search_says_when_older_sessions_are_not_searched() {
+        let root =
+            std::env::temp_dir().join(format!("agenthub-search-cap-{}", uuid::Uuid::new_v4()));
         let service = isolated_service(&root);
+        let write = |path: std::path::PathBuf, rows: &[Value]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            std::fs::write(path, rows).unwrap();
+        };
+        std::fs::create_dir_all(&service.codex.home).unwrap();
+        let codex = rusqlite::Connection::open(service.codex.state_db()).unwrap();
+        codex.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,rollout_path TEXT,source TEXT,archived INTEGER,created_at INTEGER,updated_at INTEGER,cwd TEXT);").unwrap();
+        let add = |provider: SessionProvider, i: usize| {
+            let id = format!("00000000-0000-4000-8000-{i:012}");
+            let time = "2026-01-01T00:00:00Z";
+            match provider {
+                SessionProvider::Codex => {
+                    let path = service.codex.sessions_dir().join(format!("{id}.jsonl"));
+                    codex
+                        .execute(
+                            "INSERT INTO threads VALUES(?1,'Fixture',?2,'cli',0,1,1,'/workspace')",
+                            [&id, path.to_str().unwrap()],
+                        )
+                        .unwrap();
+                    write(
+                        path,
+                        &[json!({"type":"session_meta","payload":{"id":id,"source":"cli"}})],
+                    );
+                }
+                SessionProvider::Grok => write(
+                    service
+                        .grok
+                        .sessions()
+                        .join("fixture")
+                        .join(&id)
+                        .join("summary.json"),
+                    &[
+                        json!({"info":{"id":id,"cwd":"/workspace"},"generated_title":"Fixture","num_messages":1}),
+                    ],
+                ),
+                SessionProvider::Claude => write(
+                    service
+                        .claude
+                        .projects
+                        .join("fixture")
+                        .join(format!("{id}.jsonl")),
+                    &[
+                        json!({"type":"user","uuid":id,"sessionId":id,"cwd":"/workspace","version":"2.1.0","timestamp":time,"message":{"role":"user","content":"fixture"}}),
+                    ],
+                ),
+                SessionProvider::Dsh => write(
+                    service
+                        .dsh
+                        .home
+                        .join("sessions/fixture")
+                        .join(&id)
+                        .join("session.v4.jsonl"),
+                    &[
+                        json!({"type":"session","version":4,"id":id,"createdAt":1,"cwd":"/workspace"}),
+                    ],
+                ),
+                _ => write(
+                    service
+                        .pi
+                        .sessions
+                        .join("fixture")
+                        .join(format!("{id}.jsonl")),
+                    &[
+                        json!({"type":"session","version":3,"id":id,"timestamp":time,"cwd":"/workspace"}),
+                    ],
+                ),
+            }
+        };
+        for provider in [
+            SessionProvider::Codex,
+            SessionProvider::Grok,
+            SessionProvider::Claude,
+            SessionProvider::Dsh,
+            SessionProvider::Pi,
+        ] {
+            let search = |query: &str| {
+                service
+                    .search(SessionSearchRequest {
+                        provider,
+                        scope: SearchScope::Provider,
+                        session_key: None,
+                        query: query.into(),
+                        cursor: None,
+                        limit: Some(200),
+                    })
+                    .unwrap()
+            };
+            (0..200).for_each(|i| add(provider, i));
+            let complete = search("/workspace");
+            assert_eq!(complete.results.len(), 200, "{provider:?}");
+            assert!(complete.warnings.is_empty(), "{provider:?}");
+            add(provider, 200);
+            let partial = search("absent");
+            assert!(partial.results.is_empty());
+            assert_eq!(
+                partial.warnings,
+                ["会话较多，仅搜索最近 200 个会话"],
+                "{provider:?}"
+            );
+        }
+        drop(codex);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_stops_reading_history_at_result_limit_in_native_order() {
         let summary = |id: &str| {
             serde_json::from_value(json!({"id":id,"sessionKey":id,"title":"Fixture","cwd":"","path":"","archived":false,"updatedAt":null,"messageCount":220,"lastMessage":null,"status":"unknown","formatVersion":"fixture","canRename":false,"canArchive":false,"canDelete":false})).unwrap()
         };
-        let events: Vec<crate::provider_sessions::ProviderHistoryEvent> = (0..220).map(|i|serde_json::from_value(json!({"id":format!("event-{i}"),"kind":"assistant_message","text":format!("needle {i}")})).unwrap()).collect();
+        let events: Vec<ProviderHistoryEvent> = (0..220).map(|i|serde_json::from_value(json!({"id":format!("event-{i}"),"kind":"assistant_message","text":format!("needle {i}")})).unwrap()).collect();
         let events = std::sync::Arc::new(events);
-        let reads = std::cell::Cell::new(0);
-        let mut output = vec![];
-        let mut warnings = vec![];
-        service
-            .search_provider_events(
-                &SessionSearchRequest {
-                    provider: SessionProvider::Grokbot,
-                    scope: SearchScope::Provider,
-                    session_key: None,
-                    query: "needle".into(),
-                    cursor: None,
-                    limit: Some(200),
-                },
-                "needle",
-                vec![summary("first"), summary("unread")],
-                |id| {
-                    assert_eq!(id, "first");
-                    reads.set(reads.get() + 1);
-                    Ok(events.clone())
-                },
-                false,
-                &mut output,
-                &mut warnings,
-            )
-            .unwrap();
-        assert_eq!(reads.get(), 1);
-        assert_eq!(output.len(), 200);
-        assert_eq!(output[0].position_key, "event-0");
-        assert_eq!(output[199].position_key, "event-199");
-        assert!(warnings.is_empty());
+        let mut reads = 0;
+        let mut hits = Hits::new("needle");
+        hits.provider_events(
+            vec![summary("first"), summary("unread")],
+            |id| {
+                assert_eq!(id, "first");
+                reads += 1;
+                Ok(events.clone())
+            },
+            user_message::searchable_text,
+        )
+        .unwrap();
+        assert_eq!(reads, 1);
+        assert_eq!(hits.results.len(), 200);
+        assert_eq!(hits.results[0].position_key, "event-0");
+        assert_eq!(hits.results[199].position_key, "event-199");
+        assert!(hits.warnings.is_empty());
 
-        let literal_ev: crate::provider_sessions::ProviderHistoryEvent =
-            serde_json::from_value(json!({
+        let literal_ev: ProviderHistoryEvent = serde_json::from_value(json!({
+            "id": "ag-u1",
+            "kind": "user_message",
+            "role": "user",
+            "text": "<environment_context>\n字面量检索词\n</environment_context>",
+            "userMessage": {
                 "id": "ag-u1",
-                "kind": "user_message",
-                "role": "user",
                 "text": "<environment_context>\n字面量检索词\n</environment_context>",
-                "userMessage": {
-                    "id": "ag-u1",
-                    "text": "<environment_context>\n字面量检索词\n</environment_context>",
-                    "attachments": []
-                }
-            }))
-            .unwrap();
-        assert!(provider_event_corpus(&literal_ev, true).contains("字面量检索词"));
-        assert!(!provider_event_corpus(&literal_ev, false).contains("字面量检索词"));
+                "attachments": []
+            }
+        }))
+        .unwrap();
+        let literal = provider_event_corpus(&literal_ev, user_message::literal_searchable_text);
+        assert!(literal.contains("字面量检索词"));
+        let projected = provider_event_corpus(&literal_ev, user_message::searchable_text);
+        assert!(!projected.contains("字面量检索词"));
     }
 
     #[test]
@@ -1410,10 +1178,8 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("agenthub-native-search-{}", uuid::Uuid::new_v4()));
         let id = uuid::Uuid::new_v4().to_string();
-        let grok = grok::GrokPaths {
-            home: root.join("grok"),
-        };
-        let directory = grok.sessions().join("workspace").join(&id);
+        let service = isolated_service(&root);
+        let directory = service.grok.sessions().join("workspace").join(&id);
         std::fs::create_dir_all(&directory).unwrap();
         let rows = [
             json!({"type":"system","content":"hidden needle"}),
@@ -1428,24 +1194,6 @@ mod tests {
                 .collect::<String>(),
         )
         .unwrap();
-        let service = SearchUseCases {
-            grokbot: Some(crate::grokbot::GrokBotPaths {
-                persistence: root.join("grokbot"),
-            }),
-            codex: codex::CodexPaths::new(root.join("codex")),
-            claude: claude::ClaudePaths {
-                config: root.join("claude"),
-                projects: root.join("claude/projects"),
-            },
-            grok,
-            antigravity: crate::antigravity::sessions::AntigravityPaths::offline(
-                root.join("antigravity"),
-            ),
-            dsh: crate::dsh::DshPaths {
-                home: root.join("dsh"),
-            },
-            pi: crate::pi::PiPaths::at(root.join("pi")),
-        };
         let results = service
             .search(SessionSearchRequest {
                 provider: SessionProvider::Grok,
@@ -1491,7 +1239,8 @@ mod tests {
         let empty =
             "<external_codex_apps_open_page>{\"page_id\":null}</external_codex_apps_open_page>";
         let named = "<external_codex_apps_open_page>\n{\"page_id\":\"fixture-page\"}\n</external_codex_apps_open_page>";
-        let output = strip_memory_metadata(&format!("Before {empty}{named} after."));
+        let text = format!("Before {empty}{named} after.");
+        let output = strip_memory_metadata(&text);
         assert_eq!(output, "Before  after.");
         assert_eq!(strip_memory_metadata(empty), "");
     }
@@ -1947,7 +1696,7 @@ mod tests {
             "ACP JSON-RPC envelope method must not enter grok corpus: {grok_msg_typed}"
         );
 
-        let provider_ev = crate::provider_sessions::ProviderHistoryEvent {
+        let provider_ev = ProviderHistoryEvent {
             id: "INTERNAL_PROVIDER_ID".into(),
             timestamp: Some("2099-12-31T23:59:59Z".into()),
             kind: "subagent".into(),
@@ -1971,7 +1720,7 @@ mod tests {
                 delegation: Some("Verify corpus".into()),
             }),
         };
-        let provider_typed = provider_event_corpus(&provider_ev, false);
+        let provider_typed = provider_event_corpus(&provider_ev, user_message::searchable_text);
         for visible in ["sub-beta", "auditor", "离线未水合", "Verify corpus"] {
             assert!(provider_typed.contains(visible));
         }

@@ -169,16 +169,6 @@ impl<S: Default> JsonlCache<S> {
         self
     }
 
-    pub fn has_entry(&self, path: &Path, scope: &str) -> bool {
-        self.entries.lock().ok().is_some_and(|entries| {
-            entries.iter().any(|e| {
-                e.path == path
-                    && e.scope == scope
-                    && e.weight.load(std::sync::atomic::Ordering::Relaxed) > 0
-            })
-        })
-    }
-
     /// The per-file lock coalesces readers. No global lock is held during I/O,
     /// parsing, or page construction, and only the requested result is copied.
     pub fn read<R>(

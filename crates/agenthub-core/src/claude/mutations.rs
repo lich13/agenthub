@@ -154,9 +154,7 @@ impl DeletionContext {
             {
                 let path = entry.into_path();
                 let id = path.file_stem().unwrap().to_string_lossy().into_owned();
-                context
-                    .by_key
-                    .insert(key_for(&root, &path, &id), path.clone());
+                context.by_key.insert(key_for(&root, &path), path.clone());
                 let copies = context.remaining.entry(id.clone()).or_default();
                 copies.insert(path);
                 if copies.len() > 1 {
@@ -931,12 +929,12 @@ mod native_delete_tests {
             }
             for path in &selected {
                 context
-                    .register(&paths, &key_for(&project_root, path, "fixture"))
+                    .register(&paths, &key_for(&project_root, path))
                     .unwrap();
             }
             for path in selected {
                 let request = ClaudeDeleteRequest {
-                    session_key: key_for(&project_root, path, "fixture"),
+                    session_key: key_for(&project_root, path),
                     confirmed: true,
                     fingerprint: String::new(),
                 };
@@ -1018,7 +1016,6 @@ esac
             let key = super::super::key_for(
                 &paths.projects.canonicalize().unwrap(),
                 &path.canonicalize().unwrap(),
-                &id,
             );
             requests.push(ClaudeDeleteRequest {
                 session_key: key,
@@ -1050,7 +1047,6 @@ esac
                     .canonicalize()
                     .unwrap()
                     .join(duplicate.file_name().unwrap()),
-                "",
             );
             for fail_index in [false, true] {
                 fs::write(&history[0], "").unwrap();
@@ -1093,7 +1089,7 @@ esac
                 .with_extension("")
                 .join("history/continued")
                 .join(history[0].file_name().unwrap());
-            let key = key_for(&paths.projects.canonicalize().unwrap(), &inner, "");
+            let key = key_for(&paths.projects.canonicalize().unwrap(), &inner);
             assert!(execute_claude_delete(
                 &paths,
                 ClaudeDeleteRequest {

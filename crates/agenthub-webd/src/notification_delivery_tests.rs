@@ -20,6 +20,24 @@ const TOKEN: &str = "fixture-bark-device-key";
 const BODY: &str = "这是虚构完成正文。\n中文、换行与标点应完整到达。";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
+async fn native(
+    load_config: &ConfigLoader<'_>,
+    db: &PanelDb,
+    delivery: &NativeDelivery,
+    timeout: Duration,
+) -> Result<ProbeBarkOutcome> {
+    let prepared = prepare_native(load_config, db, delivery).await?;
+    super::native(load_config, db, &prepared, timeout).await
+}
+
+async fn current(config: &Config, db: &PanelDb, candidate: &Candidate) -> bool {
+    source_state(config, db, candidate, true).await == SourceState::Current
+}
+
+async fn retry_pending(config: &Config, db: &PanelDb) -> Result<()> {
+    retry_pending_with_config(db, &|| Ok(config.clone())).await
+}
+
 #[derive(Clone)]
 struct Reply {
     status: StatusCode,
@@ -2145,7 +2163,7 @@ async fn run_large_source_proof_keeps_retry_and_detects_rewrites(min_bytes: u64)
         .unwrap();
     rewrite.seek(SeekFrom::Start(proof.length / 2)).unwrap();
     rewrite.write_all(b"x").unwrap();
-    assert!(!same_source(&fixture.rollout, &proof));
+    assert!(!same_source(&fixture.rollout, &proof).unwrap());
 }
 
 #[tokio::test]
@@ -2271,48 +2289,79 @@ async fn retry_claude_hooks(fixture: &Fixture) {
     retry_pending(&fixture.config, &fixture.db).await.unwrap();
 }
 
-#[tokio::test]
-async fn plan_notice_and_permission_request_send_once_in_either_order_and_tools_keep_authorization()
-{
-    let fixture = Fixture::new().await;
+/// Points Claude at an empty root inside the fixture and returns its projects.
+async fn claude_projects(fixture: &Fixture) -> (crate::api::test_support::AsyncEnvGuard, PathBuf) {
     let claude_root = fixture.root.join("claude");
-    let _env_guard =
+    let guard =
         crate::api::test_support::AsyncEnvGuard::set_many(&[("CLAUDE_CONFIG_DIR", &claude_root)])
             .await;
     let projects = agenthub_core::claude::ClaudePaths::default_for_user()
         .unwrap()
         .projects;
     fs::create_dir_all(projects.join("fixture")).unwrap();
+    (guard, projects)
+}
+
+fn append(path: &Path, session: &str, mut record: Value) {
+    record.as_object_mut().unwrap().extend(
+        json!({"sessionId":session,"version":"2.1.322","cwd":"/fixture/project","timestamp":Timestamp::now().to_string()})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{record}").unwrap();
+}
+
+fn prompt(id: &str) -> Value {
+    json!({"type":"user","uuid":"request","parentUuid":null,"promptId":id,"message":{"role":"user","content":"Fixture request"}})
+}
+
+fn plan() -> Value {
+    json!({"plan":"Fixture plan\nShip the change"})
+}
+
+fn call(id: &str, name: &str, input: Value) -> Value {
+    json!({"type":"assistant","uuid":id,"parentUuid":"request","message":{"role":"assistant","content":[{"type":"tool_use","id":id,"name":name,"input":input}],"stop_reason":"tool_use"}})
+}
+
+fn answer(id: &str) -> Value {
+    json!({"type":"user","uuid":format!("{id}-result"),"parentUuid":id,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"Fixture answer"}]}})
+}
+
+fn hook(
+    session: &str,
+    path: &Path,
+    prompt: &str,
+    mut value: Value,
+) -> crate::claude_hook::HookEvent {
+    value.as_object_mut().unwrap().extend(
+        json!({"session_id":session,"prompt_id":prompt,"transcript_path":path})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    crate::claude_hook::parse(&value).unwrap().unwrap()
+}
+
+fn request() -> Value {
+    json!({"hook_event_name":"PermissionRequest","tool_name":"ExitPlanMode","tool_input":plan()})
+}
+
+fn notice() -> Value {
+    json!({"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Fixture permission notice"})
+}
+
+#[tokio::test]
+async fn plan_notice_and_permission_request_send_once_in_either_order_and_tools_keep_authorization()
+{
+    let fixture = Fixture::new().await;
+    let (_env_guard, projects) = claude_projects(&fixture).await;
     let load = || Ok(fixture.config.clone());
-    let append = |path: &PathBuf, session: &str, mut record: Value| {
-        record.as_object_mut().unwrap().extend(
-            json!({"sessionId":session,"version":"2.1.322","cwd":"/fixture/project","timestamp":jiff::Timestamp::now().to_string()})
-                .as_object()
-                .unwrap()
-                .clone(),
-        );
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .unwrap();
-        writeln!(file, "{record}").unwrap();
-    };
-    let prompt = |id: &str| json!({"type":"user","uuid":"request","parentUuid":null,"promptId":id,"message":{"role":"user","content":"Fixture request"}});
-    let plan = || json!({"plan":"Fixture plan\nShip the change"});
-    let call = |id: &str, name: &str, input: Value| json!({"type":"assistant","uuid":id,"parentUuid":"request","message":{"role":"assistant","content":[{"type":"tool_use","id":id,"name":name,"input":input}],"stop_reason":"tool_use"}});
-    let answer = |id: &str| json!({"type":"user","uuid":format!("{id}-result"),"parentUuid":id,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"Fixture answer"}]}});
-    let hook = |session: &str, path: &PathBuf, prompt: &str, mut value: Value| {
-        value.as_object_mut().unwrap().extend(
-            json!({"session_id":session,"prompt_id":prompt,"transcript_path":path})
-                .as_object()
-                .unwrap()
-                .clone(),
-        );
-        crate::claude_hook::parse(&value).unwrap().unwrap()
-    };
-    let request = || json!({"hook_event_name":"PermissionRequest","tool_name":"ExitPlanMode","tool_input":plan()});
-    let notice = || json!({"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Fixture permission notice"});
     let sent = |index: usize, status: &str, text: &str| {
         let body = &fixture.bark.requests()[index].body;
         assert!(body["title"].as_str().unwrap().contains(status), "{body}");
@@ -2437,6 +2486,59 @@ async fn plan_notice_and_permission_request_send_once_in_either_order_and_tools_
     sent(4, "需要授权", "Fixture permission notice");
 }
 
+#[tokio::test]
+async fn an_answered_permission_question_or_plan_is_not_sent_by_a_retry() {
+    let fixture = Fixture::new().await;
+    let (_env_guard, projects) = claude_projects(&fixture).await;
+    let load = || Ok(fixture.config.clone());
+    let session = "00000000-0000-4000-8000-000000000051";
+    let mut attempts = 0;
+    for (name, tool, input, event) in [
+        (
+            "permission",
+            "Bash",
+            json!({"command":"true"}),
+            json!({"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Claude needs your permission to use Bash"}),
+        ),
+        ("plan-notice", "ExitPlanMode", plan(), notice()),
+        ("plan-request", "ExitPlanMode", plan(), request()),
+    ] {
+        for answered in [true, false] {
+            let path = projects.join(format!("fixture/{name}-{answered}.jsonl"));
+            append(&path, session, prompt("prompt"));
+            append(&path, session, call("asked", tool, input.clone()));
+            fixture.bark.replies(vec![Reply::json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"code":503}),
+            )]);
+            claude_hook(
+                &load,
+                &fixture.db,
+                hook(session, &path, "prompt", event.clone()),
+                REQUEST_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            attempts += 1;
+            assert_eq!(fixture.bark.count(), attempts, "{name}");
+            if answered {
+                append(&path, session, answer("asked"));
+            }
+            // Another call of the same turn waits either way.
+            let mut other = call("other", "Bash", json!({"command":"sleep 1"}));
+            other["parentUuid"] = if answered { "asked-result" } else { "asked" }.into();
+            append(&path, session, other);
+            retry_claude_hooks(&fixture).await;
+            attempts += usize::from(!answered);
+            assert_eq!(
+                fixture.bark.count(),
+                attempts,
+                "{name}, answered: {answered}"
+            );
+        }
+    }
+}
+
 fn held_event(fixture: &Fixture, event_ms: i64) -> ProbeBuiltEvent {
     let mut rollout = fs::OpenOptions::new()
         .append(true)
@@ -2494,17 +2596,23 @@ async fn a_completion_with_background_work_is_held_until_its_cap_and_sent_once()
         writeln!(rollout, "{filler}").unwrap();
     }
     drop(rollout);
-    monitor_tick(&fixture.config, &fixture.db).await;
+    // The service restarted meanwhile.
+    let reopened = PanelDb::open_with_secret_box(
+        fixture.db.path(),
+        agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+    )
+    .unwrap();
+    monitor_tick(&fixture.config, &reopened).await;
     assert_eq!(fixture.status(&key), "sent");
     assert_eq!(fixture.bark.count(), 1);
-    monitor_tick(&fixture.config, &fixture.db).await;
+    monitor_tick(&fixture.config, &reopened).await;
     deliver_codex(&fixture, &event).await;
     assert_eq!(fixture.bark.count(), 1);
 }
 
 #[tokio::test]
 async fn a_held_completion_never_reaches_a_changed_target_or_a_reenabled_switch() {
-    for change in ["target", "event", "provider"] {
+    for change in ["target", "device", "event", "provider"] {
         let fixture = Fixture::new().await;
         let event = held_event(&fixture, Timestamp::now().as_millisecond());
         let key = codex_key(&event);
@@ -2515,6 +2623,10 @@ async fn a_held_completion_never_reaches_a_changed_target_or_a_reenabled_switch(
         let notifications = &mut changed.probe.notifications;
         match change {
             "target" => notifications.server_url = "https://bark.example.invalid".into(),
+            "device" => fixture
+                .db
+                .set_secret_setting_bytes(PROBE_BARK_DEVICE_KEY_SETTING, b"fixture-other-device")
+                .unwrap(),
             "event" => notifications.notify_completion = false,
             _ => notifications.notify_codex = false,
         }
@@ -2527,18 +2639,63 @@ async fn a_held_completion_never_reaches_a_changed_target_or_a_reenabled_switch(
 }
 
 #[tokio::test]
-async fn a_native_completion_with_background_work_is_held_while_other_kinds_are_sent() {
-    let fixture = Fixture::new().await;
-    let load_config = || Ok(fixture.config.clone());
-    let mut delivery = fixture.native_delivery(NativeProvider::Grok, "completion");
-    delivery.event.background = true;
-    delivery.event.timestamp_ms = Timestamp::now().as_millisecond();
-    let outcome = native(&load_config, &fixture.db, &delivery, REQUEST_TIMEOUT)
-        .await
+async fn a_hundred_held_completions_never_delay_a_failure_or_a_question() {
+    let mut fixture = Fixture::new().await;
+    fixture.config.probe.notifications.notify_claude_failure = true;
+    let (_env_guard, projects) = claude_projects(&fixture).await;
+    let load = || Ok(fixture.config.clone());
+    let mut keys = Vec::new();
+    for index in 0..100 {
+        let mut delivery = fixture.native_delivery(NativeProvider::Grok, "completion");
+        delivery.event_key = format!("fixture-held-{index}");
+        delivery.event.background = true;
+        delivery.event.timestamp_ms = Timestamp::now().as_millisecond();
+        let outcome = native(&load, &fixture.db, &delivery, REQUEST_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status.as_deref(), Some("held"));
+        keys.push(format!("native:{}", delivery.event_key));
+    }
+    fixture.bark.replies(vec![
+        Reply::json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"code":503})
+        );
+        2
+    ]);
+    for (name, event) in [
+        (
+            "failure",
+            json!({"hook_event_name":"StopFailure","error":"rate_limit"}),
+        ),
+        ("question", request()),
+    ] {
+        let path = projects.join(format!("fixture/{name}.jsonl"));
+        append(&path, name, prompt("prompt"));
+        if name == "question" {
+            append(&path, name, call("asked", "ExitPlanMode", plan()));
+        }
+        let event = hook(name, &path, "prompt", event);
+        claude_hook(&load, &fixture.db, event, REQUEST_TIMEOUT)
+            .await
+            .unwrap();
+    }
+    assert_eq!(fixture.bark.count(), 2);
+    fixture
+        .connection()
+        .execute(
+            "UPDATE probe_notification_deliveries SET next_ms=0 WHERE status='pending'",
+            [],
+        )
         .unwrap();
-    assert_eq!(outcome.status.as_deref(), Some("held"));
     monitor_tick(&fixture.config, &fixture.db).await;
-    let key = format!("native:{}", delivery.event_key);
-    assert_eq!(fixture.status(&key), "held");
-    assert_eq!(fixture.bark.count(), 0);
+    let requests = fixture.bark.requests();
+    let titles: Vec<_> = requests[2..]
+        .iter()
+        .map(|request| request.body["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles.len(), 2);
+    assert!(titles.iter().any(|title| title.contains("失败")));
+    assert!(titles.iter().any(|title| title.contains("需要回复")));
+    assert!(keys.iter().all(|key| fixture.status(key) == "held"));
 }
