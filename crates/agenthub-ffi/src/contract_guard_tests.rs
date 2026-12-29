@@ -1,42 +1,26 @@
 use super::*;
 use std::collections::BTreeSet;
 
-fn contract_actions() -> Vec<serde_json::Value> {
-    let raw = include_str!("../../../contracts/agenthub-contract.json");
-    let value: serde_json::Value =
-        serde_json::from_str(raw).expect("contract registry must be valid JSON");
-    value
-        .get("actions")
-        .and_then(serde_json::Value::as_array)
-        .expect("contract actions must be an array")
-        .clone()
-}
-
 #[test]
 fn ffi_dispatch_handler_matches_contract_registry() {
     use agenthub_core::services::dispatch::SHARED_COMMANDS;
     use commands::dispatch::DESKTOP_COMMANDS;
 
-    let handled = [DESKTOP_COMMANDS, SHARED_COMMANDS].concat();
-    let unique = handled.iter().copied().collect::<BTreeSet<_>>();
-    assert_eq!(
-        unique.len(),
-        handled.len(),
-        "a command must have one handler"
-    );
-    assert_eq!(unique.len(), 70);
-
-    let actions = contract_actions();
-    let expected = actions
+    let contract: serde_json::Value =
+        serde_json::from_str(include_str!("../../../contracts/agenthub-contract.json")).unwrap();
+    let registered = contract["actions"]
+        .as_array()
+        .unwrap()
         .iter()
-        .filter(|action| {
-            action["ffiHandler"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty())
-        })
-        .filter_map(|action| action["id"].as_str())
+        .filter_map(|action| Some((action["id"].as_str()?, action["ffiHandler"].as_str()?)))
         .collect::<BTreeSet<_>>();
-    assert_eq!(unique, expected);
+    let answered = DESKTOP_COMMANDS
+        .iter()
+        .map(|id| (*id, "host"))
+        .chain(SHARED_COMMANDS.iter().map(|id| (*id, "core")))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(answered, registered);
+    assert_eq!(answered.len(), 70);
 }
 
 #[test]

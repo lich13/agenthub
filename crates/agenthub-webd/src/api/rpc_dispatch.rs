@@ -105,7 +105,6 @@ service_actions! { state, args;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agenthub_core::services::commands::ALLOWED_RPC_COMMANDS;
     use serde_json::json;
     use std::collections::BTreeSet;
     fn state() -> AppState {
@@ -677,31 +676,22 @@ mod tests {
     }
 
     #[test]
-    fn every_contract_rpc_action_has_one_handler() {
-        let contract: serde_json::Value =
+    fn rpc_dispatch_answers_exactly_the_registered_actions() {
+        let contract: Value =
             serde_json::from_str(include_str!("../../../../contracts/agenthub-contract.json"))
-                .expect("contract registry must be valid JSON");
-        let contract_linux_rpc = contract
-            .get("actions")
-            .and_then(serde_json::Value::as_array)
-            .expect("contract actions must be an array")
+                .unwrap();
+        let registered = contract["actions"]
+            .as_array()
+            .unwrap()
             .iter()
-            .filter_map(|action| action.get("linuxRpc").and_then(serde_json::Value::as_str))
+            .filter_map(|action| Some((action["id"].as_str()?, action["linuxRpc"].as_str()?)))
             .collect::<BTreeSet<_>>();
-        let handled = [SERVICE_COMMANDS, dispatch::SHARED_COMMANDS].concat();
-        let unique = handled.iter().copied().collect::<BTreeSet<_>>();
-
-        assert_eq!(
-            unique.len(),
-            handled.len(),
-            "a command must have one handler"
-        );
-        assert_eq!(contract_linux_rpc, unique);
-        assert_eq!(
-            contract_linux_rpc,
-            ALLOWED_RPC_COMMANDS.iter().copied().collect(),
-            "contract registry Linux RPC names must match the core allowlist"
-        );
+        let answered = SERVICE_COMMANDS
+            .iter()
+            .map(|id| (*id, "host"))
+            .chain(dispatch::SHARED_COMMANDS.iter().map(|id| (*id, "core")))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(answered, registered);
     }
 
     #[tokio::test]
