@@ -147,58 +147,19 @@ impl Client {
             child.try_wait().ok().flatten().is_some()
         };
         if !already_reaped {
+            // The kill needs a moment to land, and shutdown gets here outside the runtime.
             let child = self.child.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    for _ in 0..50 {
-                        if child
-                            .lock()
-                            .expect("SSH child")
-                            .try_wait()
-                            .ok()
-                            .flatten()
-                            .is_some()
-                        {
+            let _ = std::thread::Builder::new()
+                .name("agenthub-ssh-reap".into())
+                .spawn(move || {
+                    for _ in 0..100 {
+                        let status = child.lock().expect("SSH child").try_wait();
+                        if status.ok().flatten().is_some() {
                             return;
                         }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        std::thread::sleep(Duration::from_millis(20));
                     }
-                    let _ = tokio::task::spawn_blocking(move || {
-                        for _ in 0..50 {
-                            if child
-                                .lock()
-                                .expect("SSH child")
-                                .try_wait()
-                                .ok()
-                                .flatten()
-                                .is_some()
-                            {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                    })
-                    .await;
                 });
-            } else {
-                let _ = std::thread::Builder::new()
-                    .name("agenthub-ssh-reap".into())
-                    .spawn(move || {
-                        for _ in 0..100 {
-                            if child
-                                .lock()
-                                .expect("SSH child")
-                                .try_wait()
-                                .ok()
-                                .flatten()
-                                .is_some()
-                            {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                    });
-            }
         }
     }
     pub(crate) async fn call(&self, command: &str, args: Value) -> Result<Value, CallError> {
