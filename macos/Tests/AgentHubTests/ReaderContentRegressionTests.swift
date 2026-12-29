@@ -313,6 +313,46 @@ final class ReaderContentRegressionTests: XCTestCase {
         )
     }
 
+    // MARK: - Narrow windows
+
+    func testStepTitlesStayOnOneLineInANarrowReader() throws {
+        let rows = ConversationRowBuilder.buildClaudeRows(events: [
+            ClaudeHistoryEvent(
+                id: "thought", kind: "thinking",
+                text: "先读取样式表并对比 `.claude-process-group` 与 `.execution-rows` 的层级，再决定是否合并。", status: "completed"
+            ),
+            ClaudeHistoryEvent(
+                id: "cmd", kind: "tool_call", role: "Bash",
+                text: "cargo test --locked --package agenthub-core --test user_context_regression -- --nocapture",
+                callId: "c1", status: "failed", result: "boom"
+            ),
+        ])
+        let row = try XCTUnwrap(rows.first)
+        guard case let .processGroup(group) = row.kind else { return XCTFail("Expected one process group, got \(rows)") }
+        for (scheme, appearance) in [(ColorSchemeKind.light, NSAppearance.Name.aqua), (.dark, .darkAqua)] {
+            let disclosures = ActivityDisclosureStore()
+            let coordinator = ConversationTableCoordinator(store: makeStore(), disclosureStore: disclosures)
+            coordinator.scheme = scheme
+            coordinator.sessionScopeKey = "local:codex:narrow"
+            disclosures.setOpen(scope: coordinator.sessionScopeKey, stateKey: group.stateKey, isOpen: true)
+            // The reader's share of a 760 pt window.
+            let (cell, _) = configuredCell(row.kind, coordinator: coordinator, width: 236)
+            let headers = descendants(of: cell, as: ReaderActionRowView.self)
+            XCTAssertGreaterThanOrEqual(headers.count, 3)
+            for header in headers {
+                for label in descendants(of: header, as: NSTextField.self) {
+                    let frame = label.convert(label.bounds, to: header)
+                    XCTAssertLessThanOrEqual(frame.height, header.bounds.height, label.stringValue)
+                    XCTAssertTrue(header.bounds.insetBy(dx: -1, dy: 0).contains(frame), label.stringValue)
+                }
+            }
+            _ = try OffscreenRenderHelper.renderNSView(
+                stage(cell, scheme: scheme), size: cell.frame.size, appearance: appearance,
+                pngPath: pngDir.map { "\($0)/narrow-steps-\(scheme.rawValue).png" }
+            )
+        }
+    }
+
     // MARK: - Saving a plan
 
     func testPlanSaveButtonWaitsForTheResultAndReportsFailure() async throws {

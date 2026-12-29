@@ -423,10 +423,7 @@ extension ConversationRowCellView {
                 )
             )
         }
-        let titleLbl = NSTextField(labelWithAttributedString: titleAttr)
-        titleLbl.lineBreakMode = .byTruncatingTail
-        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        hStack.addArrangedSubview(titleLbl)
+        hStack.addArrangedSubview(Self.singleLineTitle(titleAttr))
 
         hStack.addArrangedSubview(NSView())
         if running {
@@ -465,6 +462,18 @@ extension ConversationRowCellView {
             )
         }
         return itemCol
+    }
+
+    /// Labels made from attributed text wrap unless the text says otherwise, and these headers have a
+    /// fixed height that would cut the extra lines.
+    private static func singleLineTitle(_ text: NSMutableAttributedString) -> NSTextField {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        text.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: text.length))
+        let label = NSTextField(labelWithAttributedString: text)
+        label.maximumNumberOfLines = 1
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return label
     }
 
     private func makeThoughtProseView(
@@ -757,10 +766,7 @@ extension ConversationRowCellView {
                     ]))
                 }
             }
-            let titleLbl = NSTextField(labelWithAttributedString: titleAttr)
-            titleLbl.lineBreakMode = .byTruncatingTail
-            titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            hStack.addArrangedSubview(titleLbl)
+            hStack.addArrangedSubview(Self.singleLineTitle(titleAttr))
 
             hStack.addArrangedSubview(NSView())
             if cmd.status == .running {
