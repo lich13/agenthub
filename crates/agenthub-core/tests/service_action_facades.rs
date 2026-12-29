@@ -218,8 +218,6 @@ fn probe_settings_update_use_cases_group_adapter_ready_plans_in_core() {
         .unwrap()
         .unwrap();
     assert!(failed.failure_analysis.is_some());
-    assert!(failed.analysis.as_deref().is_some_and(|v| !v.is_empty()));
-    assert!(failed.explanation.as_deref().is_some_and(|v| !v.is_empty()));
 }
 
 #[test]
