@@ -5,7 +5,12 @@ import SwiftUI
 
 @MainActor
 final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-    weak var scrollView: NSScrollView?
+    weak var scrollView: NSScrollView? {
+        didSet {
+            // Heights noted for the previous view do not apply to a new one, whatever its width.
+            if scrollView !== oldValue { lastLaidOutWidth = 0 }
+        }
+    }
     weak var tableView: NSTableView?
     weak var column: NSTableColumn?
 
@@ -40,6 +45,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
     nonisolated(unsafe) private var highlightClearTask: Task<Void, Never>?
     private var isRestoringScroll = false
     private var lastLaidOutWidth: CGFloat = 0
+    private var requestedAnchor: (scopeKey: String, anchor: ScrollAnchorSnapshot)?
     private var lastClipOriginY: CGFloat = .greatestFiniteMagnitude
     private var upwardScrollIntent: Bool = false
     private var lastReportedActiveTimelineId: String? = "__uninitialized__"
@@ -454,6 +460,19 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
         return list.firstIndex(where: { $0.timelineAliases.contains(timelineId) })
     }
 
+    /// Reopens `scopeKey` at `anchor` instead of at its newest row, once the rows and a laid-out view are there.
+    func restoreAnchor(_ anchor: ScrollAnchorSnapshot, whenShowing scopeKey: String) {
+        requestedAnchor = (scopeKey, anchor)
+    }
+
+    private func takeRequestedAnchor(in list: [ConversationRowItem]) -> ScrollAnchorSnapshot? {
+        guard let requested = requestedAnchor, !list.isEmpty else { return nil }
+        let matches = requested.scopeKey == sessionScopeKey
+            && findAnchorRowIndex(for: requested.anchor.timelineId, in: list) != nil
+        if !matches || (scrollView?.bounds.width ?? 0) > 1 { requestedAnchor = nil }
+        return matches ? requested.anchor : nil
+    }
+
     func updateRowsPreservingAnchor(
         _ nextRows: [ConversationRowItem],
         preferAutoFollowBottom: Bool = false,
@@ -482,8 +501,10 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             evictOffscreenCaches()
             cellCacheScopeKey = sessionScopeKey
         }
-        let shouldFollow = forceScrollToBottom || (preferAutoFollowBottom && !upwardScrollIntent && (wasEmpty || isNearBottom()))
-        let anchor = shouldFollow ? nil : captureScrollAnchor()
+        let requested = takeRequestedAnchor(in: nextRows)
+        let shouldFollow = requested == nil
+            && (forceScrollToBottom || (preferAutoFollowBottom && !upwardScrollIntent && (wasEmpty || isNearBottom())))
+        let anchor = requested ?? (shouldFollow ? nil : captureScrollAnchor())
         let canUseIncrementalAppend = !scopeReset
             && updatePlan.isPureTailAppend
             && tableView.numberOfRows == oldCount
@@ -527,7 +548,8 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
                 if let newIdx = self.findAnchorRowIndex(for: anchor.timelineId, in: nextRows) {
                     let newRect = tableView.rect(ofRow: newIdx)
                     let restoredY: CGFloat
-                    if !preferAutoFollowBottom
+                    if requested == nil
+                        && !preferAutoFollowBottom
                         && anchor.wasFirstRow
                         && anchor.savedRowHeight > 0
                         && newRect.height > anchor.savedRowHeight + 0.5
@@ -937,7 +959,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             refreshViewportAttachmentsAndTimeline()
             return
         }
-        let anchor = wasZero ? nil : captureScrollAnchor()
+        let anchor = takeRequestedAnchor(in: rows) ?? (wasZero ? nil : captureScrollAnchor())
         lastLaidOutWidth = w
         column?.width = w
         isRestoringScroll = true
@@ -950,15 +972,13 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             tableView.layoutSubtreeIfNeeded()
             let clipView = scrollView.contentView
             let minY = -scrollView.contentInsets.top
-            if wasZero, !rows.isEmpty {
-                let targetY = max(minY, tableView.frame.height - clipView.bounds.height)
-                clipView.setBoundsOrigin(NSPoint(x: 0, y: targetY))
-                scrollView.reflectScrolledClipView(clipView)
-            } else if let anchor,
-                      let idx = findAnchorRowIndex(for: anchor.timelineId, in: rows)
-            {
+            if let anchor, let idx = findAnchorRowIndex(for: anchor.timelineId, in: rows) {
                 let rect = tableView.rect(ofRow: idx)
                 clipView.setBoundsOrigin(NSPoint(x: 0, y: max(minY, rect.minY - anchor.deltaY)))
+                scrollView.reflectScrolledClipView(clipView)
+            } else if wasZero, !rows.isEmpty {
+                let targetY = max(minY, tableView.frame.height - clipView.bounds.height)
+                clipView.setBoundsOrigin(NSPoint(x: 0, y: targetY))
                 scrollView.reflectScrolledClipView(clipView)
             }
             self.lastClipOriginY = clipView.bounds.origin.y

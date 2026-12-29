@@ -365,6 +365,196 @@ final class ReaderContentRegressionTests: XCTestCase {
         return (scroll, table)
     }
 
+    // MARK: - Subagent drawer
+
+    private actor ReplyGate {
+        private var held: [String: [CheckedContinuation<Void, Never>]] = [:]
+        private var closed: Set<String> = []
+        func close(_ key: String) { closed.insert(key) }
+        func open(_ key: String) {
+            closed.remove(key)
+            held.removeValue(forKey: key)?.forEach { $0.resume() }
+        }
+        func pass(_ key: String) async {
+            guard closed.contains(key) else { return }
+            await withCheckedContinuation { held[key, default: []].append($0) }
+        }
+    }
+
+    private nonisolated static func subagentReply(_ agentId: String, blocks: Int, delegation: String? = nil) throws -> Data {
+        let detail = ThreadDetail(
+            summary: ThreadSummary(id: agentId, title: agentId, status: "Recent", messageCount: blocks),
+            blocks: (0 ..< blocks).map {
+                MessageBlock(id: "\(agentId)-\($0)", role: "assistant", kind: "agentMessage", text: "\(agentId) reply \($0)")
+            },
+            timeline: [],
+            history: HistoryMetadata(epoch: agentId, revision: "\(blocks)"),
+            totalBlocks: blocks,
+            hasMoreBlocks: false
+        )
+        return try JSONEncoder().encode(SubagentDetailResponse(
+            rootThreadId: "root", parentThreadId: "root",
+            agent: SubagentActivity(agentId: agentId, name: agentId, status: "completed", available: true, delegation: delegation),
+            detail: detail
+        ))
+    }
+
+    func testGoingBackInTheSubagentDrawerShowsLoadedRowsAtTheSamePosition() async throws {
+        let gate = ReplyGate()
+        let extraReply = LockedFlag(false)
+        let store = makeStore(MockRuntimeTransport { command, args in
+            guard command == "threads.subagentDetail" else { return Data("{}".utf8) }
+            let agentId = args.contains("agent-b") ? "agent-b" : "agent-a"
+            await gate.pass(agentId)
+            return try Self.subagentReply(agentId, blocks: agentId == "agent-b" ? 3 : (extraReply.value ? 41 : 40))
+        })
+        let agent = { (id: String) in SubagentActivity(agentId: id, name: id, status: "completed", available: true) }
+        let window = UnconstrainedOffscreenWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 600), styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        let host = NSHostingView(rootView: SubagentPanelView(
+            store: store, provider: .codex, rootSessionKey: "root", collection: nil, initialAgent: agent("agent-a"),
+            scheme: .light, workspace: .codex, onClose: {}
+        ))
+        window.contentView = host
+        defer { window.contentView = nil }
+        func table() -> NSTableView? { descendants(of: host, as: NSTableView.self).first }
+        func scrollTop() -> CGFloat { table()?.enclosingScrollView?.contentView.bounds.origin.y ?? -1 }
+        func goBack() throws {
+            try XCTUnwrap(descendants(of: host, as: SubagentKeyTargetNSView.self).first).onActivate?()
+        }
+        try await waitUntil { table()?.numberOfRows == 40 }
+        let coordinator = try XCTUnwrap(table()?.delegate as? ConversationTableCoordinator)
+        XCTAssertTrue(coordinator.scrollToPositionKey("agent-a-12", reduceMotion: true))
+        let position = scrollTop()
+
+        // The child's reply arrives only after going back and must not replace the parent's rows.
+        await gate.close("agent-a")
+        await gate.close("agent-b")
+        coordinator.onOpenSubagent?(agent("agent-b"))
+        try await waitUntil { table()?.numberOfRows == 0 }
+        try goBack()
+        await gate.open("agent-b")
+        try await waitUntil { (table()?.numberOfRows ?? 0) > 0 }
+        XCTAssertEqual(table()?.numberOfRows, 40)
+        XCTAssertEqual(coordinator.rows.first?.timelineId, "agent-a-0")
+        XCTAssertEqual(scrollTop(), position, accuracy: 0.5)
+
+        // The refresh then adds what changed meanwhile, without moving the reader.
+        extraReply.value = true
+        await gate.open("agent-a")
+        try await waitUntil { table()?.numberOfRows == 41 }
+        XCTAssertEqual(scrollTop(), position, accuracy: 0.5)
+    }
+
+    func testReaderKeepsHeightsAndPositionWhenItsTableIsRebuilt() async throws {
+        let coordinator = ConversationTableCoordinator(store: makeStore(), disclosureStore: ActivityDisclosureStore())
+        let rows = (0 ..< 40).map { index in
+            ConversationRowItem(
+                id: "row-\(index)", timelineId: "row-\(index)",
+                kind: .assistant(markdown: String(repeating: "Reply \(index) wraps differently at other widths. ", count: 6), foldInstructions: false)
+            )
+        }
+        let window = UnconstrainedOffscreenWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 840, height: 600), styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        let host = NSHostingView(rootView: AnyView(EmptyView()))
+        window.contentView = host
+        defer { window.contentView = nil }
+        func show(_ visible: Bool) async throws {
+            host.rootView = visible ? AnyView(ConversationReaderTableView(
+                coordinator: coordinator, rows: rows, scheme: .light, workspace: .codex,
+                sessionScopeKey: "local::codex::rebuilt", sessionProvider: .codex, sessionKey: "rebuilt"
+            )) : AnyView(EmptyView())
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        func table() throws -> NSTableView { try XCTUnwrap(descendants(of: host, as: NSTableView.self).first) }
+        func scrollTop() throws -> CGFloat { try XCTUnwrap(table().enclosingScrollView).contentView.bounds.origin.y }
+
+        try await show(true)
+        let height = try table().rect(ofRow: 39).maxY
+        XCTAssertTrue(coordinator.scrollToPositionKey("row-12", reduceMotion: true))
+        let position = try scrollTop()
+        let anchor = try XCTUnwrap(coordinator.captureScrollAnchor())
+
+        try await show(false)
+        coordinator.restoreAnchor(anchor, whenShowing: "local::codex::rebuilt")
+        try await show(true)
+        XCTAssertEqual(try table().rect(ofRow: 39).maxY, height, accuracy: 0.5, "Rows are measured for the new view's width")
+        XCTAssertEqual(try scrollTop(), position, accuracy: 0.5)
+
+        try await show(false)
+        try await show(true)
+        XCTAssertEqual(try table().rect(ofRow: 39).maxY, height, accuracy: 0.5)
+        XCTAssertGreaterThan(try scrollTop(), position, "Without a requested position the newest rows are shown")
+    }
+
+    func testDrawerWithOpenDelegationRendersInBothSchemes() async throws {
+        let delegation = (1 ... 20).map { "\($0). Check module \($0) and report what is missing." }.joined(separator: "\n")
+        let store = makeStore(MockRuntimeTransport { command, _ in
+            command == "threads.subagentDetail"
+                ? try Self.subagentReply("agent-a", blocks: 4, delegation: delegation) : Data("{}".utf8)
+        })
+        for (scheme, appearance) in [(ColorSchemeKind.light, NSAppearance.Name.aqua), (.dark, .darkAqua)] {
+            let window = UnconstrainedOffscreenWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 420, height: 600), styleMask: [.borderless], backing: .buffered, defer: false
+            )
+            let palette = DesignPalette.resolve(scheme: scheme, workspace: .codex)
+            let host = NSHostingView(rootView: SubagentPanelView(
+                store: store, provider: .codex, rootSessionKey: "root", collection: nil,
+                initialAgent: SubagentActivity(agentId: "agent-a", name: "agent-a", status: "completed", available: true, delegation: delegation),
+                scheme: scheme, workspace: .codex, onClose: {}
+            ).environment(\.agentHubPalette, palette))
+            window.appearance = NSAppearance(named: appearance)
+            window.contentView = host
+            defer { window.contentView = nil }
+            func targets() -> [SubagentKeyTargetNSView] { descendants(of: host, as: SubagentKeyTargetNSView.self) }
+            try await waitUntil { self.descendants(of: host, as: NSTableView.self).first?.numberOfRows == 4 }
+            let table = try XCTUnwrap(descendants(of: host, as: NSTableView.self).first)
+            let before = try XCTUnwrap(table.enclosingScrollView).frame.height
+            let toggle = try XCTUnwrap(targets().last)
+            toggle.onActivate?()
+            try await waitUntil { (table.enclosingScrollView?.frame.height ?? 0) < before }
+            window.makeFirstResponder(toggle)
+            _ = try OffscreenRenderHelper.renderNSView(
+                host, size: host.frame.size, appearance: appearance, bottomOriginRows: false,
+                pngPath: pngDir.map { "\($0)/drawer-\(scheme.rawValue).png" }
+            )
+        }
+    }
+
+    func testDrawerKeyTargetShowsWhereKeyboardFocusIs() throws {
+        let target = SubagentKeyTargetNSView(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
+        let window = UnconstrainedOffscreenWindow(
+            contentRect: target.frame, styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.contentView = target
+        defer { window.contentView = nil }
+        XCTAssertTrue(window.makeFirstResponder(target))
+        XCTAssertGreaterThan(target.layer?.borderWidth ?? 0, 0)
+        window.makeFirstResponder(nil)
+        XCTAssertEqual(target.layer?.borderWidth, 0)
+    }
+
+    func testLongDelegationCanBeReadCompletely() throws {
+        let text = (1 ... 40).map { "Step \($0)" }.joined(separator: "\n")
+        let host = NSHostingView(rootView: SubagentDelegationTextView(text: text).frame(width: 392))
+        host.frame = NSRect(x: 0, y: 0, width: 392, height: 400)
+        let window = UnconstrainedOffscreenWindow(
+            contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        XCTAssertLessThan(host.fittingSize.height, 160, "The conversation keeps most of the drawer")
+        let scroll = try XCTUnwrap(descendants(of: host, as: NSScrollView.self).first)
+        XCTAssertGreaterThan(try XCTUnwrap(scroll.documentView).frame.height, scroll.contentView.bounds.height * 3)
+        let short = NSHostingView(rootView: SubagentDelegationTextView(text: "One line").frame(width: 392))
+        XCTAssertLessThan(short.fittingSize.height, 24)
+    }
+
     // MARK: - Image attachments
 
     func testThumbnailsAreDownsampledCachedAndDroppedWithTheSession() async throws {
