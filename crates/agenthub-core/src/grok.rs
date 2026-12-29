@@ -13,6 +13,7 @@ use std::{
 };
 
 mod activity;
+mod last_message;
 mod notifications;
 #[cfg(test)]
 mod tests;
@@ -335,33 +336,34 @@ fn grok_session_page_with_storage(
 
 static GROK_DETAIL_CACHE: crate::jsonl_cache::JsonlCache<GrokReader> =
     crate::jsonl_cache::JsonlCache::new(crate::resource_limits::GROK_DETAIL_CACHE_BYTES);
-static GROK_LAST_MESSAGE_CACHE: crate::read_cache::ReadCache<Option<String>> =
-    crate::read_cache::ReadCache::new(crate::resource_limits::GROK_ACTIVITY_CACHE_BYTES)
-        .with_entry_limit(crate::resource_limits::CLAUDE_SUMMARY_ENTRIES)
-        .with_native_metadata();
 static GROK_NON_PRIMARY_CACHE: crate::file_stamp::StampedCache<crate::file_stamp::FileStamp, bool> =
     crate::file_stamp::StampedCache::new(2048, 512 * 1024);
 
 pub(crate) fn evict_idle_detail_cache(max_idle: Duration) {
     GROK_DETAIL_CACHE.evict_idle(max_idle);
     GROK_SUMMARY_CACHE.evict_idle(max_idle);
-    GROK_LAST_MESSAGE_CACHE.evict_idle(max_idle);
+    last_message::evict_idle_cache(max_idle);
     GROK_NON_PRIMARY_CACHE.evict_idle(max_idle);
     notifications::evict_idle_cache(max_idle);
     activity::evict_idle_cache(max_idle);
+}
+
+/// The conversation's journal, and whether it is the older native chat history
+/// that stands in when there is no `updates.jsonl`.
+fn history_file(directory: &Path) -> (PathBuf, bool) {
+    let updates = directory.join("updates.jsonl");
+    if updates.exists() {
+        (updates, false)
+    } else {
+        (directory.join("chat_history.jsonl"), true)
+    }
 }
 
 fn with_session_history<R>(
     directory: &Path,
     project: impl FnOnce(&GrokReader, bool) -> Result<R>,
 ) -> Result<R> {
-    let updates = directory.join("updates.jsonl");
-    let native = !updates.exists();
-    let path = if native {
-        directory.join("chat_history.jsonl")
-    } else {
-        updates
-    };
+    let (path, native) = history_file(directory);
     if !path.exists() {
         return project(&GrokReader::default(), false);
     }
@@ -460,10 +462,6 @@ thread_local! { static HISTORY_READS: std::cell::Cell<usize> = const { std::cell
 
 #[derive(Default)]
 struct GrokReader {
-    summary_only: bool,
-    has_events: bool,
-    first_event_is_user: bool,
-    last_event_was_user: bool,
     last_message_at: Option<String>,
     previous_count: usize,
     reconciled_initial_native_turns: bool,
@@ -497,6 +495,22 @@ struct GrokEvents {
     dirty: std::collections::BTreeSet<String>,
 }
 
+impl GrokEvents {
+    /// Text followed by a tool call was not the answer yet.
+    fn demote_answers(&mut self) {
+        for prior in self.events.iter_mut().rev() {
+            if matches!(prior.kind.as_str(), "user_message_chunk" | "plan") {
+                break;
+            }
+            if prior.kind == "agent_message_chunk" {
+                let prior = Arc::make_mut(prior);
+                self.dirty.insert(prior.id.clone());
+                prior.kind = "thinking".into();
+            }
+        }
+    }
+}
+
 /// The App and list ordering read RFC 3339. Grok writes whole epoch seconds,
 /// with the exact time in `_meta.agentTimestampMs`.
 fn record_time(value: &Value) -> Option<String> {
@@ -512,20 +526,108 @@ fn record_time(value: &Value) -> Option<String> {
     Some(crate::timestamps::format_utc(at, true))
 }
 
-impl GrokReader {
-    fn new_summary_only() -> Self {
-        Self {
-            summary_only: true,
-            ..Self::default()
+fn is_system_reminder(row: &Value) -> bool {
+    row["synthetic_reason"].as_str() == Some("system_reminder")
+}
+
+fn message_parts(content: Value) -> Vec<Value> {
+    match content {
+        Value::String(text) => vec![serde_json::json!({"type": "text", "text": text})],
+        Value::Array(parts) => parts,
+        other => vec![other],
+    }
+}
+
+fn native_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part["type"].as_str().is_none_or(|kind| kind == "text"))
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn update_text(update: &Value) -> Option<&str> {
+    update["content"]["text"]
+        .as_str()
+        .or_else(|| update["text"].as_str())
+        .or_else(|| update["title"].as_str())
+}
+
+fn update_detail(update: &Value) -> Option<String> {
+    let texts = update["content"].as_array()?.iter();
+    let texts = texts.filter_map(|item| item["content"]["text"].as_str());
+    Some(texts.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty())
+}
+
+fn user_message_key(params: &Value, update: &Value) -> Option<String> {
+    update
+        .get("messageId")
+        .or_else(|| update.get("promptId"))
+        .or_else(|| params.get("prompt_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+struct LeadingUser {
+    id: String,
+    timestamp: Option<String>,
+    message: crate::user_message::UserMessage,
+}
+
+/// The user messages the native chat history opens with. `updates.jsonl` can
+/// begin after them.
+fn leading_native_users(directory: &Path) -> Vec<LeadingUser> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut users = Vec::new();
+    let Ok(file) = crate::file_stamp::open_regular_nofollow(&directory.join("chat_history.jsonl"))
+    else {
+        return users;
+    };
+    let mut reader = BufReader::new(file.take(1024 * 1024));
+    let mut line = Vec::new();
+    let mut offset = 0u64;
+    for _ in 0..64 {
+        line.clear();
+        let Ok(read @ 1..) = reader.read_until(b'\n', &mut line) else {
+            break;
+        };
+        let start = offset;
+        offset += read as u64;
+        let Ok(mut value) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if is_system_reminder(&value) {
+            continue;
+        }
+        match value["type"].as_str() {
+            Some("system") => {}
+            Some("user") => {
+                let id = format!("grok:init:{start}");
+                let timestamp = record_time(&value);
+                let parts = Value::Array(message_parts(value["content"].take()));
+                let message = crate::user_message::parse_user_message(&id, &parts);
+                if !message.text.trim().is_empty() || !message.attachments.is_empty() {
+                    users.push(LeadingUser {
+                        id,
+                        timestamp,
+                        message,
+                    });
+                }
+            }
+            _ => break,
         }
     }
+    users
+}
 
+impl GrokReader {
     fn prepend_missing_initial_native_users(&mut self, directory: &Path) {
-        if self.summary_only {
-            if !self.has_events || self.first_event_is_user || self.last_message_at.is_some() {
-                return;
-            }
-        } else if self
+        if self
             .events
             .events
             .first()
@@ -533,128 +635,52 @@ impl GrokReader {
         {
             return;
         }
-        let chat_path = directory.join("chat_history.jsonl");
-        let Ok(file) = crate::file_stamp::open_regular_nofollow(&chat_path) else {
-            return;
-        };
-        use std::io::{BufRead, BufReader, Read};
-        let mut reader = BufReader::new(file.take(1024 * 1024));
-        let mut line = Vec::new();
-        let mut offset = 0u64;
-        let mut prepended = Vec::new();
-        for _ in 0..64 {
-            line.clear();
-            let Ok(read) = reader.read_until(b'\n', &mut line) else {
-                break;
-            };
-            if read == 0 {
-                break;
-            }
-            let start = offset;
-            offset += read as u64;
-            let Ok(value) = serde_json::from_slice::<Value>(&line) else {
-                continue;
-            };
-            if value.get("synthetic_reason").and_then(Value::as_str) == Some("system_reminder") {
-                continue;
-            }
-            match value.get("type").and_then(Value::as_str).unwrap_or("") {
-                "system" => continue,
-                "user" => {
-                    let raw_content = value.get("content").cloned().unwrap_or(Value::Null);
-                    let parts = match raw_content {
-                        Value::String(text) => {
-                            vec![serde_json::json!({"type": "text", "text": text})]
-                        }
-                        Value::Array(arr) => arr,
-                        other => vec![other],
-                    };
-                    let id = format!("grok:init:{start}");
-                    let message =
-                        crate::user_message::parse_user_message(&id, &Value::Array(parts));
-                    if message.text.trim().is_empty() && message.attachments.is_empty() {
-                        continue;
-                    }
-                    if self.last_message_at.is_none() {
-                        self.last_message_at = record_time(&value);
-                    }
-                    if self.summary_only {
-                        return;
-                    }
-                    prepended.push(Arc::new(GrokHistoryEvent {
-                        id: id.clone(),
-                        user_message: Some(message.clone()),
-                        timestamp: record_time(&value),
-                        kind: "user_message_chunk".into(),
-                        text: Some(message.text),
-                        method: None,
-                        call_id: None,
-                        status: None,
-                        detail: None,
-                    }));
-                    self.events.dirty.insert(id);
-                }
-                _ => break,
-            }
+        let users = leading_native_users(directory);
+        for index in self.events.tool_indices.values_mut() {
+            *index += users.len();
         }
-        if !prepended.is_empty() {
-            let shift = prepended.len();
-            for idx in self.events.tool_indices.values_mut() {
-                *idx += shift;
-            }
-            prepended.append(&mut self.events.events);
-            self.events.events = prepended;
+        if self.last_message_at.is_none() {
+            self.last_message_at = users.iter().find_map(|user| user.timestamp.clone());
         }
+        let users = users.into_iter().map(|user| {
+            self.events.dirty.insert(user.id.clone());
+            Arc::new(GrokHistoryEvent {
+                id: user.id,
+                timestamp: user.timestamp,
+                kind: "user_message_chunk".into(),
+                text: Some(user.message.text.clone()),
+                user_message: Some(user.message),
+                method: None,
+                call_id: None,
+                status: None,
+                detail: None,
+            })
+        });
+        self.events.events.splice(0..0, users);
     }
 
     fn push_native(&mut self, value: Value, start: u64) {
-        let kind = value
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if value.get("synthetic_reason").and_then(Value::as_str) == Some("system_reminder") {
+        if is_system_reminder(&value) {
             return;
         }
+        let kind = value["type"].as_str().unwrap_or_default();
         let content = value.get("content").cloned().unwrap_or(Value::Null);
-        let text = match &content {
-            Value::String(text) => text.clone(),
-            Value::Array(parts) => parts
-                .iter()
-                .filter(|part| {
-                    part.get("type")
-                        .and_then(Value::as_str)
-                        .is_none_or(|kind| kind == "text")
-                })
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => String::new(),
-        };
-        let ts_str = record_time(&value);
+        let text = native_text(&content);
+        let timestamp = record_time(&value);
         match kind {
             "user" => {
                 self.flush_pending_user();
                 self.events.user_parts.clear();
-                let parts = match content {
-                    Value::String(text) => vec![serde_json::json!({"type": "text", "text": text})],
-                    Value::Array(arr) => arr,
-                    other => vec![other],
-                };
-                if !self.has_events {
-                    self.first_event_is_user = true;
-                    self.has_events = true;
-                }
                 let native_key = Some(format!("native:{start}"));
                 self.events.user_start = start;
                 self.events.user_native_key = native_key.clone();
-                self.last_event_was_user = true;
                 self.events.pending_user = Some(PendingGrokUser {
                     line_start: start,
                     user_start: start,
                     native_key,
-                    parts,
-                    first_timestamp: ts_str.clone(),
-                    latest_timestamp: ts_str,
+                    parts: message_parts(content),
+                    first_timestamp: timestamp.clone(),
+                    latest_timestamp: timestamp,
                     method: None,
                     call_id: None,
                     status: None,
@@ -665,17 +691,11 @@ impl GrokReader {
             "assistant" => {
                 self.flush_pending_user();
                 self.events.user_parts.clear();
-                self.has_events = true;
-                self.last_event_was_user = false;
                 if !text.trim().is_empty() {
-                    self.last_message_at = ts_str;
-                }
-                if self.summary_only {
-                    return;
+                    self.last_message_at = timestamp.clone();
                 }
                 let tool_calls = value.get("tool_calls").and_then(Value::as_array);
                 let has_tool_calls = tool_calls.is_some_and(|calls| !calls.is_empty());
-                let ts_event = record_time(&value);
                 if !text.is_empty() {
                     let update_kind = if has_tool_calls {
                         "thinking"
@@ -685,7 +705,7 @@ impl GrokReader {
                     self.events.events.push(Arc::new(GrokHistoryEvent {
                         id: format!("grok:{start}"),
                         user_message: None,
-                        timestamp: ts_event.clone(),
+                        timestamp: timestamp.clone(),
                         kind: update_kind.into(),
                         text: Some(text),
                         method: None,
@@ -695,16 +715,7 @@ impl GrokReader {
                     }));
                 }
                 for (index, call) in tool_calls.into_iter().flatten().enumerate() {
-                    for prior in self.events.events.iter_mut().rev() {
-                        if matches!(prior.kind.as_str(), "user_message_chunk" | "plan") {
-                            break;
-                        }
-                        if prior.kind == "agent_message_chunk" {
-                            let prior = Arc::make_mut(prior);
-                            self.events.dirty.insert(prior.id.clone());
-                            prior.kind = "thinking".into();
-                        }
-                    }
+                    self.events.demote_answers();
                     let id = call
                         .get("id")
                         .and_then(Value::as_str)
@@ -742,7 +753,7 @@ impl GrokReader {
                         self.events.events.push(Arc::new(GrokHistoryEvent {
                             id: format!("grok:{start}:tool:{index}"),
                             user_message: None,
-                            timestamp: ts_event.clone(),
+                            timestamp: timestamp.clone(),
                             kind: "tool_call".into(),
                             text: title,
                             method: None,
@@ -756,11 +767,6 @@ impl GrokReader {
             "tool_result" => {
                 self.flush_pending_user();
                 self.events.user_parts.clear();
-                self.has_events = true;
-                self.last_event_was_user = false;
-                if self.summary_only {
-                    return;
-                }
                 let call_id = value
                     .get("tool_call_id")
                     .and_then(Value::as_str)
@@ -785,7 +791,7 @@ impl GrokReader {
                     self.events.events.push(Arc::new(GrokHistoryEvent {
                         id: format!("grok:{start}"),
                         user_message: None,
-                        timestamp: record_time(&value),
+                        timestamp,
                         kind: "tool_call_update".into(),
                         text: None,
                         method: None,
@@ -813,9 +819,6 @@ impl GrokReader {
         }
         if !message.text.trim().is_empty() || !message.attachments.is_empty() {
             self.last_message_at = pending.latest_timestamp;
-        }
-        if self.summary_only {
-            return;
         }
         if pending.replaces_last {
             let previous = Arc::make_mut(self.events.events.last_mut().unwrap());
@@ -859,54 +862,28 @@ impl GrokReader {
         ) {
             return;
         }
-        let text = update
-            .get("content")
-            .and_then(|v| v.get("text"))
-            .and_then(Value::as_str)
-            .or_else(|| update.get("text").and_then(Value::as_str))
-            .or_else(|| update.get("title").and_then(Value::as_str))
-            .map(ToString::to_string);
+        let text = update_text(update).map(str::to_owned);
         if kind == "user_message_chunk" {
             if let Some(id) = update.get("updateId").and_then(Value::as_str) {
                 if !self.events.seen_user_updates.insert(id.to_owned()) {
                     return;
                 }
             }
-            if !self.has_events {
-                self.first_event_is_user = true;
-                self.has_events = true;
-            }
-            let native_key = update
-                .get("messageId")
-                .or_else(|| update.get("promptId"))
-                .or_else(|| params.get("prompt_id"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let native_key = user_message_key(params, update);
             let ts = record_time(&value);
             let content = update.get("content").cloned().unwrap_or_else(
                 || serde_json::json!({"type":"text", "text":text.clone().unwrap_or_default()}),
             );
             if let Some(pending) = self.events.pending_user.as_mut() {
                 if pending.native_key == native_key {
-                    match content {
-                        Value::Array(parts) => pending.parts.extend(parts),
-                        other => pending.parts.push(other),
-                    }
+                    pending.parts.extend(message_parts(content));
                     pending.latest_timestamp = ts;
-                    self.last_event_was_user = true;
                     return;
                 }
             }
             self.flush_pending_user();
-            let replaces_last = !self.events.user_parts.is_empty()
-                && self.last_event_was_user
-                && (self.summary_only
-                    || self
-                        .events
-                        .events
-                        .last()
-                        .is_some_and(|event| event.kind == "user_message_chunk"))
-                && self.events.user_native_key == native_key;
+            let replaces_last =
+                !self.events.user_parts.is_empty() && self.events.user_native_key == native_key;
             let mut parts = if replaces_last {
                 std::mem::take(&mut self.events.user_parts)
             } else {
@@ -915,42 +892,7 @@ impl GrokReader {
                 self.events.user_native_key = native_key.clone();
                 Vec::new()
             };
-            match content {
-                Value::Array(items) => parts.extend(items),
-                other => parts.push(other),
-            }
-            let (method, call_id, status, detail) = if self.summary_only {
-                (None, None, None, None)
-            } else {
-                (
-                    value
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    update
-                        .get("toolCallId")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    update
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    update
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .map(|content| {
-                            content
-                                .iter()
-                                .filter_map(|item| {
-                                    item.pointer("/content/text").and_then(Value::as_str)
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .filter(|text| !text.is_empty()),
-                )
-            };
-            self.last_event_was_user = true;
+            parts.extend(message_parts(content));
             self.events.pending_user = Some(PendingGrokUser {
                 line_start,
                 user_start: self.events.user_start,
@@ -958,44 +900,26 @@ impl GrokReader {
                 parts,
                 first_timestamp: ts.clone(),
                 latest_timestamp: ts,
-                method,
-                call_id,
-                status,
-                detail,
+                method: value["method"].as_str().map(str::to_owned),
+                call_id: update["toolCallId"].as_str().map(str::to_owned),
+                status: update["status"].as_str().map(str::to_owned),
+                detail: update_detail(update),
                 replaces_last,
             });
             return;
         }
-        self.has_events = true;
-        self.last_event_was_user = false;
         if matches!(kind, "agent_message_chunk" | "thinking")
             && text.as_ref().is_some_and(|text| !text.trim().is_empty())
         {
             self.last_message_at = record_time(&value);
         }
-        if self.summary_only {
-            return;
-        }
         let kind = kind.to_string();
-        let call_id = update
-            .get("toolCallId")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let status = update
-            .get("status")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let detail = update
-            .get("content")
-            .and_then(Value::as_array)
-            .map(|content| {
-                content
-                    .iter()
-                    .filter_map(|item| item.pointer("/content/text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .filter(|text| !text.is_empty());
+        let call_id = update["toolCallId"].as_str().map(str::to_owned);
+        let status = update["status"].as_str().map(str::to_owned);
+        let detail = update_detail(update);
+        if kind == "tool_call" {
+            self.events.demote_answers();
+        }
         let GrokEvents {
             events,
             tool_indices,
@@ -1003,18 +927,6 @@ impl GrokReader {
             ..
         } = &mut self.events;
         if kind.starts_with("tool_") {
-            if kind == "tool_call" {
-                for prior in events.iter_mut().rev() {
-                    if matches!(prior.kind.as_str(), "user_message_chunk" | "plan") {
-                        break;
-                    }
-                    if prior.kind == "agent_message_chunk" {
-                        let prior = Arc::make_mut(prior);
-                        dirty.insert(prior.id.clone());
-                        prior.kind = "thinking".into();
-                    }
-                }
-            }
             if let Some(index) = call_id.as_ref().and_then(|id| tool_indices.get(id)) {
                 let previous = Arc::make_mut(&mut events[*index]);
                 dirty.insert(previous.id.clone());
@@ -1053,10 +965,7 @@ impl GrokReader {
             timestamp: record_time(&value),
             kind,
             text,
-            method: value
-                .get("method")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
+            method: value["method"].as_str().map(str::to_owned),
             call_id,
             status,
             detail,
@@ -1090,60 +999,6 @@ fn read_history(path: &Path) -> Result<Vec<GrokHistoryEvent>> {
     )
 }
 
-fn read_last_message_at(directory: &Path) -> Result<Option<String>> {
-    let updates = directory.join("updates.jsonl");
-    let native = !updates.exists();
-    let path = if native {
-        directory.join("chat_history.jsonl")
-    } else {
-        updates
-    };
-    if !path.exists() {
-        return Ok(None);
-    }
-    GROK_LAST_MESSAGE_CACHE
-        .read(
-            &path,
-            |val, _| 64 + val.as_ref().map_or(0, String::len) as u64,
-            || scan_grok_last_message_at(directory, &path, native),
-        )
-        .map(|val| (*val).clone())
-}
-
-fn scan_grok_last_message_at(
-    directory: &Path,
-    path: &Path,
-    native: bool,
-) -> Result<Option<String>> {
-    use std::io::{BufRead, BufReader};
-    let file = crate::file_stamp::open_regular_nofollow(path)?;
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    let mut offset = 0u64;
-    let mut state = GrokReader::new_summary_only();
-    loop {
-        line.clear();
-        let read = reader.read_until(b'\n', &mut line)?;
-        if read == 0 {
-            break;
-        }
-        let start = offset;
-        offset += read as u64;
-        if let Ok(value) = serde_json::from_slice::<Value>(&line) {
-            if native {
-                state.push_native(value, start);
-            } else {
-                state.push(value, start);
-            }
-        }
-    }
-    state.flush_pending_user();
-    if !native {
-        state.prepend_missing_initial_native_users(directory);
-    }
-    Ok(state.last_message_at)
-}
-
 fn read_summary(path: &Path) -> Result<Option<GrokSessionSummary>> {
     let mut summary = read_summary_without_handoff(path)?;
     if let Some(summary) = &mut summary {
@@ -1155,7 +1010,7 @@ fn read_summary(path: &Path) -> Result<Option<GrokSessionSummary>> {
 fn read_summary_without_handoff(path: &Path) -> Result<Option<GrokSessionSummary>> {
     let mut summary = read_summary_metadata(path)?;
     if let Some(summary) = &mut summary {
-        summary.updated_at = read_last_message_at(path).unwrap_or_default();
+        summary.updated_at = last_message::read(path).unwrap_or_default();
     }
     Ok(summary)
 }

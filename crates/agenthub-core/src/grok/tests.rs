@@ -1251,3 +1251,43 @@ fn numeric_native_timestamps_order_sessions_and_date_their_events() {
     );
     fs::remove_dir_all(paths.home).unwrap();
 }
+
+#[test]
+fn list_time_follows_a_user_message_written_chunk_by_chunk() {
+    use std::io::Write;
+    let (paths, id, path) = fixture();
+    let mut updates = fs::File::create(path.join("updates.jsonl")).unwrap();
+    let mut listed_after = |second: u32, kind: &str, text: &str| {
+        let row = serde_json::json!({"timestamp":format!("2026-10-01T00:00:0{second}Z"),"params":{"update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}}});
+        writeln!(updates, "{row}").unwrap();
+        list_grok_sessions(&paths, 1, None).unwrap()[0]
+            .updated_at
+            .as_deref()
+            .unwrap()[17..19]
+            .to_owned()
+    };
+    for (second, kind, text, expected) in [
+        (1, "agent_message_chunk", "Hello", "01"),
+        // Context alone is no message, which shows only once it is complete.
+        (2, "user_message_chunk", "<environment_context>\n", "02"),
+        (
+            3,
+            "user_message_chunk",
+            "<cwd>/work</cwd>\n</environment_context>",
+            "01",
+        ),
+        (4, "tool_call", "Read", "01"),
+        (5, "user_message_chunk", "Fix it", "05"),
+        (6, "user_message_chunk", " today", "06"),
+        (7, "hook_execution", "", "06"),
+        (8, "thinking", " ", "06"),
+    ] {
+        assert_eq!(listed_after(second, kind, text), expected, "{kind} {text}");
+    }
+    let detail = grok_session_page(&paths, &id, None, None, None, None).unwrap();
+    assert_eq!(
+        detail.summary.updated_at.as_deref(),
+        Some("2026-10-01T00:00:06Z")
+    );
+    fs::remove_dir_all(paths.home).unwrap();
+}
