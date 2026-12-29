@@ -38,14 +38,6 @@ for path in remove:
 
 print(f"kept {len(backups) - len(remove)} release update backups")"#;
 
-pub fn panel_prune_command() -> String {
-    format!("python3 - <<'PY'\n{PANEL_PRUNE_SCRIPT}\nPY")
-}
-
-pub const PANEL_UPDATE_DEFAULT: &str =
-    "/usr/local/bin/agenthub-webd-update --repo lich13/agenthub --version latest";
-pub const PANEL_PRECHECK_DEFAULT: &str = "/usr/local/bin/agenthub-webd-update --precheck";
-
 /// Only the managed update command is executable.
 pub fn panel_process(precheck: bool) -> crate::jobs::ProcessCommand {
     crate::jobs::ProcessCommand::new(
@@ -283,19 +275,5 @@ fn analysis_for(category: JobFailureCategory) -> JobFailureAnalysis {
         category,
         explanation: explanation.to_string(),
         suggestions: suggestions.into_iter().map(str::to_string).collect(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::panel_prune_command;
-
-    #[test]
-    fn panel_prune_command_keeps_recent_release_update_backups() {
-        let command = panel_prune_command();
-
-        assert!(command.contains("/var/lib/agenthub-webd/backups/release-updates"));
-        assert!(command.contains("backups[:-3]"));
-        assert!(command.contains("shutil.rmtree"));
     }
 }

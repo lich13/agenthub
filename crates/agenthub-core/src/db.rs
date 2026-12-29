@@ -707,18 +707,6 @@ impl PanelDb {
         })
     }
 
-    pub fn recent_probe_event_count(&self, limit: u32) -> Result<usize> {
-        let conn = self.conn.lock().expect("db mutex");
-        let mut stmt = conn.prepare_cached(
-            "SELECT COUNT(*) FROM (
-                SELECT 1 FROM probe_events ORDER BY created_at DESC, rowid DESC LIMIT ?1
-            )",
-        )?;
-        stmt.query_row(params![limit.clamp(1, 500)], |row| row.get::<_, i64>(0))
-            .map(|count| count.max(0) as usize)
-            .map_err(Into::into)
-    }
-
     pub fn list_probe_events(&self, limit: u32) -> Result<Vec<ProbeEvent>> {
         let conn = self.conn.lock().expect("db mutex");
         let mut stmt = conn.prepare_cached(

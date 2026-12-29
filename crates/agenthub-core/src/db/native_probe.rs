@@ -29,6 +29,8 @@ pub struct NativeStaged {
     pub oldest_unhooked_ms: Option<i64>,
 }
 
+const IDLE_SCAN_HEARTBEAT_SECONDS: i64 = 300;
+
 fn identity_record(delivery: &NativeDelivery, identity: &str) -> Result<String> {
     let mut record = serde_json::to_value(delivery)?;
     record["title"] = json!("");
@@ -54,40 +56,72 @@ fn bark_outcome_terminal_status(bark: &Value) -> &'static str {
     }
 }
 
-enum NativePayloadDecode {
-    Ok(Box<NativeDelivery>),
-    StructurallyCorrupt,
-    DecryptedCorruptJson,
-    DecryptFailed(anyhow::Error),
+/// Stored payloads sorted by whether they can still be delivered.
+struct StoredPayloads {
+    readable: Vec<NativeDelivery>,
+    unreadable: Vec<String>,
+    /// Set when no row could be decrypted. That points at the wrong secret key
+    /// rather than at damaged rows, so those rows are kept.
+    key_error: Option<anyhow::Error>,
 }
 
 impl PanelDb {
-    fn decode_native_payload_classified(
+    /// Rows are `event_key,ciphertext,nonce`; stops after `limit` readable ones.
+    fn read_native_payloads(
         &self,
-        key: &str,
-        ciphertext: rusqlite::types::ValueRef<'_>,
-        nonce: rusqlite::types::ValueRef<'_>,
-    ) -> NativePayloadDecode {
-        let (rusqlite::types::ValueRef::Blob(ciphertext), rusqlite::types::ValueRef::Blob(nonce)) =
-            (ciphertext, nonce)
-        else {
-            return NativePayloadDecode::StructurallyCorrupt;
-        };
-        if !crate::crypto::SecretBox::has_valid_nonce_format(nonce) {
-            return NativePayloadDecode::StructurallyCorrupt;
-        }
-        match self
-            .crypto
-            .decrypt(&["native_notification", key], ciphertext, nonce)
-        {
-            Ok(plaintext) => match serde_json::from_slice::<NativeDelivery>(&plaintext) {
-                Ok(delivery) if delivery.event_key == key => {
-                    NativePayloadDecode::Ok(Box::new(delivery))
+        rows: &mut rusqlite::Rows<'_>,
+        limit: usize,
+    ) -> Result<StoredPayloads> {
+        use rusqlite::types::ValueRef;
+        let mut readable = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut undecrypted = Vec::new();
+        let mut any_decrypted = false;
+        let mut key_error = None;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let (ciphertext, nonce) = match (row.get_ref(1)?, row.get_ref(2)?) {
+                (ValueRef::Blob(ciphertext), ValueRef::Blob(nonce))
+                    if crate::crypto::SecretBox::has_valid_nonce_format(nonce) =>
+                {
+                    (ciphertext, nonce)
                 }
-                Ok(_) | Err(_) => NativePayloadDecode::DecryptedCorruptJson,
-            },
-            Err(err) => NativePayloadDecode::DecryptFailed(err),
+                _ => {
+                    unreadable.push(key);
+                    continue;
+                }
+            };
+            match self
+                .crypto
+                .decrypt(&["native_notification", &key], ciphertext, nonce)
+            {
+                Ok(plaintext) => {
+                    any_decrypted = true;
+                    match serde_json::from_slice::<NativeDelivery>(&plaintext) {
+                        Ok(delivery) if delivery.event_key == key => {
+                            readable.push(delivery);
+                            if readable.len() >= limit {
+                                break;
+                            }
+                        }
+                        _ => unreadable.push(key),
+                    }
+                }
+                Err(err) => {
+                    key_error.get_or_insert(err);
+                    undecrypted.push(key);
+                }
+            }
         }
+        if any_decrypted {
+            unreadable.extend(undecrypted);
+            key_error = None;
+        }
+        Ok(StoredPayloads {
+            readable,
+            unreadable,
+            key_error,
+        })
     }
 
     /// Queue events and advance cursors together. First enable baselines every
@@ -190,8 +224,13 @@ impl PanelDb {
             prior.map_or(0, |(_, ts, _)| ts)
         };
         if full_scan {
-            tx.execute("INSERT INTO native_probe_providers(provider,enabled,activated_ms,scanned_at,stream_count,error_count) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(provider) DO UPDATE SET enabled=excluded.enabled,activated_ms=excluded.activated_ms,scanned_at=excluded.scanned_at,stream_count=excluded.stream_count,error_count=excluded.error_count WHERE enabled!=excluded.enabled OR activated_ms!=excluded.activated_ms OR stream_count!=excluded.stream_count OR error_count!=excluded.error_count OR (excluded.enabled AND scanned_at!=excluded.scanned_at)",
-            params![provider.as_str(), enabled, activated_ms, Self::now(), scan.streams.len(), scan.errors])?;
+            // An unchanged result only refreshes its time now and then: every
+            // write here is an fsync on each poll of an idle machine.
+            tx.execute("INSERT INTO native_probe_providers(provider,enabled,activated_ms,scanned_at,stream_count,error_count) VALUES(?1,?2,?3,?4,?5,?6)
+                ON CONFLICT(provider) DO UPDATE SET enabled=excluded.enabled,activated_ms=excluded.activated_ms,scanned_at=excluded.scanned_at,stream_count=excluded.stream_count,error_count=excluded.error_count
+                WHERE enabled!=excluded.enabled OR activated_ms!=excluded.activated_ms OR stream_count!=excluded.stream_count OR error_count!=excluded.error_count
+                OR (excluded.enabled AND abs(excluded.scanned_at-scanned_at)>=?7)",
+            params![provider.as_str(), enabled, activated_ms, Self::now(), scan.streams.len(), scan.errors, IDLE_SCAN_HEARTBEAT_SECONDS])?;
         } else {
             tx.execute("INSERT INTO native_probe_providers(provider,enabled,activated_ms,scanned_at,stream_count,error_count) VALUES(?1,?2,?3,0,0,0)
                 ON CONFLICT(provider) DO UPDATE SET enabled=excluded.enabled,activated_ms=excluded.activated_ms
@@ -203,36 +242,15 @@ impl PanelDb {
             tx.commit()?;
             return Ok(NativeStaged::default());
         }
-        // The message-level notification upgrade has one fixed cutoff. Later
-        // empty scans must not move it past a newly arrived message.
-        let grokbot_resume_cutoff_ms = if provider == NativeProvider::GrokBot {
-            let key = "grokbot_resume_cutoff_ms";
-            let existing: Option<String> = tx
-                .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            if let Some(value) = existing {
-                value.parse::<i64>()?
-            } else {
-                let cutoff = if baseline {
-                    activated_ms
-                } else {
-                    prior.map_or(0, |(_, _, scanned)| {
-                        scanned.saturating_add(1).saturating_mul(1000)
-                    })
-                };
-                tx.execute(
-                    "INSERT INTO settings(key,value,updated_at) VALUES(?1,?2,?3)",
-                    params![key, cutoff.to_string(), Self::now()],
-                )?;
-                cutoff
-            }
-        } else {
-            0
+        // Grok Bot messages and Antigravity CLI sessions joined notifications in
+        // an upgrade. Each has one fixed cutoff: later empty scans must not move
+        // it past a newly arrived message.
+        let cutoff_key = match provider {
+            NativeProvider::GrokBot => Some("grokbot_resume_cutoff_ms"),
+            NativeProvider::Antigravity => Some("antigravity_cli_resume_cutoff_ms"),
+            _ => None,
         };
-        let antigravity_cli_resume_cutoff_ms = if provider == NativeProvider::Antigravity {
-            let key = "antigravity_cli_resume_cutoff_ms";
+        let resume_cutoff_ms = if let Some(key) = cutoff_key {
             let existing: Option<String> = tx
                 .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
                     row.get(0)
@@ -241,12 +259,11 @@ impl PanelDb {
             if let Some(value) = existing {
                 value.parse::<i64>()?
             } else {
-                let cutoff = if baseline || prior.is_none_or(|(_, _, scanned)| scanned == 0) {
-                    activated_ms
-                } else {
-                    prior.map_or(0, |(_, _, scanned)| {
+                let cutoff = match prior {
+                    Some((_, _, scanned)) if !baseline && scanned != 0 => {
                         scanned.saturating_add(1).saturating_mul(1000)
-                    })
+                    }
+                    _ => activated_ms,
                 };
                 tx.execute(
                     "INSERT INTO settings(key,value,updated_at) VALUES(?1,?2,?3)",
@@ -326,16 +343,13 @@ impl PanelDb {
                         {
                             continue;
                         }
-                        let upgrade_historical_grokbot_completion = provider
-                            == NativeProvider::GrokBot
-                            && event.kind == "completion"
-                            && old.is_some()
-                            && event.timestamp_ms < grokbot_resume_cutoff_ms;
-                        let upgrade_historical_antigravity_cli = provider
-                            == NativeProvider::Antigravity
-                            && stream.identity.starts_with("cli:")
-                            && old.is_none()
-                            && event.timestamp_ms < antigravity_cli_resume_cutoff_ms;
+                        let predates_upgrade = event.timestamp_ms < resume_cutoff_ms
+                            && match provider {
+                                NativeProvider::GrokBot => {
+                                    event.kind == "completion" && old.is_some()
+                                }
+                                _ => stream.identity.starts_with("cli:") && old.is_none(),
+                            };
                         let event_key = match (
                             provider,
                             claim_instance.as_deref(),
@@ -372,8 +386,7 @@ impl PanelDb {
                         };
                         let status = if reset
                             || historical
-                            || upgrade_historical_grokbot_completion
-                            || upgrade_historical_antigravity_cli
+                            || predates_upgrade
                             || !provider.event_enabled(config, &event.kind)
                         {
                             "skipped"
@@ -597,66 +610,32 @@ impl PanelDb {
         provider: Option<NativeProvider>,
         thread_id: Option<&str>,
     ) -> Result<(Vec<NativeDelivery>, usize)> {
-        let target = limit.clamp(1, 100);
         let mut conn = self.conn.lock().expect("db mutex");
-        let mut decoded = Vec::new();
-        let mut unconditional_bad = Vec::new();
-        let mut decrypt_bad = Vec::new();
-        let mut any_decrypted = false;
-        let mut first_decrypt_err: Option<anyhow::Error> = None;
-        {
+        let payloads = {
             let mut stmt = conn.prepare_cached(
                 "SELECT event_key,ciphertext,nonce FROM native_probe_deliveries WHERE status='pending' AND (?1 IS NULL OR provider=?1) AND (?2 IS NULL OR (json_valid(event_json) AND json_extract(event_json,'$.thread_id')=?2)) ORDER BY created_at,event_key",
             )?;
             let mut rows = stmt.query(params![provider.map(NativeProvider::as_str), thread_id])?;
-            while let Some(row) = rows.next()? {
-                let key: String = row.get(0)?;
-                match self.decode_native_payload_classified(&key, row.get_ref(1)?, row.get_ref(2)?)
-                {
-                    NativePayloadDecode::Ok(delivery) => {
-                        any_decrypted = true;
-                        decoded.push(*delivery);
-                        if decoded.len() >= target {
-                            break;
-                        }
-                    }
-                    NativePayloadDecode::DecryptedCorruptJson => {
-                        any_decrypted = true;
-                        unconditional_bad.push(key);
-                    }
-                    NativePayloadDecode::StructurallyCorrupt => {
-                        unconditional_bad.push(key);
-                    }
-                    NativePayloadDecode::DecryptFailed(err) => {
-                        if first_decrypt_err.is_none() {
-                            first_decrypt_err = Some(err);
-                        }
-                        decrypt_bad.push(key);
-                    }
-                }
-            }
-        }
-        if any_decrypted {
-            unconditional_bad.extend(decrypt_bad);
-        }
+            self.read_native_payloads(&mut rows, limit.clamp(1, 100))?
+        };
         let mut retired = 0usize;
-        if !unconditional_bad.is_empty() {
+        if !payloads.unreadable.is_empty() {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = Self::now();
             {
                 let mut retire_stmt = tx.prepare_cached(
                     "UPDATE native_probe_deliveries SET status='failed',ciphertext=NULL,nonce=NULL,updated_at=?2 WHERE event_key=?1 AND status='pending'",
                 )?;
-                for key in &unconditional_bad {
+                for key in &payloads.unreadable {
                     retired += retire_stmt.execute(params![key, now])?;
                 }
             }
             tx.commit()?;
         }
-        if let Some(err) = first_decrypt_err.filter(|_| !any_decrypted) {
-            return Err(err);
+        match payloads.key_error {
+            Some(err) => Err(err),
+            None => Ok((payloads.readable, retired)),
         }
-        Ok((decoded, retired))
     }
     pub fn claim_native_delivery(&self, key: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("db mutex");
@@ -701,12 +680,7 @@ impl PanelDb {
     ) -> Result<usize> {
         let (deliveries, retired) = {
             let mut conn = self.conn.lock().expect("db mutex");
-            let mut good = Vec::new();
-            let mut unconditional_bad = Vec::new();
-            let mut decrypt_bad = Vec::new();
-            let mut any_decrypted = false;
-            let mut first_decrypt_err: Option<anyhow::Error> = None;
-            {
+            let payloads = {
                 let mut stmt = conn.prepare_cached(
                     "SELECT event_key,ciphertext,nonce FROM native_probe_deliveries WHERE status='delivering' AND updated_at < ?1 AND (?2 IS NULL OR provider=?2) AND (?3 IS NULL OR (json_valid(event_json) AND json_extract(event_json,'$.thread_id')=?3)) ORDER BY created_at,event_key",
                 )?;
@@ -715,38 +689,10 @@ impl PanelDb {
                     provider.map(NativeProvider::as_str),
                     thread_id
                 ])?;
-                while let Some(row) = rows.next()? {
-                    let key: String = row.get(0)?;
-                    match self.decode_native_payload_classified(
-                        &key,
-                        row.get_ref(1)?,
-                        row.get_ref(2)?,
-                    ) {
-                        NativePayloadDecode::Ok(delivery) => {
-                            any_decrypted = true;
-                            good.push(*delivery);
-                        }
-                        NativePayloadDecode::DecryptedCorruptJson => {
-                            any_decrypted = true;
-                            unconditional_bad.push(key);
-                        }
-                        NativePayloadDecode::StructurallyCorrupt => {
-                            unconditional_bad.push(key);
-                        }
-                        NativePayloadDecode::DecryptFailed(err) => {
-                            if first_decrypt_err.is_none() {
-                                first_decrypt_err = Some(err);
-                            }
-                            decrypt_bad.push(key);
-                        }
-                    }
-                }
-            }
-            if any_decrypted {
-                unconditional_bad.extend(decrypt_bad);
-            }
+                self.read_native_payloads(&mut rows, usize::MAX)?
+            };
             let mut retired = 0usize;
-            if !unconditional_bad.is_empty() {
+            if !payloads.unreadable.is_empty() {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let now = Self::now();
                 {
@@ -756,7 +702,7 @@ impl PanelDb {
                     let mut settle_stmt = tx.prepare_cached(
                         "UPDATE native_probe_deliveries SET status=?2,ciphertext=NULL,nonce=NULL,updated_at=?3 WHERE event_key=?1 AND status='delivering'",
                     )?;
-                    for key in &unconditional_bad {
+                    for key in &payloads.unreadable {
                         let saved: Option<String> = read_ledger
                             .query_row([format!("native:{key}")], |r| r.get(0))
                             .optional()?
@@ -771,10 +717,10 @@ impl PanelDb {
                 }
                 tx.commit()?;
             }
-            if let Some(err) = first_decrypt_err.filter(|_| !any_decrypted) {
+            if let Some(err) = payloads.key_error {
                 return Err(err);
             }
-            (good, retired)
+            (payloads.readable, retired)
         };
         for delivery in deliveries {
             // The channel ledger owns recovery. Never create a second delivery here.
@@ -880,7 +826,10 @@ impl PanelDb {
         self.set_setting("probe_event_retention_last_run", "ok")?;
         let busy = {
             let conn = self.conn.lock().expect("db mutex");
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum(256); PRAGMA optimize;");
+            // One step frees one page, so the statement has to run to its end.
+            // Databases without incremental auto-vacuum have nothing to return.
+            let _ = conn.pragma(None, "incremental_vacuum", 256, |_| Ok(()));
+            let _ = conn.execute_batch("PRAGMA optimize;");
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                 r.get::<_, i64>(0)
             })
@@ -1009,11 +958,7 @@ mod tests {
                 .join(format!("agenthub-question-enable-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&root).unwrap();
             let path = root.join("config.toml");
-            let db = PanelDb::open_with_secret_box(
-                ":memory:",
-                crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-            )
-            .unwrap();
+            let db = memory_db();
             let mut config = config();
             config.probe.enabled = true;
             config.probe.notifications.notify_codex = true;
@@ -1064,11 +1009,7 @@ mod tests {
 
     #[test]
     fn probe_disable_clears_ordinary_queue_but_preserves_explicit_tests_and_resets_errors() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let mut before = config();
         before.probe.enabled = true;
         before.probe.error_monitor.enabled = true;
@@ -1164,11 +1105,7 @@ mod tests {
                 .join(format!("agenthub-native-enable-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&root).unwrap();
             let path = root.join("config.toml");
-            let db = PanelDb::open_with_secret_box(
-                ":memory:",
-                crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-            )
-            .unwrap();
+            let db = memory_db();
             let mut config = config();
             config.security.secret_key = "11".repeat(32);
             config.probe.notifications.enabled = false;
@@ -1268,17 +1205,7 @@ mod tests {
                 .unwrap(),
                 1
             );
-            assert_eq!(
-                db.stage_native_notifications_from_config(
-                    provider,
-                    &other,
-                    &|| Ok(enabled.clone()),
-                    false,
-                    true,
-                )
-                .unwrap(),
-                0
-            );
+            assert_eq!(stage(&db, provider, &other, &enabled), 0);
             let disabled = save(false);
             assert!(!provider.enabled(&disabled));
             assert!(db
@@ -1361,29 +1288,11 @@ mod tests {
 
     #[test]
     fn revoked_candidate_closes_only_before_native_or_channel_claim() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let config = config();
-        db.stage_native_notifications_from_config(
-            NativeProvider::Grok,
-            &NativeScan::default(),
-            &|| Ok(config.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Grok, &NativeScan::default(), &config);
         let current = scan("fixture", 3, jiff::Timestamp::now().as_millisecond() + 1000);
-        db.stage_native_notifications_from_config(
-            NativeProvider::Grok,
-            &current,
-            &|| Ok(config.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Grok, &current, &config);
         let pending = db
             .pending_native_deliveries_with_retired(100, None)
             .unwrap()
@@ -1415,32 +1324,11 @@ mod tests {
 
     #[test]
     fn pending_provider_filter_precedes_limit_and_decryption() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let config = config();
-        db.stage_native_notifications_from_config(
-            NativeProvider::Grok,
-            &NativeScan::default(),
-            &|| Ok(config.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Grok, &NativeScan::default(), &config);
         let scan = scan("target", 1, jiff::Timestamp::now().as_millisecond() + 1000);
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::Grok,
-                &scan,
-                &|| Ok(config.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            1
-        );
+        assert_eq!(stage(&db, NativeProvider::Grok, &scan, &config), 1);
         {
             let conn = db.conn.lock().unwrap();
             for i in 0..101 {
@@ -1460,22 +1348,9 @@ mod tests {
 
     #[test]
     fn interrupted_thread_recovery_skips_other_threads_before_decryption() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let config = config();
-        let stage = |scan: &NativeScan| {
-            db.stage_native_notifications_from_config(
-                NativeProvider::Grok,
-                scan,
-                &|| Ok(config.clone()),
-                false,
-                true,
-            )
-            .unwrap()
-        };
+        let stage = |scan: &NativeScan| stage(&db, NativeProvider::Grok, scan, &config);
         stage(&NativeScan::default());
         let now = jiff::Timestamp::now().as_millisecond() + 1000;
         let mut target = scan("target", 1, now);
@@ -1533,22 +1408,9 @@ mod tests {
 
     #[test]
     fn pending_thread_filter_precedes_limit_and_decryption() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let config = config();
-        let stage = |scan: &NativeScan| {
-            db.stage_native_notifications_from_config(
-                NativeProvider::Grok,
-                scan,
-                &|| Ok(config.clone()),
-                false,
-                true,
-            )
-            .unwrap()
-        };
+        let stage = |scan: &NativeScan| stage(&db, NativeProvider::Grok, scan, &config);
         stage(&NativeScan::default());
         let now = jiff::Timestamp::now().as_millisecond() + 1000;
         assert_eq!(stage(&scan("backlog", 3, now)), 3);
@@ -1590,11 +1452,7 @@ mod tests {
 
     #[test]
     fn staging_reports_the_oldest_event_that_no_claude_hook_queued() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let config = config();
         let stage = |provider, scan: &NativeScan, claude_hooks| {
             db.stage_native_notifications_with_precheck(
@@ -1650,11 +1508,7 @@ mod tests {
 
     #[test]
     fn notification_counts_preserve_states_provider_order_and_zero_values() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let statuses = [
             "failed",
             "pending",
@@ -1701,21 +1555,10 @@ mod tests {
     #[test]
     fn idle_scan_does_not_rewrite_streams_or_publish_history() {
         use rusqlite::hooks::{AuthAction, Authorization};
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let config = config();
         let scan = scan("fixture-idle", 1, jiff::Timestamp::now().as_millisecond());
-        db.stage_native_notifications_from_config(
-            NativeProvider::Grok,
-            &scan,
-            &|| Ok(config.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Grok, &scan, &config);
         db.sync_notification_channels_from_config(&|| Ok(config.clone()))
             .unwrap();
         db.conn
@@ -1727,17 +1570,7 @@ mod tests {
             BEGIN SELECT RAISE(ABORT,'idle stream update'); END;",
             )
             .unwrap();
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::Grok,
-                &scan,
-                &|| Ok(config.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
+        assert_eq!(stage(&db, NativeProvider::Grok, &scan, &config), 0);
         db.conn
             .lock()
             .unwrap()
@@ -1757,12 +1590,71 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_scans_only_refresh_their_time_every_five_minutes() {
+        let db = memory_db();
+        let config = config();
+        let mut scan = scan("fixture-idle", 1, jiff::Timestamp::now().as_millisecond());
+        let stage = |scan: &NativeScan| stage(&db, NativeProvider::Grok, scan, &config);
+        let age = |seconds: i64| {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE native_probe_providers SET scanned_at=unixepoch()-?1",
+                    [seconds],
+                )
+                .unwrap();
+        };
+        let changes = || {
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        stage(&scan);
+        age(200);
+        let before = changes();
+        stage(&scan);
+        assert_eq!(changes(), before);
+        // New statistics are visible at once.
+        scan.errors = 1;
+        stage(&scan);
+        assert_eq!(changes(), before + 1);
+        age(300);
+        let before = changes();
+        stage(&scan);
+        assert_eq!(changes(), before + 1);
+        stage(&scan);
+        assert_eq!(changes(), before + 1);
+    }
+
+    #[test]
+    fn hourly_maintenance_returns_a_batch_of_free_pages() {
+        let path =
+            std::env::temp_dir().join(format!("agenthub-vacuum-{}.sqlite", uuid::Uuid::new_v4()));
+        let db = open_db(&path);
+        db.set_setting("filler", &"x".repeat(4 << 20)).unwrap();
+        db.set_setting("filler", "").unwrap();
+        let free_pages = || {
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = free_pages();
+        assert!(before > 512);
+        db.maintain_notification_history_if_due(7).unwrap();
+        // Maintenance frees and reuses a few pages of its own.
+        assert!((before - 256 - 8..=before - 256 + 8).contains(&free_pages()));
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn retention_keeps_mutable_cursor_identity_without_body_then_prunes_unknown_after_progress() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let mut config = config();
         config.probe.notifications.notify_antigravity = true;
         config.probe.notifications.notify_antigravity_completion = true;
@@ -1770,14 +1662,7 @@ mod tests {
         let mut scan = scan("fixture-ag", 5, old_ms);
         scan.streams[0].provider = NativeProvider::Antigravity;
         std::sync::Arc::make_mut(&mut scan.streams[0].events).clear();
-        db.stage_native_notifications_from_config(
-            NativeProvider::Antigravity,
-            &scan,
-            &|| Ok(config.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Antigravity, &scan, &config);
         db.conn
             .lock()
             .unwrap()
@@ -1792,17 +1677,7 @@ mod tests {
             timestamp_ms: old_ms,
             background: false,
         });
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::Antigravity,
-                &scan,
-                &|| Ok(config.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            1
-        );
+        assert_eq!(stage(&db, NativeProvider::Antigravity, &scan, &config), 1);
         let delivery = db
             .pending_native_deliveries_with_retired(1, None)
             .unwrap()
@@ -1831,29 +1706,12 @@ mod tests {
             )
             .unwrap();
         db.maintain_notification_history_if_due(7).unwrap();
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::Antigravity,
-                &scan,
-                &|| Ok(config.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
+        assert_eq!(stage(&db, NativeProvider::Antigravity, &scan, &config), 0);
         assert_eq!(db.conn.lock().unwrap().query_row("SELECT count(*) FROM native_probe_deliveries WHERE status='unknown' AND ciphertext IS NULL AND nonce IS NULL", [], |row| row.get::<_,usize>(0)).unwrap(), 1);
         scan.streams[0].record_count = 6;
         scan.streams[0].settled_count = 6;
         std::sync::Arc::make_mut(&mut scan.streams[0].events).clear();
-        db.stage_native_notifications_from_config(
-            NativeProvider::Antigravity,
-            &scan,
-            &|| Ok(config.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Antigravity, &scan, &config);
         db.conn
             .lock()
             .unwrap()
@@ -1876,26 +1734,12 @@ mod tests {
     }
     #[test]
     fn claude_enable_baselines_old_streams_and_keeps_channel_delivery_ownership() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let config = config();
         let now = jiff::Timestamp::now().as_millisecond() + 1000;
         let mut old = scan("fixture", 1, now);
         old.streams[0].provider = NativeProvider::Claude;
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::Claude,
-                &old,
-                &|| Ok(config.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
+        assert_eq!(stage(&db, NativeProvider::Claude, &old, &config), 0);
         old.streams[0].record_count = 2;
         old.streams[0].settled_count = 2;
         old.streams[0].events = vec![NativeTurnEvent {
@@ -1908,17 +1752,7 @@ mod tests {
             background: false,
         }]
         .into();
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::Claude,
-                &old,
-                &|| Ok(config.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            1
-        );
+        assert_eq!(stage(&db, NativeProvider::Claude, &old, &config), 1);
         let delivery = db
             .pending_native_deliveries_with_retired(10, None)
             .unwrap()
@@ -1954,27 +1788,14 @@ mod tests {
             "agenthub-grok-cutoff-{}.sqlite",
             uuid::Uuid::new_v4()
         ));
-        let open = || {
-            PanelDb::open_with_secret_box(
-                &path,
-                crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-            )
-            .unwrap()
-        };
+        let open = || open_db(&path);
         let db = open();
         let mut config = config();
         config.probe.notifications.notify_grokbot = true;
         let cutoff = (PanelDb::now() + 1) * 1000;
         let mut old = scan("old", 3, cutoff - 100);
         old.streams[0].provider = NativeProvider::GrokBot;
-        db.stage_native_notifications_from_config(
-            NativeProvider::GrokBot,
-            &old,
-            &|| Ok(config.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::GrokBot, &old, &config);
         {
             let conn = db.conn.lock().unwrap();
             conn.execute(
@@ -1991,17 +1812,7 @@ mod tests {
         let mut resumed = scan("old", 6, cutoff - 1);
         resumed.streams[0].provider = NativeProvider::GrokBot;
         std::sync::Arc::make_mut(&mut resumed.streams[0].events)[5].timestamp_ms = cutoff + 1;
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::GrokBot,
-                &resumed,
-                &|| Ok(config.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            1
-        );
+        assert_eq!(stage(&db, NativeProvider::GrokBot, &resumed, &config), 1);
         assert_eq!(
             db.pending_native_deliveries_with_retired(10, Some(NativeProvider::GrokBot))
                 .unwrap()
@@ -2012,14 +1823,7 @@ mod tests {
         );
         let mut empty = scan("later", 0, cutoff + 100);
         empty.streams[0].provider = NativeProvider::GrokBot;
-        db.stage_native_notifications_from_config(
-            NativeProvider::GrokBot,
-            &empty,
-            &|| Ok(config.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::GrokBot, &empty, &config);
         db.conn
             .lock()
             .unwrap()
@@ -2032,28 +1836,8 @@ mod tests {
         let db = open();
         let mut message = scan("later", 1, cutoff + 200);
         message.streams[0].provider = NativeProvider::GrokBot;
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::GrokBot,
-                &message,
-                &|| Ok(config.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::GrokBot,
-                &message,
-                &|| Ok(config.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
+        assert_eq!(stage(&db, NativeProvider::GrokBot, &message, &config), 1);
+        assert_eq!(stage(&db, NativeProvider::GrokBot, &message, &config), 0);
         assert_eq!(
             db.get_setting("grokbot_resume_cutoff_ms").unwrap(),
             Some(cutoff.to_string())
@@ -2062,6 +1846,29 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    pub(super) fn open_db(path: impl AsRef<std::path::Path>) -> PanelDb {
+        let key = crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap();
+        PanelDb::open_with_secret_box(path, key).unwrap()
+    }
+    pub(super) fn memory_db() -> PanelDb {
+        open_db(":memory:")
+    }
+    /// One full scan without Claude hooks.
+    pub(super) fn stage(
+        db: &PanelDb,
+        provider: NativeProvider,
+        scan: &NativeScan,
+        config: &Config,
+    ) -> usize {
+        db.stage_native_notifications_from_config(
+            provider,
+            scan,
+            &|| Ok(config.clone()),
+            false,
+            true,
+        )
+        .unwrap()
+    }
     fn config() -> Config {
         let mut c = Config::current_defaults().unwrap();
         c.probe.notifications.enabled = true;
@@ -2097,35 +1904,11 @@ mod tests {
     #[test]
     fn baseline_restart_partial_failure_and_duplicate_native_ids_use_durable_keys() {
         let p = std::env::temp_dir().join(format!("native-db-{}.sqlite", uuid::Uuid::new_v4()));
-        let db = PanelDb::open_with_secret_box(
-            &p,
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = open_db(&p);
         let c = config();
         let now = jiff::Timestamp::now().as_millisecond() + 1000;
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::Grok,
-                &scan("a", 1, now),
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::Grok,
-                &scan("a", 2, now),
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            1
-        );
+        assert_eq!(stage(&db, NativeProvider::Grok, &scan("a", 1, now), &c), 0);
+        assert_eq!(stage(&db, NativeProvider::Grok, &scan("a", 2, now), &c), 1);
         let d = db
             .pending_native_deliveries_with_retired(100, None)
             .unwrap()
@@ -2136,38 +1919,14 @@ mod tests {
         assert!(!db.claim_native_delivery(&d.event_key).unwrap());
         db.finish_native_delivery(&d, json!({"sent":true})).unwrap();
         drop(db);
-        let db = PanelDb::open_with_secret_box(
-            &p,
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::Grok,
-                &scan("a", 2, now),
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
+        let db = open_db(&p);
+        assert_eq!(stage(&db, NativeProvider::Grok, &scan("a", 2, now), &c), 0);
         assert!(db
             .pending_native_deliveries_with_retired(100, None)
             .unwrap()
             .0
             .is_empty());
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::Grok,
-                &scan("b", 1, now),
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            1
-        );
+        assert_eq!(stage(&db, NativeProvider::Grok, &scan("b", 1, now), &c), 1);
         let other = db
             .pending_native_deliveries_with_retired(100, None)
             .unwrap()
@@ -2197,11 +1956,7 @@ mod tests {
     }
     #[test]
     fn disabled_poll_preserves_database_until_statistics_change() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let mut c = config();
         c.probe.notifications.notify_grok = false;
         let mut empty = NativeScan {
@@ -2209,14 +1964,7 @@ mod tests {
             errors: 0,
             needs_followup: false,
         };
-        db.stage_native_notifications_from_config(
-            NativeProvider::Grok,
-            &empty,
-            &|| Ok(c.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Grok, &empty, &c);
         let changes = {
             let conn = db.conn.lock().unwrap();
             conn.execute("UPDATE native_probe_providers SET scanned_at=1", [])
@@ -2225,14 +1973,7 @@ mod tests {
                 .unwrap()
         };
         for _ in 0..3 {
-            db.stage_native_notifications_from_config(
-                NativeProvider::Grok,
-                &empty,
-                &|| Ok(c.clone()),
-                false,
-                true,
-            )
-            .unwrap();
+            stage(&db, NativeProvider::Grok, &empty, &c);
         }
         assert_eq!(
             db.conn
@@ -2243,14 +1984,7 @@ mod tests {
             changes
         );
         empty.errors = 1;
-        db.stage_native_notifications_from_config(
-            NativeProvider::Grok,
-            &empty,
-            &|| Ok(c.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Grok, &empty, &c);
         assert_eq!(
             db.conn
                 .lock()
@@ -2260,27 +1994,13 @@ mod tests {
             changes + 1
         );
         c.probe.notifications.notify_grok = true;
-        db.stage_native_notifications_from_config(
-            NativeProvider::Grok,
-            &empty,
-            &|| Ok(c.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Grok, &empty, &c);
         db.conn
             .lock()
             .unwrap()
             .execute("UPDATE native_probe_providers SET scanned_at=1", [])
             .unwrap();
-        db.stage_native_notifications_from_config(
-            NativeProvider::Grok,
-            &empty,
-            &|| Ok(c.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Grok, &empty, &c);
         let scanned: i64 = db
             .conn
             .lock()
@@ -2294,72 +2014,28 @@ mod tests {
 
     #[test]
     fn disabled_provider_and_reenabled_provider_never_replay_history() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let mut c = config();
         let now = jiff::Timestamp::now().as_millisecond() + 1000;
-        db.stage_native_notifications_from_config(
-            NativeProvider::Grok,
-            &scan("a", 1, now),
-            &|| Ok(c.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Grok, &scan("a", 1, now), &c);
         c.probe.notifications.notify_grok = false;
-        db.stage_native_notifications_from_config(
-            NativeProvider::Grok,
-            &scan("a", 2, now),
-            &|| Ok(c.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Grok, &scan("a", 2, now), &c);
         c.probe.notifications.notify_grok = true;
-        db.stage_native_notifications_from_config(
-            NativeProvider::Grok,
-            &scan("a", 3, now),
-            &|| Ok(c.clone()),
-            false,
-            true,
-        )
-        .unwrap();
+        stage(&db, NativeProvider::Grok, &scan("a", 3, now), &c);
         assert!(db
             .pending_native_deliveries_with_retired(100, None)
             .unwrap()
             .0
             .is_empty());
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::Grok,
-                &scan("a", 4, now),
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            1
-        );
+        assert_eq!(stage(&db, NativeProvider::Grok, &scan("a", 4, now), &c), 1);
         let old = scan("imported", 20, now - 86_400_000);
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                NativeProvider::Grok,
-                &old,
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
+        assert_eq!(stage(&db, NativeProvider::Grok, &old, &c), 0);
     }
 }
 
 #[cfg(test)]
 mod local_provider_tests {
+    use super::tests::{memory_db, stage};
     use super::*;
     use crate::native_probe::NativeStreamSnapshot;
     fn config() -> Config {
@@ -2412,49 +2088,18 @@ mod local_provider_tests {
     #[test]
     fn grokbot_live_cursor_exempt_markers_survive_retention_and_failed_reads() {
         for terminal in ["sent", "failed", "skipped", "unknown"] {
-            let db = PanelDb::open_with_secret_box(
-                ":memory:",
-                crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-            )
-            .unwrap();
+            let db = memory_db();
             let mut config = config();
             config.probe.notifications.notify_grokbot = true;
             let provider = NativeProvider::GrokBot;
-            db.stage_native_notifications_from_config(
-                provider,
-                &NativeScan::default(),
-                &|| Ok(config.clone()),
-                false,
-                true,
-            )
-            .unwrap();
+            stage(&db, provider, &NativeScan::default(), &config);
             let mut live = scan(provider, "reply_needed", "long-pending");
             live.streams[0].settled_count = 2;
-            assert_eq!(
-                db.stage_native_notifications_from_config(
-                    provider,
-                    &live,
-                    &|| Ok(config.clone()),
-                    false,
-                    true
-                )
-                .unwrap(),
-                1
-            );
+            assert_eq!(stage(&db, provider, &live, &config), 1);
             let old = PanelDb::now() - 8 * 86_400;
             db.conn.lock().unwrap().execute("UPDATE native_probe_deliveries SET status=?1,updated_at=?2,ciphertext=NULL,nonce=NULL", params![terminal,old]).unwrap();
             // Also represents the first scan after being stopped longer than retention.
-            assert_eq!(
-                db.stage_native_notifications_from_config(
-                    provider,
-                    &live,
-                    &|| Ok(config.clone()),
-                    false,
-                    true
-                )
-                .unwrap(),
-                0
-            );
+            assert_eq!(stage(&db, provider, &live, &config), 0);
             db.maintain_notification_history_if_due(7).unwrap();
             assert_eq!(
                 db.conn
@@ -2467,32 +2112,23 @@ mod local_provider_tests {
                 1
             );
             db.conn.lock().unwrap().execute_batch("CREATE TRIGGER no_frequent_marker_touch BEFORE UPDATE ON native_probe_deliveries BEGIN SELECT RAISE(ABORT,'marker touched within hour'); END;").unwrap();
-            db.stage_native_notifications_from_config(
-                provider,
-                &live,
-                &|| Ok(config.clone()),
-                false,
-                true,
-            )
-            .unwrap();
+            stage(&db, provider, &live, &config);
             db.conn.lock().unwrap().execute_batch("DROP TRIGGER no_frequent_marker_touch; DELETE FROM settings WHERE key='probe_event_retention_last_run';").unwrap();
             db.conn
                 .lock()
                 .unwrap()
                 .execute("UPDATE native_probe_deliveries SET updated_at=?1", [old])
                 .unwrap();
-            db.stage_native_notifications_from_config(
+            stage(
+                &db,
                 provider,
                 &NativeScan {
                     streams: vec![],
                     errors: 1,
                     needs_followup: false,
                 },
-                &|| Ok(config.clone()),
-                false,
-                true,
-            )
-            .unwrap();
+                &config,
+            );
             db.maintain_notification_history_if_due(7).unwrap();
             assert_eq!(
                 db.conn
@@ -2504,14 +2140,7 @@ mod local_provider_tests {
                     .unwrap(),
                 1
             );
-            db.stage_native_notifications_from_config(
-                provider,
-                &NativeScan::default(),
-                &|| Ok(config.clone()),
-                false,
-                true,
-            )
-            .unwrap();
+            stage(&db, provider, &NativeScan::default(), &config);
             db.conn
                 .lock()
                 .unwrap()
@@ -2542,102 +2171,21 @@ mod local_provider_tests {
             NativeProvider::Pi,
         ] {
             let mut c = config();
-            let db = PanelDb::open_with_secret_box(
-                ":memory:",
-                crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-            )
-            .unwrap();
+            let db = memory_db();
             let old = scan(provider, "reply_needed", "execution-1");
-            assert_eq!(
-                db.stage_native_notifications_from_config(
-                    provider,
-                    &old,
-                    &|| Ok(c.clone()),
-                    false,
-                    true
-                )
-                .unwrap(),
-                0
-            );
-            assert_eq!(
-                db.stage_native_notifications_from_config(
-                    provider,
-                    &old,
-                    &|| Ok(c.clone()),
-                    false,
-                    true
-                )
-                .unwrap(),
-                0
-            );
+            assert_eq!(stage(&db, provider, &old, &c), 0);
+            assert_eq!(stage(&db, provider, &old, &c), 0);
             let completed = scan(provider, "completion", "execution-1");
-            assert_eq!(
-                db.stage_native_notifications_from_config(
-                    provider,
-                    &completed,
-                    &|| Ok(c.clone()),
-                    false,
-                    true
-                )
-                .unwrap(),
-                1
-            );
-            assert_eq!(
-                db.stage_native_notifications_from_config(
-                    provider,
-                    &completed,
-                    &|| Ok(c.clone()),
-                    false,
-                    true
-                )
-                .unwrap(),
-                0
-            );
+            assert_eq!(stage(&db, provider, &completed, &c), 1);
+            assert_eq!(stage(&db, provider, &completed, &c), 0);
             c.probe.notifications.enabled = false;
-            db.stage_native_notifications_from_config(
-                provider,
-                &NativeScan::default(),
-                &|| Ok(c.clone()),
-                false,
-                true,
-            )
-            .unwrap();
+            stage(&db, provider, &NativeScan::default(), &c);
             c.probe.notifications.enabled = true;
             let new = scan(provider, "authorization", "request-2");
-            assert_eq!(
-                db.stage_native_notifications_from_config(
-                    provider,
-                    &new,
-                    &|| Ok(c.clone()),
-                    false,
-                    true
-                )
-                .unwrap(),
-                0
-            );
-            assert_eq!(
-                db.stage_native_notifications_from_config(
-                    provider,
-                    &new,
-                    &|| Ok(c.clone()),
-                    false,
-                    true
-                )
-                .unwrap(),
-                0
-            );
+            assert_eq!(stage(&db, provider, &new, &c), 0);
+            assert_eq!(stage(&db, provider, &new, &c), 0);
             let later = scan(provider, "authorization", "request-3");
-            assert_eq!(
-                db.stage_native_notifications_from_config(
-                    provider,
-                    &later,
-                    &|| Ok(c.clone()),
-                    false,
-                    true
-                )
-                .unwrap(),
-                1
-            );
+            assert_eq!(stage(&db, provider, &later, &c), 1);
         }
     }
     #[test]
@@ -2648,48 +2196,17 @@ mod local_provider_tests {
             NativeProvider::Pi,
         ] {
             let mut c = config();
-            let db = PanelDb::open_with_secret_box(
-                ":memory:",
-                crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-            )
-            .unwrap();
-            db.stage_native_notifications_from_config(
-                provider,
-                &NativeScan::default(),
-                &|| Ok(c.clone()),
-                false,
-                true,
-            )
-            .unwrap();
+            let db = memory_db();
+            stage(&db, provider, &NativeScan::default(), &c);
             c.probe.notifications.notify_antigravity_reply_needed = false;
             c.probe.notifications.notify_dsh_reply_needed = false;
             c.probe.notifications.notify_pi_reply_needed = false;
             let waiting = scan(provider, "reply_needed", "request");
-            assert_eq!(
-                db.stage_native_notifications_from_config(
-                    provider,
-                    &waiting,
-                    &|| Ok(c.clone()),
-                    false,
-                    true
-                )
-                .unwrap(),
-                0
-            );
+            assert_eq!(stage(&db, provider, &waiting, &c), 0);
             c.probe.notifications.notify_antigravity_reply_needed = true;
             c.probe.notifications.notify_dsh_reply_needed = true;
             c.probe.notifications.notify_pi_reply_needed = true;
-            assert_eq!(
-                db.stage_native_notifications_from_config(
-                    provider,
-                    &waiting,
-                    &|| Ok(c.clone()),
-                    false,
-                    true
-                )
-                .unwrap(),
-                0
-            );
+            assert_eq!(stage(&db, provider, &waiting, &c), 0);
         }
     }
 
@@ -2697,58 +2214,14 @@ mod local_provider_tests {
     fn new_interaction_on_a_baselined_step_keeps_its_original_creation_time() {
         let provider = NativeProvider::Antigravity;
         let c = config();
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let mut waiting = scan(provider, "reply_needed", "old-request");
         std::sync::Arc::make_mut(&mut waiting.streams[0].events)[0].timestamp_ms = 1;
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                provider,
-                &waiting,
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                provider,
-                &waiting,
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
+        assert_eq!(stage(&db, provider, &waiting, &c), 0);
+        assert_eq!(stage(&db, provider, &waiting, &c), 0);
         std::sync::Arc::make_mut(&mut waiting.streams[0].events)[0].turn_id = "new-request".into();
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                provider,
-                &waiting,
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                provider,
-                &waiting,
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
+        assert_eq!(stage(&db, provider, &waiting, &c), 1);
+        assert_eq!(stage(&db, provider, &waiting, &c), 0);
     }
 
     #[test]
@@ -2756,11 +2229,7 @@ mod local_provider_tests {
     ) {
         let provider = NativeProvider::Antigravity;
         let c = config();
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
 
         // Baseline stream at record_count = 5, settled_count = 5 -> cursor = 5
         let baseline_scan = NativeScan {
@@ -2777,17 +2246,7 @@ mod local_provider_tests {
             }],
             needs_followup: false,
         };
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                provider,
-                &baseline_scan,
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
+        assert_eq!(stage(&db, provider, &baseline_scan, &c), 0);
         assert_eq!(
             db.native_probe_stream_cursor(provider, "cursor-boundary")
                 .unwrap(),
@@ -2808,17 +2267,7 @@ mod local_provider_tests {
             background: false,
         }]
         .into();
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                provider,
-                &at_cursor,
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
+        assert_eq!(stage(&db, provider, &at_cursor, &c), 0);
 
         // 2. Post-activation event strictly before cursor (position == 4 < 5) -> skipped (0)
         std::sync::Arc::make_mut(&mut at_cursor.streams[0].events)[0].position = 4;
@@ -2826,17 +2275,7 @@ mod local_provider_tests {
             "exec-before-cursor".into();
         std::sync::Arc::make_mut(&mut at_cursor.streams[0].events)[0].timestamp_ms =
             post_activation_ms;
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                provider,
-                &at_cursor,
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
+        assert_eq!(stage(&db, provider, &at_cursor, &c), 0);
 
         // 3. Post-activation event exactly at cursor (position == 5, timestamp_ms >= activated_ms)
         // queues 1 on first scan and 0 on repeat scan.
@@ -2845,39 +2284,15 @@ mod local_provider_tests {
             "exec-at-cursor".into();
         std::sync::Arc::make_mut(&mut at_cursor.streams[0].events)[0].timestamp_ms =
             post_activation_ms;
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                provider,
-                &at_cursor,
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            db.stage_native_notifications_from_config(
-                provider,
-                &at_cursor,
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
-            0
-        );
+        assert_eq!(stage(&db, provider, &at_cursor, &c), 1);
+        assert_eq!(stage(&db, provider, &at_cursor, &c), 0);
     }
 
     #[test]
     fn antigravity_cli_upgrade_cutoff_skips_pre_upgrade_cli_history_and_delivers_post_upgrade() {
         let provider = NativeProvider::Antigravity;
         let c = config();
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let now_sec = PanelDb::now();
         let activated_ms = (now_sec - 86_400) * 1000;
         let pre_upgrade_cli_ms = (now_sec - 3_600) * 1000;
@@ -2923,14 +2338,7 @@ mod local_provider_tests {
             needs_followup: false,
         };
         assert_eq!(
-            db.stage_native_notifications_from_config(
-                provider,
-                &first_scan,
-                &|| Ok(c.clone()),
-                false,
-                true
-            )
-            .unwrap(),
+            stage(&db, provider, &first_scan, &c),
             1,
             "pre-upgrade CLI session must be skipped while post-upgrade CLI session queues once"
         );
@@ -2944,11 +2352,7 @@ mod local_provider_tests {
 
     #[test]
     fn corrupt_native_deliveries_skip_past_bad_rows_preserve_key_error_and_isolate_providers() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let db = memory_db();
         let make_delivery = |provider: NativeProvider, key: &str, id: &str| NativeDelivery {
             event_key: key.to_owned(),
             provider,

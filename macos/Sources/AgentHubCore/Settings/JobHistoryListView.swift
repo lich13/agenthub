@@ -8,9 +8,9 @@ struct JobHistorySectionView: View {
 
     @State private var internalExpanded: Bool = false
     @State private var jobs: [JobRecord] = []
+    @State private var loaded = false
     @State private var errorMessage: String?
     @State private var expandedJobIds: Set<String> = []
-    @State private var lastMachineScope: String = ""
 
     init(
         store: RuntimeConnectionStore,
@@ -30,20 +30,20 @@ struct JobHistorySectionView: View {
         expandedBinding.wrappedValue
     }
 
+    private var summary: StatusSummaryView.Content {
+        guard let latest = jobs.first else { return .init() }
+        let badge = JobRecordRowView.statusBadge(latest.status)
+        let needsAttention = latest.status == "running" || latest.status == "failed"
+        return .init(chip: needsAttention ? badge.label : nil, tone: badge.tone, details: ["\(jobs.count) 条"])
+    }
+
     var body: some View {
         CollapsiblePanelCard(
             title: title,
             icon: .terminalSquare,
             isExpanded: expandedBinding,
             summaryBadges: {
-                if !jobs.isEmpty {
-                    StatusChip("\(jobs.count)", tone: .neutral)
-                }
-                if let latest = jobs.first, latest.status == "running" {
-                    StatusChip("运行中", tone: .warning)
-                } else if let latest = jobs.first, latest.status == "failed" {
-                    StatusChip("失败", tone: .danger)
-                }
+                StatusSummaryView(summary)
             }
         ) {
             if let errorMessage, !errorMessage.isEmpty {
@@ -52,9 +52,11 @@ struct JobHistorySectionView: View {
                     .foregroundStyle(palette.errFg.color)
             }
             if jobs.isEmpty {
-                Text("暂无作业记录")
-                    .font(DesignFonts.body(12))
-                    .foregroundStyle(palette.textMuted.color)
+                if errorMessage == nil {
+                    Text(loaded ? "暂无作业记录" : "正在读取…")
+                        .font(DesignFonts.body(12))
+                        .foregroundStyle(palette.textMuted.color)
+                }
             } else {
                 VStack(spacing: 8) {
                     ForEach(jobs) { job in
@@ -74,18 +76,7 @@ struct JobHistorySectionView: View {
                 }
             }
         }
-        .task(id: store.machineScope) {
-            if lastMachineScope != store.machineScope {
-                lastMachineScope = store.machineScope
-                jobs = []
-                errorMessage = nil
-                expandedJobIds = []
-                if externalExpanded == nil {
-                    internalExpanded = false
-                }
-            }
-        }
-        .task(id: "\(store.machineScope):\(isExpanded)") {
+        .task(id: isExpanded) {
             guard isExpanded else { return }
             await refreshJobs()
             while !Task.isCancelled && isExpanded {
@@ -108,6 +99,7 @@ struct JobHistorySectionView: View {
             )
             guard store.revision == rev else { return }
             jobs = rows
+            loaded = true
             errorMessage = nil
         } catch {
             guard store.revision == rev else { return }
@@ -133,13 +125,17 @@ struct JobRecordRowView: View {
         self.onToggle = onToggle
     }
 
-    var body: some View {
-        let tone: StatusChipTone = switch job.status {
-        case "succeeded": .success
-        case "failed": .danger
-        case "running": .warning
-        default: .neutral
+    static func statusBadge(_ status: String) -> (label: String, tone: StatusChipTone) {
+        switch status {
+        case "running": ("运行中", .warning)
+        case "succeeded": ("成功", .success)
+        case "failed": ("失败", .danger)
+        default: ("状态未知", .neutral)
         }
+    }
+
+    var body: some View {
+        let badge = Self.statusBadge(job.status)
         VStack(alignment: .leading, spacing: 8) {
             Button(action: onToggle) {
                 HStack(spacing: 8) {
@@ -150,7 +146,7 @@ struct JobRecordRowView: View {
                         .foregroundStyle(palette.textPrimary.color)
                         .lineLimit(1)
                     Spacer(minLength: 8)
-                    StatusChip(job.status, tone: tone)
+                    StatusChip(badge.label, tone: badge.tone)
                 }
                 .frame(minHeight: 28)
                 .contentShape(Rectangle())
@@ -177,14 +173,14 @@ struct JobRecordRowView: View {
                         .padding(10)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .task(id: "\(store.machineScope):\(job.id):\(job.status):\(store.isWindowVisible)") { await fetchOutput() }
-                .background(RoundedRectangle(cornerRadius: 8).fill(palette.codeBg.color))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
+                .task(id: "\(job.id):\(job.status):\(store.isWindowVisible)") { await fetchOutput() }
+                .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.codeBg.color))
+                .overlay(RoundedRectangle(cornerRadius: CornerRadius.control).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
             }
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.elevated.color))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderStrong.color, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.elevated.color))
+        .overlay(RoundedRectangle(cornerRadius: CornerRadius.control).strokeBorder(palette.borderStrong.color, lineWidth: 1))
     }
 
     private func fetchOutput() async {

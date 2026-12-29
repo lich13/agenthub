@@ -114,7 +114,7 @@ public final class AgentHubAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        installMainMenu()
+        NSApp.mainMenu = makeMainMenu()
         CiNotificationCenterBridge.shared.installIfAvailable()
 
         do {
@@ -160,12 +160,22 @@ public final class AgentHubAppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Native Menu Bar (Edit -> Select All & Find routing without stealing text input)
 
-    private func installMainMenu() {
+    func makeMainMenu() -> NSMenu {
         let mainMenu = NSMenu()
 
         // App Menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
+        appMenu.addItem(
+            withTitle: "关于 AgentHub",
+            action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+            keyEquivalent: ""
+        )
+        appMenu.addItem(NSMenuItem.separator())
+        let settingsItem = NSMenuItem(title: "设置…", action: #selector(handleMenuSettings(_:)), keyEquivalent: ",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "隐藏 AgentHub", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "退出 AgentHub", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -195,12 +205,13 @@ public final class AgentHubAppDelegate: NSObject, NSApplicationDelegate {
         // Window Menu
         let winMenuItem = NSMenuItem()
         let winMenu = NSMenu(title: "窗口")
+        winMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         winMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         winMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         winMenuItem.submenu = winMenu
         mainMenu.addItem(winMenuItem)
 
-        NSApp.mainMenu = mainMenu
+        return mainMenu
     }
 
     enum SelectAllRouteOutcome: Equatable, Sendable {
@@ -261,6 +272,12 @@ public final class AgentHubAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleMenuSelectAll(_ sender: Any?) {
         Self.routeMenuSelectAll(in: NSApp.keyWindow ?? windowManager?.window, store: store, sender: sender)
+    }
+
+    @objc private func handleMenuSettings(_ sender: Any?) {
+        guard NSApp.modalWindow == nil, windowManager?.window.attachedSheet == nil else { return }
+        store?.activeWorkspace = .ops
+        windowManager?.revealWithoutResize()
     }
 
     @objc private func handleMenuFind(_ sender: Any?) {

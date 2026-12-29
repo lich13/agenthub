@@ -125,7 +125,7 @@ pub fn scan_codex_turn_errors(
     let establish_baseline = match previous {
         None => true,
         Some(cursor) if cursor.database_identity != database_identity => true,
-        Some(cursor) => !cursor_tuple_exists(&conn, cursor)?,
+        Some(cursor) => !continues_from_cursor(&conn, cursor)?,
     };
     if establish_baseline {
         let (ts, ts_nanos, id) = latest_cursor_tuple(&conn)?.unwrap_or((0, 0, 0));
@@ -330,16 +330,27 @@ fn latest_cursor_tuple(conn: &Connection) -> Result<Option<(i64, i64, i64)>> {
     .map_err(Into::into)
 }
 
-fn cursor_tuple_exists(conn: &Connection, cursor: &ProbeErrorCursor) -> Result<bool> {
+/// Whether the rows after `cursor` are the continuation of what it has seen.
+///
+/// Codex trims old rows, so a missing cursor row alone does not mean another
+/// database. Row ids are never reused, which leaves two ways to tell a rebuilt
+/// database that kept the path and inode: it has no id past the cursor, or
+/// rows at or below the cursor id that are younger than the cursor.
+fn continues_from_cursor(conn: &Connection, cursor: &ProbeErrorCursor) -> Result<bool> {
+    // Codex processes flush their buffered rows independently, so neighbouring
+    // ids can be a few seconds out of order.
+    const FLUSH_SKEW_SECONDS: i64 = 60;
     if (cursor.ts, cursor.ts_nanos, cursor.id) == (0, 0, 0) {
         return Ok(true);
     }
+    // The unary plus keeps the last lookup on the time index, which only
+    // covers rows written since the cursor.
     conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM logs WHERE ts = ?1 AND ts_nanos = ?2 AND id = ?3
-        )",
-        params![cursor.ts, cursor.ts_nanos, cursor.id],
-        |row| row.get::<_, bool>(0),
+        "SELECT EXISTS(SELECT 1 FROM logs WHERE ts=?1 AND ts_nanos=?2 AND id=?3)
+             OR (EXISTS(SELECT 1 FROM logs WHERE id>?3)
+                 AND NOT EXISTS(SELECT 1 FROM logs WHERE ts>?1+?4 AND +id<=?3))",
+        params![cursor.ts, cursor.ts_nanos, cursor.id, FLUSH_SKEW_SECONDS],
+        |row| row.get(0),
     )
     .map_err(Into::into)
 }

@@ -1,6 +1,17 @@
 import AppKit
 import SwiftUI
 
+private extension View {
+    /// Pointer feedback for the button styles below; the fade is skipped when motion is reduced.
+    func trackingHover(_ hovered: Binding<Bool>) -> some View {
+        onHover { hovered.wrappedValue = $0 }
+            .animation(
+                AccessibilityMotionObserver.shared.reduceMotion ? nil : .easeOut(duration: 0.12),
+                value: hovered.wrappedValue
+            )
+    }
+}
+
 // MARK: - Full-Rectangle Hit-Target Button Styles (Never bare .plain)
 
 struct PrimaryButtonStyle: ButtonStyle {
@@ -13,6 +24,7 @@ struct PrimaryButtonStyle: ButtonStyle {
     private struct InnerBody: View {
         @Environment(\.agentHubPalette) private var palette
         @Environment(\.isEnabled) private var isEnabled
+        @State private var hovered = false
         let configuration: Configuration
 
         var body: some View {
@@ -22,10 +34,12 @@ struct PrimaryButtonStyle: ButtonStyle {
                 .padding(.horizontal, 12)
                 .frame(minHeight: LayoutMetrics.formControlHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill((configuration.isPressed ? palette.buttonHover : palette.buttonBg).color)
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
+                        .fill((configuration.isPressed || (hovered && isEnabled) ? palette.buttonHover : palette.buttonBg).color)
+                        .opacity(configuration.isPressed ? 0.85 : 1.0)
                 )
                 .contentShape(Rectangle())
+                .trackingHover($hovered)
                 .opacity(isEnabled ? 1.0 : 0.45)
         }
     }
@@ -41,6 +55,7 @@ struct SecondaryButtonStyle: ButtonStyle {
     private struct InnerBody: View {
         @Environment(\.agentHubPalette) private var palette
         @Environment(\.isEnabled) private var isEnabled
+        @State private var hovered = false
         let configuration: Configuration
 
         var body: some View {
@@ -50,14 +65,15 @@ struct SecondaryButtonStyle: ButtonStyle {
                 .padding(.horizontal, 12)
                 .frame(minHeight: LayoutMetrics.formControlHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill((configuration.isPressed ? palette.hover : palette.elevated).color)
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
+                        .fill((configuration.isPressed ? palette.selected : hovered && isEnabled ? palette.hover : palette.elevated).color)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                         .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                 )
                 .contentShape(Rectangle())
+                .trackingHover($hovered)
                 .opacity(isEnabled ? 1.0 : 0.45)
         }
     }
@@ -77,6 +93,7 @@ struct DangerButtonStyle: ButtonStyle {
     private struct InnerBody: View {
         @Environment(\.agentHubPalette) private var palette
         @Environment(\.isEnabled) private var isEnabled
+        @State private var hovered = false
         let configuration: Configuration
         let soft: Bool
 
@@ -90,14 +107,19 @@ struct DangerButtonStyle: ButtonStyle {
                 .padding(.horizontal, 12)
                 .frame(minHeight: LayoutMetrics.formControlHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(bg.color.opacity(configuration.isPressed ? 0.85 : 1.0))
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
+                        .fill(bg.color)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
+                                .fill(fg.color.opacity(configuration.isPressed ? 0.16 : hovered && isEnabled ? 0.08 : 0))
+                        }
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                         .strokeBorder(border.color, lineWidth: 1)
                 )
                 .contentShape(Rectangle())
+                .trackingHover($hovered)
                 .opacity(isEnabled ? 1.0 : 0.45)
         }
     }
@@ -117,18 +139,21 @@ struct IconButtonStyle: ButtonStyle {
     private struct InnerBody: View {
         @Environment(\.agentHubPalette) private var palette
         @Environment(\.isEnabled) private var isEnabled
+        @State private var hovered = false
         let configuration: Configuration
         let dimension: CGFloat
 
         var body: some View {
+            let highlighted = configuration.isPressed || (hovered && isEnabled)
             configuration.label
-                .foregroundStyle((configuration.isPressed ? palette.textPrimary : palette.textMuted).color)
+                .foregroundStyle((highlighted ? palette.textPrimary : palette.textMuted).color)
                 .frame(width: dimension, height: dimension)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(configuration.isPressed ? palette.hover.color : Color.clear)
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
+                        .fill(configuration.isPressed ? palette.selected.color : highlighted ? palette.hover.color : Color.clear)
                 )
                 .contentShape(Rectangle())
+                .trackingHover($hovered)
                 .opacity(isEnabled ? 1.0 : 0.45)
         }
     }
@@ -139,7 +164,7 @@ struct FullWidthRowButtonStyle: ButtonStyle {
     var multiSelected: Bool
     var cornerRadius: CGFloat
 
-    init(selected: Bool = false, multiSelected: Bool = false, cornerRadius: CGFloat = 8) {
+    init(selected: Bool = false, multiSelected: Bool = false, cornerRadius: CGFloat = CornerRadius.control) {
         self.selected = selected
         self.multiSelected = multiSelected
         self.cornerRadius = cornerRadius
@@ -157,6 +182,7 @@ struct FullWidthRowButtonStyle: ButtonStyle {
     private struct InnerBody: View {
         @Environment(\.agentHubPalette) private var palette
         @Environment(\.isEnabled) private var isEnabled
+        @State private var hovered = false
         let configuration: Configuration
         let selected: Bool
         let multiSelected: Bool
@@ -167,7 +193,7 @@ struct FullWidthRowButtonStyle: ButtonStyle {
                 palette.accentSoft.color
             } else if selected {
                 palette.selected.color
-            } else if configuration.isPressed {
+            } else if configuration.isPressed || (hovered && isEnabled) {
                 palette.hover.color
             } else {
                 Color.clear
@@ -192,6 +218,7 @@ struct FullWidthRowButtonStyle: ButtonStyle {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .contentShape(Rectangle())
+                .trackingHover($hovered)
                 .opacity(isEnabled ? 1.0 : 0.45)
         }
     }
@@ -293,48 +320,66 @@ struct StatusChip: View {
     }
 }
 
-struct MetricCard: View {
-    @Environment(\.agentHubPalette) private var palette
-    let label: String
-    let value: String
-    var tone: StatusChipTone?
+/// Panel and row summaries carry at most one status chip; everything else is quiet text.
+struct StatusSummaryView: View {
+    struct Content: Equatable {
+        var chip: String?
+        var tone: StatusChipTone = .neutral
+        var details: [String] = []
 
-    init(label: String, value: String, tone: StatusChipTone? = nil) {
-        self.label = label
-        self.value = value
-        self.tone = tone
+        /// `counts` runs from most to least severe: the first non-zero entry becomes the chip and zeros disappear.
+        static func counts(_ counts: [(label: String, count: Int, tone: StatusChipTone)]) -> Content {
+            let present = counts.filter { $0.count > 0 }
+            guard let first = present.first else { return Content() }
+            return Content(
+                chip: "\(first.label) \(first.count)",
+                tone: first.tone,
+                details: present.dropFirst().map { "\($0.label) \($0.count)" }
+            )
+        }
     }
 
+    @Environment(\.agentHubPalette) private var palette
+    let content: Content
+
+    init(_ content: Content) { self.content = content }
+
     var body: some View {
-        let valueColor: RGBAColor = switch tone {
-        case .success: palette.okFg
-        case .warning: palette.warnFg
-        case .danger: palette.errFg
-        case .info: palette.accent
-        default: palette.textPrimary
+        if let chip = content.chip {
+            StatusChip(chip, tone: content.tone)
         }
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
+        if !content.details.isEmpty {
+            Text(content.details.joined(separator: " · "))
                 .font(DesignFonts.body(12))
                 .foregroundStyle(palette.textMuted.color)
                 .lineLimit(1)
-            Text(value)
-                .font(DesignFonts.body(14, weight: .semibold))
-                .foregroundStyle(valueColor.color)
-                .lineLimit(2)
-                .minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .truncationMode(.middle)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(palette.elevated.color)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(palette.borderStrong.color, lineWidth: 1)
-        )
+    }
+}
+
+/// Title of a full-width page, as tall as the header controls beside it.
+struct ConsolePageTitle: View {
+    @Environment(\.agentHubPalette) private var palette
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(DesignFonts.body(22, weight: .semibold))
+            .foregroundStyle(palette.textPrimary.color)
+            .frame(minHeight: 32)
+    }
+}
+
+extension View {
+    /// Centered column shared by the full-width pages, so their titles start at the same height.
+    func consolePageColumn(isNarrow: Bool) -> some View {
+        frame(maxWidth: LayoutMetrics.consolePageMaxWidth, alignment: .leading)
+            .padding(.vertical, isNarrow ? 16 : 20)
+            .padding(.horizontal, isNarrow ? 14 : 32)
+            .frame(maxWidth: .infinity)
     }
 }
 
@@ -375,7 +420,7 @@ struct PanelCard<HeaderAction: View, Content: View>: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: CornerRadius.panel, style: .continuous)
                 .fill(palette.surface.color)
                 .shadow(
                     color: palette.shadow1.color.color,
@@ -385,7 +430,7 @@ struct PanelCard<HeaderAction: View, Content: View>: View {
                 )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: CornerRadius.panel, style: .continuous)
                 .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
         )
     }
@@ -463,7 +508,7 @@ struct CollapsiblePanelCard<SummaryBadges: View, HeaderTrailing: View, Content: 
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: CornerRadius.panel, style: .continuous)
                 .fill(palette.surface.color)
                 .shadow(
                     color: palette.shadow1.color.color,
@@ -473,7 +518,7 @@ struct CollapsiblePanelCard<SummaryBadges: View, HeaderTrailing: View, Content: 
                 )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: CornerRadius.panel, style: .continuous)
                 .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
         )
     }
@@ -528,6 +573,81 @@ struct RunningIndicator: View {
         withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
             angle = 360
         }
+    }
+}
+
+// MARK: - Action Feedback, Loading & Empty Placeholders
+
+/// One-shot result of a user action. The identity restarts the timer when the same text repeats.
+struct FeedbackNotice: Equatable, Sendable {
+    let id = UUID()
+    let text: String
+    let isError: Bool
+
+    static func success(_ text: String) -> Self { Self(text: text, isError: false) }
+    static func failure(_ text: String) -> Self { Self(text: text, isError: true) }
+
+    var visibleNanoseconds: UInt64 { isError ? 6_000_000_000 : 2_000_000_000 }
+}
+
+struct FeedbackNoticeText: View {
+    @Environment(\.agentHubPalette) private var palette
+    @Binding var notice: FeedbackNotice?
+    var fontSize: CGFloat = 12
+
+    var body: some View {
+        if let current = notice {
+            Text(current.text)
+                .font(DesignFonts.body(fontSize))
+                .foregroundStyle((current.isError ? palette.errFg : palette.okFg).color)
+                .lineLimit(2)
+                .task(id: current.id) {
+                    try? await Task.sleep(nanoseconds: current.visibleNanoseconds)
+                    if !Task.isCancelled, notice?.id == current.id { notice = nil }
+                }
+        }
+    }
+}
+
+/// Appears only when loading outlasts a glance, so quick reads do not flash a spinner.
+struct DelayedLoadingIndicator: View {
+    @Environment(\.agentHubPalette) private var palette
+    @State private var visible = false
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            RunningIndicator(size: 13)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(DesignFonts.body(12))
+                .foregroundStyle(palette.textMuted.color)
+        }
+        .opacity(visible ? 1 : 0)
+        .task {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if !Task.isCancelled { visible = true }
+        }
+    }
+}
+
+struct StagePlaceholderView<Icon: View>: View {
+    @Environment(\.agentHubPalette) private var palette
+    let title: String
+    @ViewBuilder let icon: () -> Icon
+
+    var body: some View {
+        VStack(spacing: 10) {
+            icon()
+                .foregroundStyle(palette.textMuted.color)
+            Text(title)
+                .font(DesignFonts.body(14, weight: .semibold))
+                .foregroundStyle(palette.textPrimary.color)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.background.color)
     }
 }
 
@@ -706,7 +826,7 @@ struct ModalEscapeAndFocusMonitorView: NSViewRepresentable {
     }
 }
 
-// MARK: - Natural Width Wrapping Action Button Row (DESIGN.md:154)
+// MARK: - Natural Width Wrapping Action Button Row
 
 @available(macOS 13.0, *)
 private struct NaturalWrappingRowLayout: Layout {
@@ -850,7 +970,7 @@ struct ConfirmDialogOverlay<Content: View>: View {
             .padding(24)
             .frame(maxWidth: 520, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                     .fill(palette.elevated.color)
                     .shadow(
                         color: palette.shadow2.color.color,
@@ -860,7 +980,7 @@ struct ConfirmDialogOverlay<Content: View>: View {
                     )
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                     .strokeBorder(palette.borderStrong.color, lineWidth: 1)
             )
             .padding(.horizontal, 16)
@@ -888,7 +1008,7 @@ struct UnevenTopAccentBar: View {
     var height: CGFloat
     var cornerRadius: CGFloat
 
-    init(color: Color, height: CGFloat = 2.5, cornerRadius: CGFloat = 12) {
+    init(color: Color, height: CGFloat = 2.5, cornerRadius: CGFloat = CornerRadius.panel) {
         self.color = color
         self.height = height
         self.cornerRadius = cornerRadius
@@ -906,49 +1026,98 @@ struct UnevenTopAccentBar: View {
     }
 }
 
-// MARK: - Custom-Styled Button Popping Up Native NSMenu Without NSPopUpButton '⌄' Chevron Hijack
+// MARK: - Native Menus
 
-struct NativeMenuEntry: Identifiable {
+struct SessionMenuAction: Identifiable {
     let id: String
-    let title: String
-    var disabled: Bool
-    var isSeparator: Bool
-    var isSelected: Bool = false
-    var action: () -> Void
+    let label: String
+    let icon: LucideIconName?
+    let danger: Bool
+    let disabled: Bool
+    let selected: Bool
+    /// Starts a new separator-delimited section; destructive entries always get their own.
+    let startsSection: Bool
+    /// Why the entry is disabled, or detail its label leaves out. Shown as the item's tooltip.
+    let reason: String?
+    let run: () -> Void
 
-    init(id: String, title: String, disabled: Bool = false, selected: Bool = false, action: @escaping () -> Void) {
+    init(
+        id: String,
+        label: String,
+        icon: LucideIconName? = nil,
+        danger: Bool = false,
+        disabled: Bool = false,
+        selected: Bool = false,
+        startsSection: Bool = false,
+        reason: String? = nil,
+        run: @escaping () -> Void
+    ) {
         self.id = id
-        self.title = title
+        self.label = label
+        self.icon = icon
+        self.danger = danger
         self.disabled = disabled
-        self.isSelected = selected
-        self.isSeparator = false
-        self.action = action
-    }
-
-    static func separator(_ id: String = UUID().uuidString) -> NativeMenuEntry {
-        NativeMenuEntry(id: id, title: "", disabled: true, isSeparator: true, action: {})
-    }
-
-    private init(id: String, title: String, disabled: Bool, isSeparator: Bool, action: @escaping () -> Void) {
-        self.id = id
-        self.title = title
-        self.disabled = disabled
-        self.isSeparator = isSeparator
-        self.action = action
+        self.selected = selected
+        self.startsSection = startsSection
+        self.reason = reason
+        self.run = run
     }
 }
 
 @MainActor
-private final class MenuTargetRelay: NSObject {
-    let entries: [NativeMenuEntry]
-
-    init(entries: [NativeMenuEntry]) {
-        self.entries = entries
+enum NativeMenu {
+    static func build(_ actions: [SessionMenuAction]) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for (index, action) in actions.enumerated() {
+            if index > 0, action.startsSection || action.danger != actions[index - 1].danger {
+                menu.addItem(.separator())
+            }
+            menu.addItem(NativeMenuItem(action))
+        }
+        return menu
     }
 
-    @objc func invokeEntry(_ sender: NSMenuItem) {
-        guard entries.indices.contains(sender.tag) else { return }
-        entries[sender.tag].action()
+    /// Runs the menu to completion; AppKit keeps it on screen and leaves the first responder alone.
+    static func popUp(_ actions: [SessionMenuAction], below anchor: NSView, alignRight: Bool = false) {
+        guard !actions.isEmpty, anchor.window != nil else { return }
+        let menu = build(actions)
+        let y: CGFloat = anchor.isFlipped ? anchor.bounds.maxY + 4 : -4
+        let x: CGFloat = alignRight ? anchor.bounds.maxX - menu.size.width : 0
+        menu.popUp(positioning: nil, at: NSPoint(x: x, y: y), in: anchor)
+    }
+}
+
+@MainActor
+private final class NativeMenuItem: NSMenuItem {
+    private let run: () -> Void
+
+    init(_ action: SessionMenuAction) {
+        run = action.run
+        super.init(title: action.label, action: #selector(invoke), keyEquivalent: "")
+        target = self
+        identifier = NSUserInterfaceItemIdentifier(action.id)
+        isEnabled = !action.disabled
+        state = action.selected ? .on : .off
+        toolTip = action.reason
+        if let icon = action.icon {
+            image = Self.image(for: icon, danger: action.danger && !action.disabled)
+        }
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func invoke() { run() }
+
+    /// Template images follow the menu's own colors, highlight included; only an enabled destructive entry is tinted.
+    private static func image(for icon: LucideIconName, danger: Bool) -> NSImage? {
+        let image = LucideVectorCatalog.nsImage(for: icon, size: 15, color: danger ? .systemRed : .black)
+        guard !danger, let template = image.copy() as? NSImage else { return image }
+        template.isTemplate = true
+        return template
     }
 }
 
@@ -992,65 +1161,29 @@ struct MenuAnchorProbeNSView: NSViewRepresentable {
     }
 }
 
+/// Button that opens a native menu below its label. `NSPopUpButton` would add its own chevron and bezel.
 struct AnchoredMenuButton<Label: View>: View {
-    let entries: [NativeMenuEntry]
-    var alignRight: Bool
-    var accessibilityLabel: String?
+    var alignRight: Bool = false
+    let accessibilityLabel: String
+    let actions: () -> [SessionMenuAction]
     @ViewBuilder let label: () -> Label
 
     @State private var anchorView: NSView?
-    @State private var activeRelay: MenuTargetRelay?
-
-    init(
-        entries: [NativeMenuEntry],
-        alignRight: Bool = false,
-        accessibilityLabel: String? = nil,
-        @ViewBuilder label: @escaping () -> Label
-    ) {
-        self.entries = entries
-        self.alignRight = alignRight
-        self.accessibilityLabel = accessibilityLabel
-        self.label = label
-    }
 
     var body: some View {
         Button {
-            popMenu()
+            guard let anchorView else { return }
+            NativeMenu.popUp(
+                actions(),
+                below: MenuAnchorProbeNSView.resolveAnchorView(anchorView),
+                alignRight: alignRight
+            )
         } label: {
             label()
                 .background(MenuAnchorProbeNSView(capturedView: $anchorView))
         }
         .buttonStyle(PlainHitButtonStyle())
-        .accessibilityLabel(accessibilityLabel ?? "菜单")
-    }
-
-    @MainActor
-    private func popMenu() {
-        guard !entries.isEmpty else { return }
-        let relay = MenuTargetRelay(entries: entries)
-        activeRelay = relay
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        for (idx, item) in entries.enumerated() {
-            if item.isSeparator {
-                menu.addItem(.separator())
-                continue
-            }
-            let mi = NSMenuItem(title: item.title, action: #selector(MenuTargetRelay.invokeEntry(_:)), keyEquivalent: "")
-            mi.target = relay
-            mi.tag = idx
-            mi.state = item.isSelected ? .on : .off
-            mi.isEnabled = !item.disabled
-            menu.addItem(mi)
-        }
-        if let rawAnchor = anchorView, rawAnchor.window != nil {
-            let resolved = MenuAnchorProbeNSView.resolveAnchorView(rawAnchor)
-            let y: CGFloat = resolved.isFlipped ? resolved.bounds.maxY + 4 : -4
-            let x: CGFloat = alignRight ? (resolved.bounds.maxX - menu.size.width) : 0
-            menu.popUp(positioning: nil, at: NSPoint(x: x, y: y), in: resolved)
-        } else {
-            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
-        }
+        .accessibilityLabel(accessibilityLabel)
     }
 }
 

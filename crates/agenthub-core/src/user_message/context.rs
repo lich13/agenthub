@@ -297,18 +297,7 @@ pub(super) fn literal_ranges(text: &str) -> Vec<Range<usize>> {
         }
     }
     blocks.extend(inline);
-    blocks.sort_unstable_by_key(|range| range.start);
-    let mut code_and_quote: Vec<Range<usize>> = Vec::new();
-    for range in blocks {
-        if let Some(last) = code_and_quote
-            .last_mut()
-            .filter(|last| last.end >= range.start)
-        {
-            last.end = last.end.max(range.end);
-        } else {
-            code_and_quote.push(range);
-        }
-    }
+    let mut code_and_quote = merged(blocks);
     let mut comments = Vec::new();
     let mut comment_cursor = 0;
     while comment_cursor < text.len() {
@@ -328,13 +317,14 @@ pub(super) fn literal_ranges(text: &str) -> Vec<Range<usize>> {
         comments.push(start..end);
         comment_cursor = end;
     }
-    if comments.is_empty() {
-        return code_and_quote;
-    }
     code_and_quote.extend(comments);
-    code_and_quote.sort_unstable_by_key(|range| range.start);
-    let mut merged: Vec<Range<usize>> = Vec::new();
-    for range in code_and_quote {
+    merged(code_and_quote)
+}
+
+fn merged(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
         if let Some(last) = merged.last_mut().filter(|last| last.end >= range.start) {
             last.end = last.end.max(range.end);
         } else {

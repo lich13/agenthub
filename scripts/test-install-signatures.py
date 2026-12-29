@@ -109,14 +109,19 @@ class MinisignVerificationTests(unittest.TestCase):
     def generate_keypair(cls, name: str) -> tuple[Path, Path]:
         private_key = cls.root / f"{name}.key"
         public_key = cls.root / f"{name}.pub"
-        result = subprocess.run(
-            ["minisign", "-G", "-f", "-p", str(public_key), "-s", str(private_key), "-W"],
-            cwd=ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=30,
-            check=False,
-        )
+        generate = ["minisign", "-G", "-f", "-p", str(public_key), "-s", str(private_key), "-W"]
+        # The release key is Ed25519. minisign 2 needs -E to generate one; 0.x only has Ed25519 and rejects -E.
+        for command in ([*generate, "-E"], generate):
+            result = subprocess.run(
+                command,
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+                check=False,
+            )
+            if result.returncode == 0:
+                break
         if result.returncode != 0 or not private_key.is_file() or not public_key.is_file():
             raise RuntimeError(f"minisign key generation failed with exit code {result.returncode}")
         return private_key, public_key

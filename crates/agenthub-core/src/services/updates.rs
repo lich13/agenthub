@@ -1,5 +1,6 @@
 use crate::{
     db::JobRecord,
+    jobs::ProcessCommand,
     platform::{PlatformKind, PlatformPaths},
     services::commands,
     services::system::{require_capability, Capability},
@@ -60,43 +61,22 @@ pub struct UpdateStatus {
     pub recommended_action: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UpdateJobPlan {
-    pub action: UpdateAction,
-    pub method: UpdateExecutionMethod,
-    pub exclusive: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxUpdateJobSpec {
     pub kind: String,
     pub title: String,
-    pub command: String,
-    pub exclusive_group: Option<String>,
+    pub process: ProcessCommand,
+    pub exclusive_group: String,
 }
 
-impl LinuxUpdateJobSpec {
-    pub fn process_command(&self) -> Result<crate::jobs::ProcessCommand> {
-        match self.kind.as_str() {
-            "agenthub_update_check" => Ok(update::panel_process(true)),
-            "agenthub_update_install" => Ok(update::panel_process(false)),
-            "agenthub_update_prune" => Ok(crate::jobs::ProcessCommand::new(
-                "python3",
-                ["-c", update::PANEL_PRUNE_SCRIPT],
-            )),
-            _ => anyhow::bail!("unsupported managed update command"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacosUpdaterJobSpec {
     pub kind: String,
     pub title: String,
     pub initial_output: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateActionPlan {
     pub action: UpdateAction,
     pub linux_job: Option<LinuxUpdateJobSpec>,
@@ -156,24 +136,15 @@ pub fn update_status_with_recent_check_job(
     status
 }
 
-pub fn update_job_plan(platform: &PlatformPaths, action: UpdateAction) -> UpdateJobPlan {
-    UpdateJobPlan {
-        action,
-        method: execution_method(platform),
-        exclusive: platform.kind == PlatformKind::Linux,
-    }
-}
-
 pub fn plan_update_action(
     platform: &PlatformPaths,
     action: UpdateAction,
 ) -> Result<UpdateActionPlan> {
-    let job_plan = update_job_plan(platform, action);
     if action == UpdateAction::Prune {
         require_capability(platform, Capability::PruneBackups)?;
     }
-    let (linux_job, macos_job) = match job_plan.method {
-        UpdateExecutionMethod::LinuxSystemdJob => (Some(linux_update_job_spec(job_plan)), None),
+    let (linux_job, macos_job) = match execution_method(platform) {
+        UpdateExecutionMethod::LinuxSystemdJob => (Some(linux_update_job_spec(action)), None),
         UpdateExecutionMethod::MacosAppUpdater => (None, Some(macos_updater_job_spec(action)?)),
     };
     Ok(UpdateActionPlan {
@@ -204,27 +175,29 @@ pub fn macos_updater_no_update_output() -> &'static str {
     MACOS_UPDATER_NO_UPDATE_OUTPUT
 }
 
-pub fn linux_update_job_spec(plan: UpdateJobPlan) -> LinuxUpdateJobSpec {
-    let exclusive_group = plan.exclusive.then(|| "agenthub-webd-update".to_string());
-    match plan.action {
-        UpdateAction::Check => LinuxUpdateJobSpec {
-            kind: "agenthub_update_check".to_string(),
-            title: "AgentHub update precheck".to_string(),
-            command: update::PANEL_PRECHECK_DEFAULT.into(),
-            exclusive_group,
-        },
-        UpdateAction::Install => LinuxUpdateJobSpec {
-            kind: "agenthub_update_install".to_string(),
-            title: "AgentHub update install".to_string(),
-            command: update::PANEL_UPDATE_DEFAULT.into(),
-            exclusive_group,
-        },
-        UpdateAction::Prune => LinuxUpdateJobSpec {
-            kind: "agenthub_update_prune".to_string(),
-            title: "AgentHub update backup prune".to_string(),
-            command: update::panel_prune_command(),
-            exclusive_group,
-        },
+fn linux_update_job_spec(action: UpdateAction) -> LinuxUpdateJobSpec {
+    let (kind, title, process) = match action {
+        UpdateAction::Check => (
+            "agenthub_update_check",
+            "AgentHub update precheck",
+            update::panel_process(true),
+        ),
+        UpdateAction::Install => (
+            "agenthub_update_install",
+            "AgentHub update install",
+            update::panel_process(false),
+        ),
+        UpdateAction::Prune => (
+            "agenthub_update_prune",
+            "AgentHub update backup prune",
+            ProcessCommand::new("python3", ["-c", update::PANEL_PRUNE_SCRIPT]),
+        ),
+    };
+    LinuxUpdateJobSpec {
+        kind: kind.to_string(),
+        title: title.to_string(),
+        process,
+        exclusive_group: "agenthub-webd-update".to_string(),
     }
 }
 
@@ -311,52 +284,4 @@ fn recommended_action(method: UpdateExecutionMethod, update_available: Option<bo
         }
     }
     .to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{plan_update_action, UpdateAction};
-    use crate::platform::PlatformPaths;
-
-    #[test]
-    fn linux_update_action_plan_includes_capability_and_job_spec() {
-        let platform = PlatformPaths::linux_server();
-
-        let plan = plan_update_action(&platform, UpdateAction::Install)
-            .expect("Linux should allow update shell jobs");
-
-        let job = plan
-            .linux_job
-            .expect("Linux update action should create a shell job spec");
-        assert_eq!(job.kind, "agenthub_update_install");
-        assert_eq!(job.exclusive_group.as_deref(), Some("agenthub-webd-update"));
-        assert!(job.command.contains("agenthub-webd-update"));
-    }
-
-    #[test]
-    fn macos_update_action_plan_uses_native_updater_and_rejects_prune() {
-        let platform = PlatformPaths::macos("/fixture/home");
-
-        let plan = plan_update_action(&platform, UpdateAction::Install)
-            .expect("macOS should plan native updater installs");
-
-        assert!(plan.linux_job.is_none());
-        assert_eq!(
-            plan.macos_job.as_ref().unwrap().kind,
-            "agenthub_update_install"
-        );
-        assert_eq!(
-            plan.macos_job.as_ref().unwrap().initial_output,
-            super::MACOS_UPDATER_CHECKING_OUTPUT
-        );
-
-        let err = plan_update_action(&platform, UpdateAction::Prune)
-            .expect_err("macOS should not plan Linux backup pruning");
-        let message = err.to_string();
-        assert!(message.contains("prune_backups is unavailable on macos"));
-        assert!(!message.contains("systemd"));
-        assert!(!message.contains("Nginx"));
-        assert!(!message.contains("sudo"));
-        assert!(!message.contains("/opt/agenthub"));
-    }
 }

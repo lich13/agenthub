@@ -121,7 +121,8 @@ pub(crate) fn sandboxed_test_config() -> (Config, PathBuf) {
         std::process::id()
     ));
     let codex_home = sandbox_root.join(".codex");
-    let _ = fs::create_dir_all(&codex_home);
+    // An unrecognized home falls back to discovery and would read the developer's own sessions.
+    fs::create_dir_all(codex_home.join("sessions")).unwrap();
     let mut config = Config::current_defaults().unwrap();
     config.codex.home = codex_home;
     config.codex.workspace = sandbox_root.join("workspace");

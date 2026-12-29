@@ -4,28 +4,23 @@ use crate::{
     config::Config,
     platform::PlatformPaths,
     probe as probe_core,
+    provider_sessions::ProviderSessionSummary,
     services::commands,
 };
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{path::Path, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 pub const PROBE_REPLY_NEEDED_FRESH_WINDOW_SECONDS: i64 = 10 * 60;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProbeStatusRequest {
     pub refresh: Option<bool>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ProbeStatusAggregation {
-    pub recent_event_count: usize,
-    pub running_threads: Vec<ThreadSummary>,
-    pub reply_needed_threads: Vec<ThreadSummary>,
-    pub recoverable_threads: Vec<ThreadSummary>,
-    pub active_sessions: Vec<probe_core::ProbeLiveSession>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -106,7 +101,7 @@ pub struct ProbeFixedJobSpec {
     pub kind: String,
     pub title: String,
     pub args: Vec<String>,
-    pub exclusive_group: Option<String>,
+    pub exclusive_group: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -135,21 +130,20 @@ pub struct ProbeThreadNotificationPlan {
     pub fresh: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProbeEventRecordPlan {
     pub event: probe_core::ProbeBuiltEvent,
     pub passive_marker_key: Option<String>,
-    pub duplicate_outcome: probe_core::ProbeEventOutcome,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProbeEventRecordWritePlan {
     pub outcome: probe_core::ProbeEventOutcome,
     pub record: Option<ProbeEventRecordWrite>,
     pub passive_marker: Option<ProbePassiveMarkerWrite>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProbeEventRecordWrite {
     pub kind: String,
     pub thread_id: Option<String>,
@@ -160,7 +154,7 @@ pub struct ProbeEventRecordWrite {
     pub payload: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProbePassiveMarkerWrite {
     pub key: String,
     pub value: Value,
@@ -230,23 +224,6 @@ fn is_updated_within_fresh_window(updated_at: &Option<String>, now_ms: i64) -> b
     now_ms.saturating_sub(ts) <= fresh_ms
 }
 
-const MAX_LIVE_PROVIDER_CACHE_ENTRIES: usize = 16;
-const LIVE_PROVIDER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LiveProviderSessionsCacheKey {
-    codex_home: std::path::PathBuf,
-    claude_projects: Option<std::path::PathBuf>,
-    grok_home: Option<std::path::PathBuf>,
-    ag_home: Option<std::path::PathBuf>,
-    ag_cli_home: Option<std::path::PathBuf>,
-    dsh_home: Option<std::path::PathBuf>,
-    grokbot_persistence: Option<std::path::PathBuf>,
-    pi_sessions: Option<std::path::PathBuf>,
-    pi_status: Option<std::path::PathBuf>,
-    per_bucket_limit: usize,
-}
-
 struct ResolvedLiveProviderPaths {
     claude: Option<crate::claude::ClaudePaths>,
     grok: Option<crate::grok::GrokPaths>,
@@ -294,56 +271,14 @@ impl ResolvedLiveProviderPaths {
             pi: Some(crate::pi::PiPaths::at(root.join(".pi/agent"))),
         }
     }
-
-    fn cache_key(
-        &self,
-        codex_home: &Path,
-        per_bucket_limit: usize,
-    ) -> LiveProviderSessionsCacheKey {
-        LiveProviderSessionsCacheKey {
-            codex_home: codex_home.to_path_buf(),
-            claude_projects: self.claude.as_ref().map(|p| p.projects.clone()),
-            grok_home: self.grok.as_ref().map(|p| p.home.clone()),
-            ag_home: self.ag.as_ref().map(|p| p.home.clone()),
-            ag_cli_home: self.ag.as_ref().and_then(|p| p.cli_home.clone()),
-            dsh_home: self.dsh.as_ref().map(|p| p.home.clone()),
-            grokbot_persistence: self.grokbot.as_ref().map(|p| p.persistence.clone()),
-            pi_sessions: self.pi.as_ref().map(|p| p.sessions.clone()),
-            pi_status: self.pi.as_ref().map(|p| p.status_dir.clone()),
-            per_bucket_limit,
-        }
-    }
-}
-
-type LiveProviderSessionsCacheEntry = (
-    LiveProviderSessionsCacheKey,
-    Vec<probe_core::ProbeLiveSession>,
-    std::time::Instant,
-);
-
-static LIVE_PROVIDER_SESSIONS_CACHE: std::sync::Mutex<
-    std::collections::VecDeque<LiveProviderSessionsCacheEntry>,
-> = std::sync::Mutex::new(std::collections::VecDeque::new());
-
-pub(crate) fn evict_idle_live_provider_sessions_cache(max_idle: std::time::Duration) {
-    if let Ok(mut guard) = LIVE_PROVIDER_SESSIONS_CACHE.lock() {
-        let before = guard.len();
-        guard.retain(|(_, _, ts)| ts.elapsed() < max_idle);
-        if guard.len() < before {
-            if guard.is_empty() {
-                guard.shrink_to_fit();
-            }
-            crate::note_cache_eviction();
-        }
-    }
 }
 
 fn live_session(
     provider: &str,
+    bucket: &str,
     id: String,
     session_key: String,
     title: String,
-    bucket: &str,
     updated_at: Option<String>,
     cwd: Option<String>,
 ) -> probe_core::ProbeLiveSession {
@@ -362,136 +297,133 @@ fn live_session(
     }
 }
 
+fn listed_session(
+    provider: &str,
+    bucket: &str,
+    item: ProviderSessionSummary,
+) -> probe_core::ProbeLiveSession {
+    live_session(
+        provider,
+        bucket,
+        item.id,
+        item.session_key,
+        item.title,
+        item.updated_at,
+        Some(item.cwd),
+    )
+}
+
+/// What the listed status says on its own; `None` leaves it to the session's event stream.
+fn status_bucket(status: &str, fresh: bool) -> Option<&'static str> {
+    match status {
+        "running" => Some("running"),
+        "waiting" => Some("reply_needed"),
+        "reply_needed" if fresh => Some("reply_needed"),
+        "failed" if fresh => Some("recoverable"),
+        _ => None,
+    }
+}
+
+/// Claude and Grok keep reporting an old wait, so theirs also has to be recent.
+fn recent_status_bucket(status: &str, fresh: bool) -> Option<&'static str> {
+    status_bucket(status, fresh).filter(|bucket| fresh || *bucket == "running")
+}
+
 fn stream_live_buckets(
     streams: &[crate::native_probe::NativeStreamSnapshot],
     now_ms: i64,
-) -> std::collections::HashMap<String, &'static str> {
+) -> HashMap<String, &'static str> {
     streams
         .iter()
         .filter_map(|s| native_stream_live_bucket(s, now_ms).map(|b| (s.id.clone(), b)))
         .collect()
 }
 
-fn aggregate_active_sessions_with_paths(
+pub(crate) fn live_sessions(config: &Config) -> Vec<probe_core::ProbeLiveSession> {
+    live_sessions_with_paths(config, &ResolvedLiveProviderPaths::default_for_user())
+}
+
+fn live_sessions_with_paths(
     config: &Config,
     resolved: &ResolvedLiveProviderPaths,
-    limit: usize,
-    running_threads: &[ThreadSummary],
-    reply_needed_threads: &[ThreadSummary],
-    recoverable_threads: &[ThreadSummary],
-    force_refresh: bool,
-) -> Result<Vec<probe_core::ProbeLiveSession>> {
-    let mut sessions = Vec::new();
-    let per_bucket_limit = limit.clamp(1, 50);
-    for (bucket, threads) in [
-        ("running", running_threads),
-        ("reply_needed", reply_needed_threads),
-        ("recoverable", recoverable_threads),
-    ] {
-        for thread in threads.iter().take(per_bucket_limit) {
-            sessions.push(live_session(
-                "codex",
-                thread.id.clone(),
-                thread.id.clone(),
-                thread.title.clone(),
-                bucket,
-                thread.updated_at.clone(),
-                thread.cwd.clone(),
-            ));
-        }
-    }
-
-    let cache_key = resolved.cache_key(&config.codex.home, per_bucket_limit);
-    if !force_refresh {
-        if let Ok(mut guard) = LIVE_PROVIDER_SESSIONS_CACHE.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _, _)| *k == cache_key) {
-                if guard[pos].2.elapsed() < LIVE_PROVIDER_CACHE_TTL {
-                    let cached_items = guard[pos].1.clone();
-                    if pos + 1 < guard.len() {
-                        if let Some(entry) = guard.remove(pos) {
-                            guard.push_back(entry);
-                        }
-                    }
-                    sessions.extend(cached_items);
-                    return Ok(sessions);
-                }
-                guard.remove(pos);
-            }
-        }
-    }
-
-    let codex_len = sessions.len();
+) -> Vec<probe_core::ProbeLiveSession> {
+    let limit = config.probe.recent_limit.clamp(1, 50);
     let now_ms = Timestamp::now().as_millisecond();
+    let is_fresh = |updated_at: &Option<String>| is_updated_within_fresh_window(updated_at, now_ms);
+    let needs_stream = |item: &ProviderSessionSummary| {
+        status_bucket(&item.status, true).is_none()
+            && item.read_error.is_none()
+            && is_fresh(&item.updated_at)
+    };
+    let mut sessions = Vec::new();
 
-    if let Some(claude_paths) = &resolved.claude {
-        if claude_paths.available() {
-            if let Ok(items) = crate::claude::list_claude_sessions_without_storage(
-                claude_paths,
-                per_bucket_limit,
-                None,
-            ) {
-                for item in items {
-                    let bucket = if item.status == "running" {
-                        Some("running")
-                    } else if matches!(item.status.as_str(), "waiting" | "reply_needed")
-                        && is_updated_within_fresh_window(&item.updated_at, now_ms)
-                    {
-                        Some("reply_needed")
-                    } else if item.read_error.is_some() {
-                        Some("recoverable")
-                    } else if is_updated_within_fresh_window(&item.updated_at, now_ms) {
-                        crate::claude::probe_snapshot_for_path(claude_paths, &item.path)
-                            .ok()
-                            .and_then(|s| native_stream_live_bucket(&s, now_ms))
-                    } else {
-                        None
-                    };
-                    if let Some(bucket) = bucket {
-                        sessions.push(live_session(
-                            "claude_code",
-                            item.id,
-                            item.session_key,
-                            item.title,
-                            bucket,
-                            item.updated_at,
-                            Some(item.cwd),
-                        ));
-                    }
+    let codex_paths = codex::resolve_codex_paths(&config.codex.home).codex_paths();
+    let (running, reply_needed, recoverable) =
+        probe_codex_buckets_with_paths(&codex_paths, limit).unwrap_or_default();
+    for (bucket, threads) in [
+        ("running", running),
+        ("reply_needed", reply_needed),
+        ("recoverable", recoverable),
+    ] {
+        sessions.extend(threads.into_iter().map(|thread| {
+            live_session(
+                "codex",
+                bucket,
+                thread.id.clone(),
+                thread.id,
+                thread.title,
+                thread.updated_at,
+                thread.cwd,
+            )
+        }));
+    }
+
+    if let Some(paths) = resolved.claude.as_ref().filter(|paths| paths.available()) {
+        let items = crate::claude::list_claude_sessions_without_storage(paths, limit, None);
+        for item in items.unwrap_or_default() {
+            let fresh = is_fresh(&item.updated_at);
+            let bucket = recent_status_bucket(&item.status, fresh).or_else(|| {
+                if item.read_error.is_some() {
+                    return Some("recoverable");
                 }
+                if !fresh {
+                    return None;
+                }
+                let stream = crate::claude::probe_snapshot_for_path(paths, &item.path).ok()?;
+                native_stream_live_bucket(&stream, now_ms)
+            });
+            if let Some(bucket) = bucket {
+                sessions.push(live_session(
+                    "claude_code",
+                    bucket,
+                    item.id,
+                    item.session_key,
+                    item.title,
+                    item.updated_at,
+                    Some(item.cwd),
+                ));
             }
         }
     }
 
-    if let Some(grok_paths) = &resolved.grok {
-        if grok_paths.sessions().is_dir() {
-            if let Ok((items, scan)) =
-                crate::grok::probe_sessions(grok_paths, per_bucket_limit, |item| {
-                    !matches!(item.status.as_str(), "running" | "waiting")
-                        && is_updated_within_fresh_window(&item.updated_at, now_ms)
-                })
-            {
-                let stream_buckets = stream_live_buckets(&scan.streams, now_ms);
-                for item in items {
-                    let bucket = if item.status == "running" {
-                        Some("running")
-                    } else if matches!(item.status.as_str(), "waiting" | "reply_needed")
-                        && is_updated_within_fresh_window(&item.updated_at, now_ms)
-                    {
-                        Some("reply_needed")
-                    } else {
-                        stream_buckets.get(&item.id).copied()
-                    };
-                    if let Some(bucket) = bucket {
-                        sessions.push(live_session(
-                            "grok",
-                            item.id.clone(),
-                            item.id,
-                            item.title,
-                            bucket,
-                            item.updated_at,
-                            Some(item.cwd),
-                        ));
-                    }
+    if let Some(paths) = resolved.grok.as_ref().filter(|p| p.sessions().is_dir()) {
+        if let Ok((items, scan)) = crate::grok::probe_sessions(paths, limit, |item| {
+            status_bucket(&item.status, true).is_none() && is_fresh(&item.updated_at)
+        }) {
+            let streams = stream_live_buckets(&scan.streams, now_ms);
+            for item in items {
+                let bucket = recent_status_bucket(&item.status, is_fresh(&item.updated_at))
+                    .or_else(|| streams.get(&item.id).copied());
+                if let Some(bucket) = bucket {
+                    sessions.push(live_session(
+                        "grok",
+                        bucket,
+                        item.id.clone(),
+                        item.id,
+                        item.title,
+                        item.updated_at,
+                        Some(item.cwd),
+                    ));
                 }
             }
         }
@@ -500,196 +432,94 @@ fn aggregate_active_sessions_with_paths(
     let list_req = crate::provider_sessions::ProviderListRequest {
         archived: Some(false),
         q: None,
-        limit: Some(per_bucket_limit),
+        limit: Some(limit),
     };
-    if let Some(ag_paths) = &resolved.ag {
-        if ag_paths.available() {
-            if let Ok(items) =
-                crate::antigravity::sessions::list_sessions_without_storage(ag_paths, &list_req)
-            {
-                let snapshot_candidates: Vec<_> = items
-                    .iter()
-                    .filter(|item| {
-                        let fresh = is_updated_within_fresh_window(&item.updated_at, now_ms);
-                        fresh
-                            && !matches!(
-                                item.status.as_str(),
-                                "running" | "waiting" | "reply_needed" | "failed"
-                            )
-                            && item.read_error.is_none()
-                    })
-                    .collect();
-                let batch_snapshots =
-                    crate::antigravity::sessions::probe_live_stream_snapshots_batch(
-                        ag_paths,
-                        &snapshot_candidates,
-                        now_ms,
-                    );
-                for item in items {
-                    let fresh = is_updated_within_fresh_window(&item.updated_at, now_ms);
-                    let bucket = match item.status.as_str() {
-                        "running" => Some("running"),
-                        "waiting" => Some("reply_needed"),
-                        "reply_needed" if fresh => Some("reply_needed"),
-                        "failed" if fresh => Some("recoverable"),
-                        _ if item.read_error.is_some() && fresh => Some("recoverable"),
-                        _ if fresh => batch_snapshots.get(&item.id).and_then(|s| {
-                            if s.settled_count < s.record_count {
-                                Some("running")
-                            } else {
-                                native_stream_live_bucket(s, now_ms)
-                            }
-                        }),
-                        _ => None,
-                    };
-                    if let Some(bucket) = bucket {
-                        sessions.push(live_session(
-                            "antigravity",
-                            item.id,
-                            item.session_key,
-                            item.title,
-                            bucket,
-                            item.updated_at,
-                            Some(item.cwd),
-                        ));
-                    }
+    if let Some(paths) = resolved.ag.as_ref().filter(|paths| paths.available()) {
+        use crate::antigravity::sessions as antigravity;
+        let items =
+            antigravity::list_sessions_without_storage(paths, &list_req).unwrap_or_default();
+        let candidates: Vec<_> = items.iter().filter(|item| needs_stream(item)).collect();
+        let streams = antigravity::probe_live_stream_snapshots_batch(paths, &candidates, now_ms);
+        for item in items {
+            let fresh = is_fresh(&item.updated_at);
+            let bucket = status_bucket(&item.status, fresh).or_else(|| {
+                if !fresh {
+                    return None;
                 }
+                if item.read_error.is_some() {
+                    return Some("recoverable");
+                }
+                let stream = streams.get(&item.id)?;
+                if stream.settled_count < stream.record_count {
+                    return Some("running");
+                }
+                native_stream_live_bucket(stream, now_ms)
+            });
+            if let Some(bucket) = bucket {
+                sessions.push(listed_session("antigravity", bucket, item));
             }
         }
     }
 
-    if let Some(dsh_paths) = &resolved.dsh {
-        if dsh_paths.home.join("sessions").is_dir() {
-            if let Ok((items, scan)) =
-                crate::dsh::sessions::probe_sessions(dsh_paths, &list_req, |item| {
-                    !matches!(
-                        item.status.as_str(),
-                        "running" | "waiting" | "reply_needed" | "failed"
-                    ) && item.read_error.is_none()
-                        && is_updated_within_fresh_window(&item.updated_at, now_ms)
+    let mut add_with_streams =
+        |provider, items: Vec<ProviderSessionSummary>, streams: HashMap<String, &'static str>| {
+            for item in items {
+                let bucket = status_bucket(&item.status, is_fresh(&item.updated_at))
+                    .or_else(|| streams.get(&item.id).copied())
+                    .or_else(|| item.read_error.is_some().then_some("recoverable"));
+                if let Some(bucket) = bucket {
+                    sessions.push(listed_session(provider, bucket, item));
+                }
+            }
+        };
+    if let Some(paths) = resolved
+        .dsh
+        .as_ref()
+        .filter(|paths| paths.home.join("sessions").is_dir())
+    {
+        if let Ok((items, scan)) =
+            crate::dsh::sessions::probe_sessions(paths, &list_req, needs_stream)
+        {
+            add_with_streams("dsh", items, stream_live_buckets(&scan.streams, now_ms));
+        }
+    }
+    if let Some(paths) = resolved.pi.as_ref().filter(|p| p.sessions.is_dir()) {
+        let items = crate::pi::sessions::list_sessions_without_storage(paths, &list_req)
+            .unwrap_or_default();
+        // Only idle sessions need their tail read; the list already reports
+        // runs, open dialogs, and failed tails.
+        let candidates: HashSet<&str> = items
+            .iter()
+            .filter(|item| needs_stream(item))
+            .map(|item| item.session_key.as_str())
+            .collect();
+        let streams = if candidates.is_empty() {
+            HashMap::new()
+        } else {
+            crate::pi::notifications::scan_keys(paths, &candidates)
+                .map(|scan| stream_live_buckets(&scan.streams, now_ms))
+                .unwrap_or_default()
+        };
+        add_with_streams("pi", items, streams);
+    }
+
+    if let Some(paths) = resolved.grokbot.as_ref().filter(|p| p.persistence.is_dir()) {
+        let items = crate::grokbot::list_without_storage(paths, &list_req).unwrap_or_default();
+        sessions.extend(
+            items
+                .into_iter()
+                .filter(|item| {
+                    matches!(item.status.as_str(), "authorization" | "reply_needed")
+                        && is_fresh(&item.updated_at)
                 })
-            {
-                let stream_buckets = stream_live_buckets(&scan.streams, now_ms);
-                for item in items {
-                    let fresh = is_updated_within_fresh_window(&item.updated_at, now_ms);
-                    let bucket = if item.status == "running" {
-                        Some("running")
-                    } else if item.status == "waiting" || (item.status == "reply_needed" && fresh) {
-                        Some("reply_needed")
-                    } else if item.status == "failed" && fresh {
-                        Some("recoverable")
-                    } else if let Some(&b) = stream_buckets.get(&item.id) {
-                        Some(b)
-                    } else if item.read_error.is_some() {
-                        Some("recoverable")
-                    } else {
-                        None
-                    };
-                    if let Some(bucket) = bucket {
-                        sessions.push(live_session(
-                            "dsh",
-                            item.id,
-                            item.session_key,
-                            item.title,
-                            bucket,
-                            item.updated_at,
-                            Some(item.cwd),
-                        ));
-                    }
-                }
-            }
-        }
+                .map(|item| probe_core::ProbeLiveSession {
+                    cwd: None,
+                    ..listed_session("grokbot", "reply_needed", item)
+                }),
+        );
     }
 
-    if let Some(pi_paths) = &resolved.pi {
-        if pi_paths.sessions.is_dir() {
-            if let Ok(items) =
-                crate::pi::sessions::list_sessions_without_storage(pi_paths, &list_req)
-            {
-                // Only idle sessions need their tail read; the list already
-                // reports runs, open dialogs, and failed tails.
-                let candidates: std::collections::HashSet<&str> = items
-                    .iter()
-                    .filter(|item| {
-                        !matches!(item.status.as_str(), "running" | "waiting" | "failed")
-                            && item.read_error.is_none()
-                            && is_updated_within_fresh_window(&item.updated_at, now_ms)
-                    })
-                    .map(|item| item.session_key.as_str())
-                    .collect();
-                let stream_buckets = if candidates.is_empty() {
-                    std::collections::HashMap::new()
-                } else {
-                    crate::pi::notifications::scan_keys(pi_paths, &candidates)
-                        .map(|scan| stream_live_buckets(&scan.streams, now_ms))
-                        .unwrap_or_default()
-                };
-                for item in items {
-                    let fresh = is_updated_within_fresh_window(&item.updated_at, now_ms);
-                    let bucket = if item.status == "running" {
-                        Some("running")
-                    } else if item.status == "waiting" {
-                        Some("reply_needed")
-                    } else if item.status == "failed" && fresh {
-                        Some("recoverable")
-                    } else if let Some(&b) = stream_buckets.get(&item.id) {
-                        Some(b)
-                    } else if item.read_error.is_some() {
-                        Some("recoverable")
-                    } else {
-                        None
-                    };
-                    if let Some(bucket) = bucket {
-                        sessions.push(live_session(
-                            "pi",
-                            item.id,
-                            item.session_key,
-                            item.title,
-                            bucket,
-                            item.updated_at,
-                            Some(item.cwd),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(grokbot_paths) = &resolved.grokbot {
-        if grokbot_paths.persistence.is_dir() {
-            if let Ok(items) = crate::grokbot::list_without_storage(grokbot_paths, &list_req) {
-                for item in items {
-                    if matches!(item.status.as_str(), "authorization" | "reply_needed")
-                        && is_updated_within_fresh_window(&item.updated_at, now_ms)
-                    {
-                        sessions.push(live_session(
-                            "grokbot",
-                            item.id,
-                            item.session_key,
-                            item.title,
-                            "reply_needed",
-                            item.updated_at,
-                            None,
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    if let Ok(mut guard) = LIVE_PROVIDER_SESSIONS_CACHE.lock() {
-        guard.retain(|(k, _, ts)| *k != cache_key && ts.elapsed() < LIVE_PROVIDER_CACHE_TTL);
-        while guard.len() >= MAX_LIVE_PROVIDER_CACHE_ENTRIES {
-            guard.pop_front();
-        }
-        guard.push_back((
-            cache_key,
-            sessions[codex_len..].to_vec(),
-            std::time::Instant::now(),
-        ));
-    }
-
-    Ok(sessions)
+    sessions
 }
 
 fn probe_codex_buckets_with_paths(
@@ -714,51 +544,6 @@ fn probe_codex_buckets_with_paths(
         }
     }
     Ok((running, reply_needed, recoverable))
-}
-
-fn probe_codex_buckets(
-    config: &Config,
-    limit: usize,
-) -> (Vec<ThreadSummary>, Vec<ThreadSummary>, Vec<ThreadSummary>) {
-    let resolved = codex::resolve_codex_paths(&config.codex.home);
-    probe_codex_buckets_with_paths(&resolved.codex_paths(), limit).unwrap_or_default()
-}
-
-pub fn aggregate_probe_status_with_db(
-    config: &Config,
-    db: &crate::db::PanelDb,
-    force_refresh: bool,
-) -> Result<ProbeStatusAggregation> {
-    let resolved = ResolvedLiveProviderPaths::default_for_user();
-    aggregate_probe_status_with_db_and_paths(config, db, &resolved, force_refresh)
-}
-
-fn aggregate_probe_status_with_db_and_paths(
-    config: &Config,
-    db: &crate::db::PanelDb,
-    resolved: &ResolvedLiveProviderPaths,
-    force_refresh: bool,
-) -> Result<ProbeStatusAggregation> {
-    let limit = config.probe.recent_limit.clamp(1, 200);
-    let (running_threads, reply_needed_threads, recoverable_threads) =
-        probe_codex_buckets(config, limit);
-    let active_sessions = aggregate_active_sessions_with_paths(
-        config,
-        resolved,
-        limit,
-        &running_threads,
-        &reply_needed_threads,
-        &recoverable_threads,
-        force_refresh,
-    )?;
-    let recent_event_count = db.recent_probe_event_count(limit as u32).unwrap_or(0);
-    Ok(ProbeStatusAggregation {
-        recent_event_count,
-        running_threads,
-        reply_needed_threads,
-        recoverable_threads,
-        active_sessions,
-    })
 }
 
 pub fn probe_threads_for_status_with_paths(
@@ -844,13 +629,9 @@ pub fn probe_bark_status_label(sent: bool, skipped: bool, reason: Option<&str>) 
 pub fn probe_event_record_plan(mut event: probe_core::ProbeBuiltEvent) -> ProbeEventRecordPlan {
     normalize_probe_event_dedupe_key(&mut event);
     let passive_marker_key = probe_passive_unresolved_action_marker_key(&event);
-    let mut duplicate_outcome = probe_core::ProbeEventOutcome::from_claim(&event, false);
-    duplicate_outcome.recorded = false;
-    duplicate_outcome.duplicate = true;
     ProbeEventRecordPlan {
         event,
         passive_marker_key,
-        duplicate_outcome,
     }
 }
 
@@ -860,10 +641,8 @@ pub fn probe_event_record_write_plan(
     bark: &impl Serialize,
     bark_status: &str,
 ) -> Result<ProbeEventRecordWritePlan> {
-    let mut outcome = probe_core::ProbeEventOutcome::from_claim(event, claimed);
+    let outcome = probe_core::ProbeEventOutcome::from_claim(event, claimed);
     if !claimed {
-        outcome.recorded = false;
-        outcome.duplicate = true;
         return Ok(ProbeEventRecordWritePlan {
             outcome,
             record: None,
@@ -1007,7 +786,6 @@ pub fn enrich_probe_status_from_db(
             serde_json::from_str::<crate::probe_error_monitor::ProbeErrorMonitorRuntimeStatus>(&raw)
         {
             status.error_monitor_status = runtime.status;
-            status.error_monitor_last_scan_at = Some(runtime.last_scan_at);
             status.error_monitor_last_error = runtime.last_error;
             status.error_monitor_incident_count = runtime.incident_count;
         }
@@ -1022,19 +800,6 @@ impl ProbeAction {
             Self::BarkTest => commands::PROBE_BARK_TEST,
             Self::InstallHooks => commands::PROBE_INSTALL_HOOKS,
             Self::RemoveHooks => commands::PROBE_REMOVE_HOOKS,
-        }
-    }
-}
-
-impl FromStr for ProbeAction {
-    type Err = anyhow::Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        match value.trim() {
-            "barkTest" | "bark-test" => Ok(Self::BarkTest),
-            "installHooks" | "hooks-install" => Ok(Self::InstallHooks),
-            "removeHooks" | "hooks-remove" => Ok(Self::RemoveHooks),
-            action => Err(anyhow!("unknown probe action: {action}")),
         }
     }
 }
@@ -1328,7 +1093,7 @@ fn probe_fixed_job_spec(action: ProbeAction) -> ProbeFixedJobSpec {
         kind: kind.to_string(),
         title: title.to_string(),
         args: args.into_iter().map(str::to_string).collect(),
-        exclusive_group: Some(exclusive_group.to_string()),
+        exclusive_group: exclusive_group.to_string(),
     }
 }
 
@@ -1451,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_probe_status_collects_multi_provider_active_sessions_and_remove_hooks_plan() {
+    fn live_sessions_cover_every_provider_and_resolve_their_own_roots() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1555,29 +1320,22 @@ mod tests {
 
         let mut config = Config::current_defaults().unwrap();
         config.codex.home = codex_home;
-        config.paths.db_path = root.join("panel.sqlite");
-        let db = crate::db::PanelDb::open_with_secret_box(
-            &config.paths.db_path,
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
         let resolved = super::ResolvedLiveProviderPaths::from_sandbox_root(&root);
-        let agg = super::aggregate_probe_status_with_db_and_paths(&config, &db, &resolved, false)
-            .unwrap();
+        let sessions = super::live_sessions_with_paths(&config, &resolved);
         assert!(
-            agg.active_sessions.iter().any(|s| s.provider == "grok"
+            sessions.iter().any(|s| s.provider == "grok"
                 && s.id == grok_session_id
                 && s.bucket == "reply_needed"),
             "expected grok reply_needed in active_sessions, got {:?}",
-            agg.active_sessions
+            sessions
         );
         for id in ["pi-failed", "pi-length"] {
             assert!(
-                agg.active_sessions
+                sessions
                     .iter()
                     .any(|s| s.provider == "pi" && s.id == id && s.bucket == "recoverable"),
                 "expected Pi {id} recoverable in active_sessions, got {:?}",
-                agg.active_sessions
+                sessions
             );
         }
 
@@ -1639,221 +1397,5 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn live_provider_sessions_cache_is_keyed_by_provider_roots_and_codex_home_and_evicts_on_idle() {
-        let root_a = std::env::temp_dir().join(format!(
-            "agenthub-probe-cache-a-{}-{}",
-            std::process::id(),
-            jiff::Timestamp::now().as_nanosecond()
-        ));
-        let root_b = std::env::temp_dir().join(format!(
-            "agenthub-probe-cache-b-{}-{}",
-            std::process::id(),
-            jiff::Timestamp::now().as_nanosecond()
-        ));
-        let now_rfc3339 = jiff::Timestamp::now().to_string();
-        let now_ms = jiff::Timestamp::now().as_millisecond();
-
-        // Seed Grok reply_needed in root_a only
-        let grok_id_a = "aaaaaaaa-2222-4333-8444-555555555555";
-        let grok_dir_a = root_a.join(".grok/sessions/workspace-a").join(grok_id_a);
-        std::fs::create_dir_all(&grok_dir_a).unwrap();
-        std::fs::write(
-            grok_dir_a.join("summary.json"),
-            serde_json::json!({
-                "info": {
-                    "id": grok_id_a,
-                    "title": "Grok A",
-                    "cwd": "/workspace/a",
-                    "updatedAt": now_rfc3339
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            grok_dir_a.join("events.jsonl"),
-            format!(
-                "{}\n{}\n",
-                serde_json::json!({
-                    "type": "turn_started",
-                    "ts": now_ms - 500,
-                    "session_id": grok_id_a,
-                    "session_relationship": "primary",
-                    "turn_number": 1
-                }),
-                serde_json::json!({
-                    "type": "turn_ended",
-                    "ts": now_ms,
-                    "outcome": "completed"
-                })
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            grok_dir_a.join("updates.jsonl"),
-            format!(
-                "{}\n{}\n",
-                serde_json::json!({
-                    "timestamp": now_ms - 200,
-                    "params": {
-                        "sessionId": grok_id_a,
-                        "_meta": { "promptId": "turn-1", "chunkId": "chunk-1" },
-                        "update": {
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": { "type": "text", "text": "请选择需要部署的目标环境：测试环境还是预发环境？" }
-                        }
-                    }
-                }),
-                serde_json::json!({
-                    "timestamp": now_ms,
-                    "params": {
-                        "sessionId": grok_id_a,
-                        "update": {
-                            "sessionUpdate": "turn_completed",
-                            "prompt_id": "turn-1",
-                            "stop_reason": "end_turn"
-                        }
-                    }
-                })
-            ),
-        )
-        .unwrap();
-        std::fs::create_dir_all(root_b.join(".codex")).unwrap();
-
-        let mut cfg_a = Config::current_defaults().unwrap();
-        cfg_a.codex.home = root_a.join(".codex");
-        cfg_a.paths.db_path = root_a.join("panel.sqlite");
-        let resolved_a = super::ResolvedLiveProviderPaths::from_sandbox_root(&root_a);
-
-        let mut cfg_b = Config::current_defaults().unwrap();
-        cfg_b.codex.home = root_b.join(".codex");
-        cfg_b.paths.db_path = root_b.join("panel.sqlite");
-        let resolved_b = super::ResolvedLiveProviderPaths::from_sandbox_root(&root_b);
-
-        let sessions_a = super::aggregate_active_sessions_with_paths(
-            &cfg_a,
-            &resolved_a,
-            20,
-            &[],
-            &[],
-            &[],
-            false,
-        )
-        .unwrap();
-        assert!(sessions_a.iter().any(|s| s.id == grok_id_a));
-
-        // Delete session on disk BEFORE querying cfg_b: querying cfg_b must NOT hit cfg_a's cached
-        // sessions AND must NOT clobber cfg_a's cached entry in the multi-entry bounded cache.
-        std::fs::remove_dir_all(&grok_dir_a).unwrap();
-        let sessions_b = super::aggregate_active_sessions_with_paths(
-            &cfg_b,
-            &resolved_b,
-            20,
-            &[],
-            &[],
-            &[],
-            false,
-        )
-        .unwrap();
-        assert!(!sessions_b.iter().any(|s| s.id == grok_id_a));
-
-        let cached_a = super::aggregate_active_sessions_with_paths(
-            &cfg_a,
-            &resolved_a,
-            20,
-            &[],
-            &[],
-            &[],
-            false,
-        )
-        .unwrap();
-        assert!(
-            cached_a.iter().any(|s| s.id == grok_id_a),
-            "querying distinct cfg_b must not clobber cfg_a's cached live sessions"
-        );
-        let refreshed_a = super::aggregate_active_sessions_with_paths(
-            &cfg_a,
-            &resolved_a,
-            20,
-            &[],
-            &[],
-            &[],
-            true,
-        )
-        .unwrap();
-        assert!(!refreshed_a.iter().any(|s| s.id == grok_id_a));
-
-        // Distinct resolved provider roots produce distinct cache keys even when codex.home = "auto".
-        let mut auto_cfg = Config::current_defaults().unwrap();
-        auto_cfg.codex.home = std::path::PathBuf::from("auto");
-        let mut resolved_one = super::ResolvedLiveProviderPaths::from_sandbox_root(&root_a);
-        resolved_one.grok.as_mut().unwrap().home = root_a.join("custom-grok-1");
-        resolved_one.claude.as_mut().unwrap().projects = root_a.join("custom-claude/projects");
-        resolved_one.ag = Some(crate::antigravity::sessions::AntigravityPaths::offline(
-            root_a.join("custom-ag"),
-        ));
-        resolved_one.dsh.as_mut().unwrap().home = root_a.join("custom-dsh");
-        let mut resolved_two = super::ResolvedLiveProviderPaths::from_sandbox_root(&root_b);
-        resolved_two.grok.as_mut().unwrap().home = root_b.join("custom-grok-2");
-        resolved_two.claude.as_mut().unwrap().projects = root_b.join("custom-claude/projects");
-        resolved_two.ag = Some(crate::antigravity::sessions::AntigravityPaths::offline(
-            root_b.join("custom-ag"),
-        ));
-        resolved_two.dsh.as_mut().unwrap().home = root_b.join("custom-dsh");
-        assert_ne!(
-            resolved_one.cache_key(&auto_cfg.codex.home, 20),
-            resolved_two.cache_key(&auto_cfg.codex.home, 20)
-        );
-        let _ = super::aggregate_active_sessions_with_paths(
-            &auto_cfg,
-            &resolved_one,
-            20,
-            &[],
-            &[],
-            &[],
-            false,
-        )
-        .unwrap();
-        let _ = super::aggregate_active_sessions_with_paths(
-            &auto_cfg,
-            &resolved_two,
-            20,
-            &[],
-            &[],
-            &[],
-            false,
-        )
-        .unwrap();
-
-        // Inserting more than MAX_LIVE_PROVIDER_CACHE_ENTRIES distinct limits stays bounded.
-        for lim in 1..=(super::MAX_LIVE_PROVIDER_CACHE_ENTRIES + 4) {
-            let _ = super::aggregate_active_sessions_with_paths(
-                &cfg_b,
-                &resolved_b,
-                lim,
-                &[],
-                &[],
-                &[],
-                true,
-            )
-            .unwrap();
-        }
-        assert!(
-            super::LIVE_PROVIDER_SESSIONS_CACHE.lock().unwrap().len()
-                <= super::MAX_LIVE_PROVIDER_CACHE_ENTRIES
-        );
-
-        super::evict_idle_live_provider_sessions_cache(std::time::Duration::ZERO);
-        assert!(!super::LIVE_PROVIDER_SESSIONS_CACHE
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(k, _, _)| k.codex_home == cfg_a.codex.home || k.codex_home == cfg_b.codex.home));
-
-        let _ = std::fs::remove_dir_all(&root_a);
-        let _ = std::fs::remove_dir_all(&root_b);
     }
 }

@@ -831,20 +831,12 @@ final class ReaderAnchorMenuAndSnapshotTests: XCTestCase {
         }
     }
 
-    // MARK: - 6. TaskMenu Popover & Upward Scroll Anchor Alias / Load-Older Gating
+    // MARK: - 6. Native Session Menus
 
     @MainActor
-    func testTaskMenuPopoverAndUpwardScrollAnchorAliasAndLoadGating() throws {
-        let palette = DesignPalette.resolve(scheme: .light, workspace: .codex)
-        let hostWin = NSWindow(
-            contentRect: NSRect(x: 100, y: 100, width: 900, height: 700),
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        hostWin.orderBack(nil)
-
-        let menuActions = ProviderMenuMatrixBuilder.buildActions(
+    func testNativeMenuExplainsDisabledEntriesAndSetsDestructiveOnesApart() throws {
+        var invoked: [String] = []
+        let actions = ProviderMenuMatrixBuilder.buildActions(
             provider: .codex,
             isHeaderMenu: false,
             isLocalMachine: false,
@@ -859,23 +851,46 @@ final class ReaderAnchorMenuAndSnapshotTests: XCTestCase {
             latestReplyText: nil,
             onRename: {},
             onToggleArchive: {},
-            onCopy: { _, _ in },
+            onCopy: { text, _ in invoked.append(text) },
             onRevealInFinder: { _ in },
-            onDelete: {}
+            onDelete: { invoked.append("delete") }
         )
-        XCTAssertEqual(menuActions.first(where: { $0.id == "rename" })?.reason, "已归档线程不可改名")
-        XCTAssertEqual(menuActions.first(where: { $0.id == "reveal" })?.reason, "仅可在本机 Finder 中显示本机会话")
-        XCTAssertEqual(menuActions.first(where: { $0.id == "copy-resume" })?.icon, .copy)
+        let menu = NativeMenu.build(actions)
+        XCTAssertEqual(menu.items.filter { !$0.isSeparatorItem }.map(\.title), actions.map(\.label))
+        XCTAssertFalse(menu.autoenablesItems, "AppKit must not re-enable blocked entries")
 
-        AgentHubTaskMenuPresenter.shared.presentAtScreenTopLeft(
-            NSPoint(x: 240, y: 500),
-            in: hostWin,
-            actions: menuActions,
-            palette: palette
+        let rename = try XCTUnwrap(menu.item(withTitle: "改名"))
+        XCTAssertFalse(rename.isEnabled)
+        XCTAssertEqual(rename.toolTip, "已归档线程不可改名")
+        let reveal = try XCTUnwrap(menu.item(withTitle: "在 Finder 中显示"))
+        XCTAssertFalse(reveal.isEnabled)
+        XCTAssertEqual(reveal.toolTip, "仅可在本机 Finder 中显示本机会话")
+
+        let deleteIndex = menu.indexOfItem(withTitle: "永久删除")
+        XCTAssertTrue(try XCTUnwrap(menu.item(at: deleteIndex - 1)).isSeparatorItem)
+        menu.performActionForItem(at: deleteIndex)
+        menu.performActionForItem(at: menu.indexOfItem(withTitle: "复制 ID"))
+        XCTAssertEqual(invoked, ["delete", "th-ctx-1"])
+    }
+
+    func testMenuKeyOpensTheContextMenuOnlyWithoutOtherModifiers() {
+        XCTAssertTrue(ProviderMenuMatrixBuilder.shouldTriggerMenuKey(keyCode: 109, modifierFlags: [.shift, .function]))
+        XCTAssertTrue(ProviderMenuMatrixBuilder.shouldTriggerMenuKey(keyCode: 110, modifierFlags: []))
+        XCTAssertFalse(ProviderMenuMatrixBuilder.shouldTriggerMenuKey(keyCode: 109, modifierFlags: [.function]))
+        XCTAssertFalse(ProviderMenuMatrixBuilder.shouldTriggerMenuKey(keyCode: 109, modifierFlags: [.shift, .command]))
+    }
+
+    // MARK: - 7. Upward Scroll Anchor Alias & Load-Older Gating
+
+    @MainActor
+    func testUpwardScrollAnchorAliasAndLoadGating() throws {
+        let hostWin = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 900, height: 700),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
         )
-        XCTAssertEqual(hostWin.childWindows?.count, 1)
-        AgentHubTaskMenuPresenter.shared.dismiss()
-        XCTAssertTrue((hostWin.childWindows ?? []).isEmpty)
+        hostWin.orderBack(nil)
 
         // Upward scroll: verify alias-merged anchor restoration + canLoadOlder gating
         let transport = MockRuntimeTransport { _, _ in Data("{}".utf8) }

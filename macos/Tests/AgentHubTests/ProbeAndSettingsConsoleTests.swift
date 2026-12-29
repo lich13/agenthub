@@ -832,6 +832,68 @@ final class ProbeAndSettingsConsoleTests: XCTestCase {
         XCTAssertTrue(racing.barkHasUnsavedChanges)
     }
 
+    func testBarkTestNoticeNeverReusesTheResultOfAnEarlierJob() {
+        func record(_ status: String) -> JobRecord {
+            JobRecord(id: "job-1", kind: "probe.barkTest", status: status, title: "AgentHub 推送测试", startedAt: 1)
+        }
+        var job = ProbeJobState()
+        job.begin(ProbeJobState.barkTest)
+        job.started(jobId: "job-1")
+        XCTAssertEqual(job.barkTestNotice(job: record("succeeded"))?.text, "Bark 已受理")
+        XCTAssertEqual(job.barkTestNotice(job: record("failed"))?.tone, .danger)
+
+        job.begin(ProbeJobState.barkTest)
+        XCTAssertNil(job.jobId, "Starting again must forget the finished job before the request returns")
+        XCTAssertEqual(job.barkTestNotice(job: nil)?.tone, .muted)
+        job.startFailed("连接切换中")
+        XCTAssertFalse(job.starting)
+        let notice = job.barkTestNotice(job: nil)
+        XCTAssertEqual(notice?.tone, .danger)
+        XCTAssertEqual(notice?.text, "测试推送失败：连接切换中")
+
+        job.begin("probe.installHooks")
+        XCTAssertNil(job.barkTestNotice(job: record("succeeded")), "Another action's job is not a Bark result")
+    }
+
+    @MainActor
+    func testUnreadServiceVersionIsNotReplacedByTheAppVersion() {
+        XCTAssertEqual(MaintenanceOpsView.currentVersionLabel(status: nil, loading: true), "读取中…")
+        XCTAssertEqual(MaintenanceOpsView.currentVersionLabel(status: nil, loading: false), "—")
+    }
+
+    @MainActor
+    func testStatusSummariesShowOneChipAndHideZeroCounts() {
+        let live = StatusSummaryView.Content.counts([
+            ("异常", 0, .danger), (SessionStatusLabels.replyNeeded, 2, .warning), ("运行中", 5, .info),
+        ])
+        XCTAssertEqual(live, .init(chip: "待回复 2", tone: .warning, details: ["运行中 5"]))
+        XCTAssertEqual(StatusSummaryView.Content.counts([("异常", 0, .danger), ("运行中", 0, .info)]), .init())
+
+        let idle = GithubCiCardView.summary(runs: [], login: "fixture", monitoring: true, busy: false, error: nil)
+        XCTAssertNil(idle.chip)
+        XCTAssertEqual(idle.details, ["@fixture"])
+        let signedOut = GithubCiCardView.summary(runs: [], login: nil, monitoring: false, busy: false, error: "gh missing")
+        XCTAssertEqual(signedOut, .init(chip: "异常", tone: .danger, details: ["未登录"]))
+        let waiting = GithubCiCardView.summary(runs: [], login: nil, monitoring: false, busy: false, error: nil)
+        XCTAssertEqual(waiting.details, ["待启用扫描"])
+        let failed = GithubCiRun(
+            id: 1, repositoryId: 1, repositoryName: "example/repo", status: "completed", conclusion: "failure",
+            htmlUrl: "https://example.invalid/1", updatedAt: "2026-01-01T00:00:00Z"
+        )
+        XCTAssertEqual(
+            GithubCiCardView.summary(runs: [failed], login: "fixture", monitoring: true, busy: false, error: nil),
+            .init(chip: "失败 1", tone: .danger, details: ["@fixture", "1 次运行"])
+        )
+    }
+
+    @MainActor
+    func testJobStatusBadgesAreLocalized() {
+        XCTAssertEqual(
+            ["running", "succeeded", "failed", "unexpected"].map { JobRecordRowView.statusBadge($0).label },
+            ["运行中", "成功", "失败", "状态未知"]
+        )
+    }
+
     @MainActor
     func testMissingTrackedJobPublishesTerminalEntryAndClearsActiveBusyState() async throws {
         let suite = "com.lich13.agenthub.missingjob.\(UUID().uuidString)"

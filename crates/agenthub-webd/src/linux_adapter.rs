@@ -48,10 +48,9 @@ pub(crate) fn start_probe_action_plan(
         json!({"args": spec.args, "action": action.as_rpc_action()}),
     )?;
     let process = probe_service::probe_process_command(state.platform(), config_path, action);
-    let group = spec.exclusive_group.as_deref().unwrap_or(&spec.kind);
     state
         .jobs
-        .start_exclusive_process_job(&spec.kind, &spec.title, process, group)
+        .start_exclusive_process_job(&spec.kind, &spec.title, process, &spec.exclusive_group)
 }
 
 pub(crate) async fn apply_thread_state_action_plan(
@@ -62,18 +61,25 @@ pub(crate) async fn apply_thread_state_action_plan(
     match &plan.action {
         ThreadStateAction::Archive | ThreadStateAction::Restore => {
             let archived = matches!(plan.action, ThreadStateAction::Archive);
-            codex::set_thread_archived(&paths, &plan.thread_id, archived)?;
-            state.db.record_audit(
-                Some(ADMIN_ID),
-                if archived {
-                    "thread.archived"
-                } else {
-                    "thread.restored"
-                },
-                Some("thread"),
-                Some(&plan.thread_id),
-                json!({}),
-            )?;
+            let db = state.db.clone();
+            let thread_id = plan.thread_id.clone();
+            // Moving a large rollout and updating the native index would hold
+            // up every other request on this worker thread.
+            tokio::task::spawn_blocking(move || {
+                codex::set_thread_archived(&paths, &thread_id, archived)?;
+                db.record_audit(
+                    Some(ADMIN_ID),
+                    if archived {
+                        "thread.archived"
+                    } else {
+                        "thread.restored"
+                    },
+                    Some("thread"),
+                    Some(&thread_id),
+                    json!({}),
+                )
+            })
+            .await??;
         }
         ThreadStateAction::Rename { name } => {
             state
@@ -101,7 +107,7 @@ pub(crate) fn start_update_action_plan(
     let spec = plan
         .linux_job
         .ok_or_else(|| anyhow!("Linux update job is unavailable"))?;
-    let process = spec.process_command()?;
+    let process = spec.process;
     // RPC tests must never start an installed updater or prune real backups.
     #[cfg(test)]
     let process = {
@@ -117,13 +123,7 @@ pub(crate) fn start_update_action_plan(
             json!({ "action": format!("{action:?}") }),
         )?;
     }
-    if let Some(group) = spec.exclusive_group.as_deref() {
-        state
-            .jobs
-            .start_exclusive_process_job(&spec.kind, &spec.title, process, group)
-    } else {
-        state
-            .jobs
-            .start_process_job(&spec.kind, &spec.title, process)
-    }
+    state
+        .jobs
+        .start_exclusive_process_job(&spec.kind, &spec.title, process, &spec.exclusive_group)
 }

@@ -3,16 +3,9 @@ use agenthub_core::probe::{ProbeRuntime, ProbeStatus};
 use anyhow::Result;
 
 pub async fn desktop_probe_status_with_state(state: &DesktopState) -> Result<ProbeStatus> {
-    desktop_probe_status_with_options(state, false).await
-}
-
-pub(crate) async fn desktop_probe_status_with_options(
-    state: &DesktopState,
-    force_refresh: bool,
-) -> Result<ProbeStatus> {
     let config = state.refresh_config()?;
     ProbeRuntime::new(config, state.platform().clone())
-        .status_with_db(&state.db, force_refresh)
+        .status_with_db(&state.db)
         .await
 }
 

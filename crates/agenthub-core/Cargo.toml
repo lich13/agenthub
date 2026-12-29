@@ -23,7 +23,6 @@ serde.features = ["rc"]
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
-rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 tokio = { version = "1.37", default-features = false, features = ["macros", "rt", "time", "process", "sync", "io-util"] }
@@ -32,7 +31,7 @@ toml_edit.workspace = true
 url.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
-zstd = "0.14.3"
+zstd = { version = "0.14.3", default-features = false }
 
 [dev-dependencies]
 tokio.workspace = true

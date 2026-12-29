@@ -1,315 +1,144 @@
 use agenthub_core::services::{
     commands,
+    dispatch::SHARED_COMMANDS,
     system::{Capability, HostSurface},
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-const CONTRACT_DTO_OWNER_NAMES: &[&str] = &[
-    "github_ci",
-    "remote",
-    "cleanup",
-    "grok",
-    "jobs",
-    "claude",
-    "antigravity",
-    "dsh",
-    "pi",
-    "plans",
-    "probe",
-    "sessions",
-    "system",
-    "threads",
-    "updates",
-];
+fn read(name: &str) -> Value {
+    let path = format!("{}/../../contracts/{name}", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|err| panic!("{path}: {err}")))
+        .unwrap_or_else(|err| panic!("{path}: {err}"))
+}
 
 fn contract() -> Value {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../contracts/agenthub-contract.json"
-    );
-    let text = std::fs::read_to_string(path)
-        .unwrap_or_else(|err| panic!("contract registry must exist at {path}: {err}"));
-    serde_json::from_str(&text).expect("contract registry must be valid JSON")
+    read("agenthub-contract.json")
 }
 
-fn contract_schema() -> Value {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../contracts/agenthub-contract.schema.json"
-    );
-    let text = std::fs::read_to_string(path)
-        .unwrap_or_else(|err| panic!("contract schema must exist at {path}: {err}"));
-    serde_json::from_str(&text).expect("contract schema must be valid JSON")
+fn actions(contract: &Value) -> &[Value] {
+    contract["actions"].as_array().unwrap()
 }
 
-fn string_set(value: &Value, key: &str) -> BTreeSet<String> {
+fn strings(value: &Value) -> BTreeSet<&str> {
     value
-        .get(key)
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("contract key {key} must be an array"))
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|item| {
-            item.as_str()
-                .unwrap_or_else(|| panic!("contract key {key} entries must be strings"))
-                .to_string()
-        })
+        .map(|item| item.as_str().unwrap())
         .collect()
 }
 
-fn nested_string_set(value: &Value, object_key: &str, key: &str) -> BTreeSet<String> {
-    value
-        .get(object_key)
-        .unwrap_or_else(|| panic!("contract key {object_key} must exist"))
-        .get(key)
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("contract key {object_key}.{key} must be an array"))
+/// Ids of the actions whose `key` is `handler`, or anything at all when `handler` is `None`.
+fn handled<'a>(contract: &'a Value, key: &str, handler: Option<&str>) -> BTreeSet<&'a str> {
+    actions(contract)
         .iter()
-        .map(|item| {
-            item.as_str()
-                .unwrap_or_else(|| {
-                    panic!("contract key {object_key}.{key} entries must be strings")
-                })
-                .to_string()
+        .filter(|action| {
+            action[key]
+                .as_str()
+                .is_some_and(|value| handler.is_none_or(|expected| value == expected))
         })
-        .collect()
-}
-
-fn action_set(contract: &Value, predicate: impl Fn(&Value) -> bool) -> BTreeSet<String> {
-    contract
-        .get("actions")
-        .and_then(Value::as_array)
-        .expect("contract actions must be an array")
-        .iter()
-        .filter(|action| predicate(action))
-        .map(|action| {
-            action
-                .get("id")
-                .and_then(Value::as_str)
-                .expect("contract action id must be a string")
-                .to_string()
-        })
+        .map(|action| action["id"].as_str().unwrap())
         .collect()
 }
 
 #[test]
-fn contract_schema_locks_registry_top_level_shape() {
-    let schema = contract_schema();
-    let required = string_set(&schema, "required");
-    let expected = [
-        "schemaVersion",
-        "hostSurfaces",
-        "capabilities",
-        "capabilitiesByHostSurface",
-        "visual",
-        "actions",
-        "dtoCatalog",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect::<BTreeSet<_>>();
-    assert_eq!(required, expected);
-
-    let properties = schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .expect("contract schema properties must be an object")
-        .keys()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    assert_eq!(properties, expected);
-
-    let action_required = schema
-        .pointer("/$defs/action/required")
-        .and_then(Value::as_array)
-        .expect("contract schema must define required action fields")
-        .iter()
-        .map(|item| {
-            item.as_str()
-                .expect("required action field must be a string")
-                .to_string()
-        })
-        .collect::<BTreeSet<_>>();
+fn contract_schema_locks_the_registry_shape() {
+    let schema = read("agenthub-contract.schema.json");
+    let keys = |value: &Value| -> BTreeSet<String> {
+        value.as_object().unwrap().keys().cloned().collect()
+    };
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(keys(&schema["properties"]), keys(&contract()));
     assert_eq!(
-        action_required,
-        ["id", "kind", "scope", "coreUseCase"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<BTreeSet<_>>()
+        strings(&schema["required"]),
+        keys(&contract()).iter().map(String::as_str).collect()
     );
+    let action = &schema["$defs"]["action"];
+    assert_eq!(action["additionalProperties"], false);
+    assert_eq!(strings(&action["required"]), ["id", "scope"].into());
 }
 
 #[test]
 fn contract_registry_matches_core_host_surfaces_and_capabilities() {
     let contract = contract();
-    let expected_surfaces = HostSurface::ALL
-        .iter()
-        .map(|surface| surface.as_str().to_string())
-        .collect::<BTreeSet<_>>();
-    let expected_capabilities = Capability::all()
-        .iter()
-        .map(|capability| capability.as_str().to_string())
-        .collect::<BTreeSet<_>>();
-
-    assert_eq!(string_set(&contract, "hostSurfaces"), expected_surfaces);
-    assert_eq!(string_set(&contract, "capabilities"), expected_capabilities);
-}
-
-#[test]
-fn contract_registry_capability_matrix_matches_core_policy() {
-    let contract = contract();
+    assert_eq!(
+        strings(&contract["hostSurfaces"]),
+        HostSurface::ALL.iter().map(|s| s.as_str()).collect()
+    );
+    assert_eq!(
+        strings(&contract["capabilities"]),
+        Capability::all().iter().map(|c| c.as_str()).collect()
+    );
+    let matrix = contract["capabilitiesByHostSurface"].as_object().unwrap();
+    assert_eq!(matrix.len(), HostSurface::ALL.len());
     for &surface in HostSurface::ALL {
-        let expected = Capability::all()
-            .iter()
-            .filter(|capability| capability.is_supported_on_surface(surface))
-            .map(|capability| capability.as_str().to_string())
-            .collect::<BTreeSet<_>>();
         assert_eq!(
-            nested_string_set(&contract, "capabilitiesByHostSurface", surface.as_str()),
-            expected,
+            strings(&matrix[surface.as_str()]),
+            Capability::all()
+                .iter()
+                .filter(|capability| capability.is_supported_on_surface(surface))
+                .map(|capability| capability.as_str())
+                .collect(),
             "contract capability matrix drifted for {}",
             surface.as_str()
         );
     }
 }
 
+/// The hosts check the other half: that each answers exactly the actions registered for it.
 #[test]
-fn contract_registry_covers_all_linux_rpc_commands() {
+fn contract_registry_names_the_rpc_allowlist_and_the_shared_table() {
     let contract = contract();
-    let rpc_actions = action_set(&contract, |action| {
-        action
-            .get("linuxRpc")
-            .and_then(Value::as_str)
-            .map(|value| !value.is_empty())
-            .unwrap_or(false)
-    });
-
-    let expected_rpc = commands::ALLOWED_RPC_COMMANDS
-        .iter()
-        .map(|command| command.to_string())
-        .collect::<BTreeSet<_>>();
-
-    assert_eq!(rpc_actions, expected_rpc);
+    let shared = SHARED_COMMANDS.iter().copied().collect::<BTreeSet<_>>();
+    assert_eq!(
+        handled(&contract, "linuxRpc", None),
+        commands::ALLOWED_RPC_COMMANDS.iter().copied().collect()
+    );
+    assert_eq!(handled(&contract, "linuxRpc", Some("core")), shared);
+    assert_eq!(handled(&contract, "ffiHandler", Some("core")), shared);
 }
 
 #[test]
-fn shared_actions_declare_core_linux_rpc_and_ffi_mappings() {
+fn actions_declare_their_hosts_and_payloads() {
     let contract = contract();
-    let actions = contract
-        .get("actions")
-        .and_then(Value::as_array)
-        .expect("contract actions must be an array");
-
-    for action in actions {
-        let id = action
-            .get("id")
-            .and_then(Value::as_str)
-            .expect("contract action id must be a string");
-        let kind = action
-            .get("kind")
-            .and_then(Value::as_str)
-            .expect("contract action kind must be a string");
-        assert_eq!(kind, "rpc", "contract action {id} must use rpc kind");
-        let scope = action
-            .get("scope")
-            .and_then(Value::as_str)
-            .expect("contract action scope must be a string");
-        if let Some(linux_rpc) = action.get("linuxRpc").and_then(Value::as_str) {
-            assert_eq!(
-                linux_rpc, id,
-                "contract action {id} must not introduce a second Linux RPC name"
-            );
-        }
-        match scope {
-            "shared" => {
-                for key in [
-                    "coreUseCase",
-                    "linuxRpc",
-                    "ffiHandler",
-                    "dtoOwner",
-                    "requestDto",
-                    "responseDto",
-                ] {
-                    assert!(
-                        action
-                            .get(key)
-                            .and_then(Value::as_str)
-                            .map(|value| !value.trim().is_empty())
-                            .unwrap_or(false),
-                        "shared action {id} must declare {key}"
-                    );
-                }
-            }
+    let catalog = strings(&contract["dtoCatalog"]);
+    assert_eq!(
+        contract["dtoCatalog"].as_array().unwrap(),
+        &catalog
+            .iter()
+            .map(|name| Value::from(*name))
+            .collect::<Vec<_>>(),
+        "dtoCatalog must be sorted and unique"
+    );
+    let mut ids = BTreeSet::new();
+    for action in actions(&contract) {
+        let id = action["id"].as_str().unwrap();
+        assert!(ids.insert(id), "action {id} is registered twice");
+        let hosts = [&action["linuxRpc"], &action["ffiHandler"]]
+            .iter()
+            .filter(|handler| handler.is_string())
+            .count();
+        match action["scope"].as_str().unwrap() {
+            "shared" => assert_eq!(hosts, 2, "shared action {id} must name both hosts"),
             "host_only" => {
+                assert_eq!(hosts, 1, "host-only action {id} must name one host");
                 assert!(
-                    action
-                        .get("hostOnlyReason")
-                        .and_then(Value::as_str)
-                        .map(|value| !value.trim().is_empty())
-                        .unwrap_or(false),
+                    action["hostOnlyReason"]
+                        .as_str()
+                        .is_some_and(|reason| !reason.trim().is_empty()),
                     "host-only action {id} must declare hostOnlyReason"
                 );
             }
             other => panic!("unsupported action scope {other} for {id}"),
         }
-    }
-}
-
-#[test]
-fn contract_registry_dto_catalog_matches_core_markers() {
-    let contract = contract();
-    let actions = contract
-        .get("actions")
-        .and_then(Value::as_array)
-        .expect("contract actions must be an array");
-    let dto_catalog = contract
-        .get("dtoCatalog")
-        .and_then(Value::as_object)
-        .expect("contract dtoCatalog must be an object");
-    for (dto_key, entry) in dto_catalog {
-        let core = entry
-            .get("core")
-            .and_then(Value::as_str)
-            .expect("contract dtoCatalog entry must declare core");
-        assert_eq!(
-            core, dto_key,
-            "contract dtoCatalog entry {dto_key} core marker must match key"
-        );
-    }
-
-    let core_owners = CONTRACT_DTO_OWNER_NAMES
-        .iter()
-        .map(|name| name.to_string())
-        .collect::<BTreeSet<_>>();
-    for action in actions {
-        let id = action
-            .get("id")
-            .and_then(Value::as_str)
-            .expect("contract action id must be a string");
-        let scope = action
-            .get("scope")
-            .and_then(Value::as_str)
-            .expect("contract action scope must be a string");
-        if scope != "shared" {
-            continue;
-        }
-        let owner = action
-            .get("dtoOwner")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| panic!("contract action {id} must declare dtoOwner"));
-        assert!(
-            core_owners.contains(owner),
-            "contract action {id} uses unknown DTO owner {owner}"
-        );
-        for key in ["requestDto", "responseDto"] {
-            let dto_name = action
-                .get(key)
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| panic!("contract action {id} must declare {key}"));
-            assert!(
-                dto_catalog.contains_key(dto_name),
-                "contract action {id} references unknown DTO {dto_name}"
-            );
+        if action["ffiHandler"].is_string() {
+            for key in ["requestDto", "responseDto"] {
+                let dto = action[key]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("action {id} must declare {key}"));
+                assert!(catalog.contains(dto), "action {id} names unknown DTO {dto}");
+            }
         }
     }
 }

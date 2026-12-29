@@ -1,6 +1,6 @@
-use super::{ok, ApiResponse};
 use crate::{linux_adapter, state::AppState};
 use agenthub_core::services::{
+    dispatch::{encode, Reply},
     system::{require_capability, Capability},
     updates::{self as update_service, UpdateAction},
 };
@@ -9,15 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
 
-pub(crate) async fn system_capabilities(state: AppState) -> ApiResponse {
-    ok(
-        agenthub_core::services::use_cases::AgentHubUseCases::new(state.platform())
-            .system()
-            .runtime_capabilities(),
-    )
-}
-
-pub(crate) async fn system_update_status(state: AppState) -> ApiResponse {
+pub(super) async fn update_status(state: &AppState) -> Reply {
     let (latest, net_error) = if state.is_test_sandbox() {
         (None, None)
     } else {
@@ -49,7 +41,7 @@ pub(crate) async fn system_update_status(state: AppState) -> ApiResponse {
                 .or_else(|| (!full.output.trim().is_empty()).then_some(full.output))
         });
     let last_error = job_error.or(net_error);
-    ok(update_service::update_status(
+    encode(&update_service::update_status(
         state.platform(),
         latest.as_deref(),
         last_error.as_deref(),
@@ -84,22 +76,22 @@ async fn github_latest_release(owner: &str, repo: &str) -> AnyhowResult<String> 
     Ok(release.tag_name)
 }
 
-pub(crate) async fn start_update_action(
-    state: AppState,
+pub(super) async fn start_update(
+    state: &AppState,
     action: UpdateAction,
     audit_action: Option<&str>,
-) -> ApiResponse {
-    let platform = state.platform().clone();
+) -> Reply {
+    let platform = state.platform();
     require_capability(
-        &platform,
+        platform,
         match action {
             UpdateAction::Prune => Capability::PruneBackups,
             UpdateAction::Check | UpdateAction::Install => Capability::LinuxUpdateJob,
         },
     )?;
-    let plan = update_service::plan_update_action(&platform, action)?;
-    let id = linux_adapter::start_update_action_plan(&state, plan, audit_action)?;
-    ok(json!({"job_id": id}))
+    let plan = update_service::plan_update_action(platform, action)?;
+    let id = linux_adapter::start_update_action_plan(state, plan, audit_action)?;
+    encode(&json!({"job_id": id}))
 }
 
 #[cfg(test)]
@@ -138,7 +130,7 @@ mod tests {
         }
 
         let state = AppState::new(config, db.clone()).with_test_sandbox(root.clone());
-        let raw = system_update_status(state.clone()).await.unwrap();
+        let raw = update_status(&state).await.unwrap();
         let resp: Value = serde_json::from_str(raw.get()).unwrap();
         assert_eq!(resp["state"], "failed");
         assert!(resp["failure_category"].as_str().is_some());
@@ -148,7 +140,7 @@ mod tests {
             .unwrap();
         db.finish_job("upd-ok-2", "succeeded", Some(0), None)
             .unwrap();
-        let cleared_raw = system_update_status(state).await.unwrap();
+        let cleared_raw = update_status(&state).await.unwrap();
         let cleared: Value = serde_json::from_str(cleared_raw.get()).unwrap();
         assert_ne!(cleared["state"], "failed");
         let _ = std::fs::remove_dir_all(root);

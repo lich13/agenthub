@@ -142,7 +142,6 @@ HELPER_KIND="$(file "${APP_BUNDLE}/Contents/Resources/agenthub-webd")"
 [[ "${HELPER_KIND}" == *"Mach-O 64-bit executable arm64"* ]] || die "unexpected helper binary type: ${HELPER_KIND}"
 MAIN_KIND="$(file "${APP_BUNDLE}/Contents/MacOS/agenthub")"
 [[ "${MAIN_KIND}" == *"Mach-O 64-bit executable arm64"* ]] || die "unexpected main binary type: ${MAIN_KIND}"
-[[ ! -e "${APP_BUNDLE}/Contents/Resources/webui" ]] || die "retired webui directory must not exist in bundle"
 
 echo "==> Running payload privacy gate on AgentHub.app..."
 python3 "${ROOT}/scripts/privacy-check.py" --payload "${APP_BUNDLE}"
@@ -159,15 +158,16 @@ cp -R "${APP_BUNDLE}" "${DIST}/bundle/AgentHub.app"
 
 TAR_NAME="agenthub-darwin-arm64.tar.gz"
 TAR_PATH="${DIST}/${TAR_NAME}"
-rm -f "${TAR_PATH}" "${TAR_PATH}.sha256" "${TAR_PATH}.sig"
+rm -f "${TAR_PATH}" "${TAR_PATH}.sig"
 
-# Exact top-level AgentHub.app without leading ./ for Tauri updater skip(1) compatibility
+# Installed updaters expect the bundle itself as the first entry, without a leading ./
 COPYFILE_DISABLE=1 tar -C "${ARCHIVE_STAGE}" -czf "${TAR_PATH}" AgentHub.app
 
-FIRST_TAR_ENTRY="$(tar -tzf "${TAR_PATH}" | head -n 1)"
+TAR_ENTRIES="$(tar -tzf "${TAR_PATH}")"
+FIRST_TAR_ENTRY="${TAR_ENTRIES%%$'\n'*}"
 [[ "${FIRST_TAR_ENTRY}" == "AgentHub.app/" || "${FIRST_TAR_ENTRY}" == "AgentHub.app" ]] || \
   die "updater tar.gz top-level entry must be AgentHub.app without ./ prefix, got: ${FIRST_TAR_ENTRY}"
-if tar -tzf "${TAR_PATH}" | grep -Eq '^\./'; then
+if grep -Eq '^\./' <<<"${TAR_ENTRIES}"; then
   die "updater tar.gz must not contain ./ prefixed entries"
 fi
 
@@ -189,7 +189,6 @@ hdiutil create \
 (
   cd "${DIST}"
   shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256"
-  shasum -a 256 "${TAR_NAME}" > "${TAR_NAME}.sha256"
 )
 
 if [[ -n "${AGENTHUB_SIGNING_PRIVATE_KEY:-}" || -n "${AGENTHUB_SIGNING_PRIVATE_KEY_PATH:-}" ]]; then

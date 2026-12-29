@@ -1,5 +1,6 @@
 pub mod cleanup;
 pub mod commands;
+pub mod dispatch;
 pub mod jobs;
 pub mod plans;
 pub mod probe;

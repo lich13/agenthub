@@ -8,8 +8,8 @@ AgentHub（底层包标识 `com.lich13.agenthub`）follows a quiet, refined read
 
 - Navigation starts with the cross-provider `工作区` hub (`LucideIcon(.folderGit2)`), followed by Codex, Claude Code, Grok Build, Grok Bot (local only), Antigravity, DeepSeek Harness, Pi, Probe and settings.
 - Desktop uses a `196pt` navigation rail (collapsible to `48pt`), a `296pt` task list (`276pt` inner content edge aligned across header, search bar and session cards with zero workspace-title truncation) and a centered message column up to `768pt` within a `1000×680` minimum window (`<=767pt` legacy WebUI mobile top/bottom bars are retired; `<960pt` subagent overlay drawer, `<880pt` Probe compact grid/Hook row stacking, and narrow reading-column insets remain). Working-directory (`cwd`) labels across list rows, workspace group headers, stage headers and subagent drawers use `11.5pt` system body font with `-0.001pt` kerning (suppressing CoreText automatic CJK–ASCII `/` gaps) and middle truncation.
-- `工作区` concurrently aggregates Codex, Claude Code, Grok Build, Antigravity, DeepSeek Harness and Pi sessions grouped by canonical workspace root (NFC normalized, case-sensitive, coalescing `.git` worktrees under `parent/repo` with relative `worktree · <name>` row subtitles and `.unassigned` last), prefixing each row with a `14pt` brand icon and mounting the selected provider's native reading stage. The six coding-agent workspaces also provide a `按工作区分组 ↔ 平铺时间流` toggle and a custom `AgentHubTaskMenuPresenter` workspace filter (with boundary-safe `包含子目录` matching); collapsing a workspace group immediately prunes hidden selections, and `Shift+Click` / `⌘A` follow expanded visual order.
-- Search, provider changes, workspace-filter changes and status changes clear batch selection. The list shows the selected count and splits archive/restore into batches of 100 explicit keys. Menus support keyboard navigation and restore focus after dialogs.
+- `工作区` concurrently aggregates Codex, Claude Code, Grok Build, Antigravity, DeepSeek Harness and Pi sessions grouped by canonical workspace root (NFC normalized, case-sensitive, coalescing `.git` worktrees under `parent/repo` with relative `worktree · <name>` row subtitles and `.unassigned` last), prefixing each row with a `14pt` brand icon and mounting the selected provider's native reading stage. The six coding-agent workspaces also provide a `按工作区分组 ↔ 平铺时间流` toggle, remembered per page, and a native-menu workspace filter (with boundary-safe `包含子目录` matching); collapsing a workspace group immediately prunes hidden selections, and `Shift+Click` / `⌘A` follow expanded visual order.
+- Search, provider changes, workspace-filter changes and status changes clear batch selection. The list shows the selected count and splits archive/restore into batches of 100 explicit keys. Menus are native `NSMenu`s; focus returns to where it was after menus and dialogs close.
 - Running Codex, Claude Code and Grok sessions use the same spinner, accessibility label and reduced-motion behavior. Unknown state remains text.
 - Codex, Claude Code, Grok, Antigravity, DSH and Pi pair native calls/results and coalesce consecutive reasoning, confirmed tool-loop transition commentary and tool executions within a turn into one process group at the original position; final/pending replies, Plans, questions and history markers end a group. A muted icon row names the activity and shows operation/failure counts even when closed; process groups containing thinking stay closed by default even when a tool failed (highlighting the failure pill on the summary row), while tool-only non-instruction failed groups open. Inside an opened process group that also contains tools or multiple segments, each thinking/commentary item uses a compact `32pt` second-level disclosure row showing a single-line snippet, whereas single-segment pure thinking groups open directly. Standalone thinking rows always start closed regardless of running state. Disclosure choices use monotonic sequence numbers synced across step aliases and isolated by `sessionScopeKey`, surviving reverse pagination, group merges, polling and session switches.
 - Visible assistant replies in all three providers expose a compact copy button that copies Markdown after structured memory metadata is removed. Codex and Grok plan cards add copy and title-named Markdown download actions. Provider list rows enter inline rename on double-click; Enter or blur saves and Escape cancels, while activity-protected or archived rows remain read-only. After a failed save, blurring with the unchanged draft closes the editor without resubmitting; Enter retries.
@@ -35,11 +35,15 @@ Light: `--bg-rail: #f8f9fb`, `--bg-surface: #f3f5f8`, `--bg-stage: #ffffff`, `--
 
 Dark: `--bg-rail: #111318`, `--bg-surface: #1b1f27`, `--bg-stage: #161920`, `--bg-elevated: #222731`, `--user-bubble: #262d3d`, `--bg-selected: #2a313d`, `--text-primary: #f8fafc`, `--text-muted: #94a3b8`, `--border-subtle: #262c36`.
 
+Corner radii come from four steps in `CornerRadius`: 6 (icon tiles, checkboxes, inline tags), 8 (buttons, fields, list rows and cards inside a panel), 12 (panels) and 16 (dialogs). Capsules, brand artwork and the user bubble keep their own shapes. Full-width pages (Probe, settings) share one centered column and a 22pt semibold title that starts at the same height.
+
+Buttons, session rows and navigation rows show a hover fill and a stronger pressed fill; disabled controls show neither, and the short fade is skipped with reduced motion.
+
 Use system fonts, stable control sizes and at least 4.5:1 text contrast. Focus indicators and essential borders meet 3:1. Long titles and paths wrap; only code and tables scroll horizontally.
 
 ## Verification
 
-Automated Swift 6 offscreen render & parity checks (`AGENTHUB_RENDER_TESTS=1 swift test --package-path macos`) cover Light and Dark themes, workspace accent sRGB accuracy, `1280×820` layout geometry, full-data `ReaderSelectableTextView` glyph ink presence, process/tool/context disclosures, reverse-pagination pixel anchor locking, custom context menus, Plan export and provider empty states. The installed native macOS `AgentHub.app` is the desktop surface; remote checks use the same App through SSH and explicit deployment inputs.
+Automated Swift 6 offscreen render & parity checks (`AGENTHUB_RENDER_TESTS=1 swift test --package-path macos`) cover Light and Dark themes, workspace accent sRGB accuracy, `1280×820` layout geometry, full-data `ReaderSelectableTextView` glyph ink presence, process/tool/context disclosures, reverse-pagination pixel anchor locking, native menu contents, Plan export and provider empty states. The installed native macOS `AgentHub.app` is the desktop surface; remote checks use the same App through SSH and explicit deployment inputs.
 
 ## Machine scope
 
@@ -53,7 +57,9 @@ Claude Code keeps a fixed navigation entry on both machine targets. Missing nati
 
 ## 线程菜单、清理与窗口
 
-线程项右键立即在指针处打开共享操作菜单，不改变当前详情。省略号、Shift+F10 和菜单键使用同一动作列表；Escape、外部点击和列表滚动关闭，菜单在视口边缘自动避让。复制、改名、归档和永久删除都有明确目标，批量模式不混入右键操作。
+线程项右键立即在指针处打开操作菜单，不改变当前详情。右键、省略号、Shift+F10 和菜单键使用同一动作列表，工作区筛选也用同一套菜单；全部为系统原生 `NSMenu`，键盘操作、关闭和屏幕边缘避让由系统处理。停用项保留在原位，原因显示在悬停提示中；危险操作单独成组、图标为红色，执行前仍有一次确认。键盘打开的菜单作用于当前打开的会话，多选两项以上时作用于所选项；批量模式不混入单项操作。
+
+应用菜单提供「关于 AgentHub」「设置…」（⌘,）与「关闭窗口」（⌘W，仅隐藏窗口）。
 
 六个 Provider 通过共享选择逻辑处理行点击：⌘ 进入多选并切换目标，普通点击退出多选并仅打开当前项；Shift 按可见顺序追加连续区间，连续 Shift 保留锚点，无有效锚点仅选当前项。键盘生成的点击忽略修饰键，Ctrl 点击仍打开菜单。点击行显式聚焦，⌘/Ctrl+A 与 macOS Edit → Select All 共用当前列表或选择操作栏的全选动作，仅覆盖已加载的筛选结果；归档范围独立，输入控件和弹窗保留自身文字操作。保留全部已有选择；归档、恢复按 100 项分批执行；机器、Provider、筛选和退出多选清除选择及锚点，轮询不自动选择新项。
 
@@ -101,7 +107,9 @@ SSH 连接、认证和安装错误就地显示，不自动切回本机。需要�
 
 ## 说明精简
 
-子智能体汇总和列表移除通用完整性说明。清理面板移除标题下的重复描述，状态标记保持右对齐；具体错误和逐项处理结果仍就地展示。
+子智能体汇总和列表移除通用完整性说明。清理面板标题右侧只有一个状态标记，扫描后以一行摘要说明已选范围、可清理项数与预计释放空间；各范围只显示自己的数量与大小，可清理时才出现勾选框。具体错误和逐项处理结果仍就地展示。
+
+Probe 与 GitHub CI 的每个面板标题和每一行最多一个状态胶囊，取最需要处理的状态；数量、账号、地址、去重等其余信息用灰色文字，零值不显示，首次读取完成前显示“正在读取…”而不是未安装或空列表。
 
 ## 完整指令与通知
 
@@ -146,6 +154,6 @@ Bark 地址保存和投递共用安全校验；无效配置在既有错误位置
 
 ## GitHub CI
 
-Probe 标题下第一块放置全宽可折叠 GitHub CI 面板（默认展开，支持手动收起为 `48pt`）：顶栏展示账号、运行数与失败胶囊及独立刷新／局部保存按钮；展开后在桌面宽度以单行 `36pt` 排列监控开关、过滤 Bot 开关与仓库选择器（点击展开搜索框与上限 `180pt` 的有界滚动仓库胶囊列表），窄窗口自动换行；下方运行列表采用上限 `260pt` 的有界内部滚动容器（少量运行紧贴实际高度无留白，多条运行支持触控板内层惯性并在首尾触边及外层飞掠惯性时无缝透传外层页面）。先筛选仓库再按更新时间最多展示 20 条，不增加说明文字。控件和元数据统一 13px 系统字体，工作流标题 14px；沿用状态标签和现有面板间距，不增加说明小字。每条显示工作流、仓库、分支、短提交、状态、时间及 GitHub 链接，工作流长名称换行，元数据长名称省略并保留完整悬停内容。切换机器隔离账号、列表、筛选与未保存开关。
+Probe 标题下第一块放置全宽可折叠 GitHub CI 面板（默认展开，支持手动收起为 `48pt`）：顶栏以灰字展示账号与运行数，仅在异常或失败时出现一个胶囊，另有独立刷新／局部保存按钮；展开后在桌面宽度以单行 `36pt` 排列监控开关、过滤 Bot 开关与仓库选择器（点击展开搜索框与上限 `180pt` 的有界滚动仓库胶囊列表），窄窗口自动换行；下方运行列表采用上限 `260pt` 的有界内部滚动容器（少量运行紧贴实际高度无留白，多条运行支持触控板内层惯性并在首尾触边及外层飞掠惯性时无缝透传外层页面）。先筛选仓库再按更新时间最多展示 20 条，不增加说明文字。控件和元数据统一 13px 系统字体，工作流标题 14px；沿用状态标签和现有面板间距，不增加说明小字。每条显示工作流、仓库、分支、短提交、状态、时间及 GitHub 链接，工作流长名称换行，元数据长名称省略并保留完整悬停内容。切换机器隔离账号、列表、筛选与未保存开关。
 
 CI 的成功、失败及超时通过 Bark 和 macOS 通知展示机器、仓库、工作流、分支及短提交；排队与运行中只在列表展示。Mac 通知沿用监控开关，后台和最小化期间有效，点击进入对应 GitHub 运行。

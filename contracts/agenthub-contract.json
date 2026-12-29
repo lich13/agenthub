@@ -30,1147 +30,178 @@
       "grokbot_notifications"
     ]
   },
-  "visual": {
-    "theme": "system prefers-color-scheme; root-only semantic tokens; text >=4.5:1 and essential controls/focus >=3:1",
-    "layout": "196px navigation; 48px collapsed rail; 296px list; 768px reading column; one 767px mobile breakpoint",
-    "taskFilters": [
-      "全部",
-      "运行中",
-      "待回复",
-      "异常",
-      "归档"
-    ],
-    "interaction": "read-only history; explicit archive restoration; keyboard menus and focus-return dialogs; visible-only polling with started-job tracking",
-    "navigation": [
-      "Codex",
-      "Claude Code",
-      "Grok Build",
-      "Antigravity",
-      "DeepSeek Harness",
-      "Pi",
-      "Probe",
-      "设置"
-    ],
-    "corePanelTitles": [
-      "更新与维护",
-      "执行记录",
-      "全平台线程清理",
-      "Codex 账号隔离"
-    ],
-    "actionLabels": {
-      "dryRun": "Dry-run",
-      "archiveCleanup": "清理归档",
-      "archiveConfirm": "确认清理归档",
-      "hiddenDryRun": "扫描隐藏线程",
-      "hiddenCleanup": "清理隐藏线程",
-      "hiddenConfirm": "确认清理隐藏",
-      "unifiedDryRun": "全平台扫描预览",
-      "unifiedCleanup": "一键清理所选平台",
-      "unifiedConfirm": "确认清理所选",
-      "copyThreadId": "复制线程 ID"
-    },
-    "disabledStates": {
-      "renameArchivedThread": "取消归档后可改名",
-      "updateInstallWithoutAvailableVersion": "更新按钮仅在已确认有新版本时显示",
-      "cleanupArmBeforeDryRun": "cleanup arm disabled until dry-run returns candidates",
-      "cleanupConfirmBeforeArmed": "cleanup execute disabled until confirmation is armed",
-      "cleanupDuringMutation": "cleanup controls disabled while dry-run or execute is pending"
-    },
-    "desktopOnly": [
-      "远程连接",
-      "本机",
-      "远程机器",
-      "Grok Bot"
-    ],
-    "forbidden": {
-      "desktopEmbedded": [
-        "登录",
-        "Turnstile",
-        "修改密码"
-      ]
-    },
-    "remoteApiOnly": [
-      "服务更新",
-      "清理更新备份"
-    ]
-  },
   "actions": [
-    {
-      "id": "system.capabilities",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "system.capabilities",
-      "linuxRpc": "system.capabilities",
-      "ffiHandler": "dispatch::maintenance::system_capabilities",
-      "dtoOwner": "system",
-      "requestDto": "NoRequest",
-      "responseDto": "SystemCapabilitiesResponse"
-    },
-    {
-      "id": "threads.list",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "threads.list",
-      "linuxRpc": "threads.list",
-      "ffiHandler": "dispatch::conversations::threads_list",
-      "dtoOwner": "threads",
-      "requestDto": "NoRequest",
-      "responseDto": "ThreadsListResponse"
-    },
-    {
-      "id": "threads.detail",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "threads.detail",
-      "linuxRpc": "threads.detail",
-      "ffiHandler": "dispatch::conversations::threads_detail",
-      "dtoOwner": "threads",
-      "requestDto": "NoRequest",
-      "responseDto": "ThreadsDetailResponse"
-    },
-    {
-      "id": "threads.subagentDetail",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "threads.subagent_detail",
-      "linuxRpc": "threads.subagentDetail",
-      "ffiHandler": "dispatch::conversations::threads_subagent_detail",
-      "dtoOwner": "threads",
-      "requestDto": "SubagentDetailRequest",
-      "responseDto": "SubagentDetailResponse"
-    },
-    {
-      "id": "threads.blocks",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "threads.blocks",
-      "linuxRpc": "threads.blocks",
-      "ffiHandler": "dispatch::conversations::threads_blocks",
-      "dtoOwner": "threads",
-      "requestDto": "NoRequest",
-      "responseDto": "ThreadsBlocksResponse"
-    },
-    {
-      "id": "threads.archive",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "threads.archive",
-      "linuxRpc": "threads.archive",
-      "ffiHandler": "dispatch::conversations::threads_archive",
-      "dtoOwner": "threads",
-      "requestDto": "NoRequest",
-      "responseDto": "ThreadsArchiveResponse"
-    },
-    {
-      "id": "threads.restore",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "threads.restore",
-      "linuxRpc": "threads.restore",
-      "ffiHandler": "dispatch::conversations::threads_restore",
-      "dtoOwner": "threads",
-      "requestDto": "NoRequest",
-      "responseDto": "ThreadsRestoreResponse"
-    },
-    {
-      "id": "threads.rename",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "threads.rename",
-      "linuxRpc": "threads.rename",
-      "ffiHandler": "dispatch::conversations::threads_rename",
-      "dtoOwner": "threads",
-      "requestDto": "NoRequest",
-      "responseDto": "ThreadsRenameResponse"
-    },
-    {
-      "id": "threads.accountScopeStatus",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "threads.account_scope_status",
-      "linuxRpc": "threads.accountScopeStatus",
-      "ffiHandler": "dispatch::conversations::threads_account_scope_status",
-      "dtoOwner": "threads",
-      "requestDto": "NoRequest",
-      "responseDto": "CodexAccountScopeStatus"
-    },
-    {
-      "id": "threads.accountScopeClear",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "threads.account_scope_clear",
-      "linuxRpc": "threads.accountScopeClear",
-      "ffiHandler": "dispatch::conversations::threads_account_scope_clear",
-      "dtoOwner": "threads",
-      "requestDto": "NoRequest",
-      "responseDto": "CodexAccountScopeResult"
-    },
-    {
-      "id": "jobs.list",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "jobs.list",
-      "linuxRpc": "jobs.list",
-      "ffiHandler": "dispatch::maintenance::jobs_list",
-      "dtoOwner": "jobs",
-      "requestDto": "NoRequest",
-      "responseDto": "JobsListResponse"
-    },
-    {
-      "id": "jobs.detail",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "jobs.detail",
-      "linuxRpc": "jobs.detail",
-      "ffiHandler": "dispatch::maintenance::jobs_detail",
-      "dtoOwner": "jobs",
-      "requestDto": "DesktopJobDetailRequest",
-      "responseDto": "JobsDetailResponse"
-    },
-    {
-      "id": "probe.status",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "probe.status",
-      "linuxRpc": "probe.status",
-      "ffiHandler": "dispatch::maintenance::probe_status",
-      "dtoOwner": "probe",
-      "requestDto": "ProbeStatusRequest",
-      "responseDto": "ProbeStatusResponse"
-    },
-    {
-      "id": "probe.settings.get",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "probe.settings.get",
-      "linuxRpc": "probe.settings.get",
-      "ffiHandler": "dispatch::maintenance::probe_settings_get",
-      "dtoOwner": "probe",
-      "requestDto": "NoRequest",
-      "responseDto": "ProbeSettingsGetResponse"
-    },
-    {
-      "id": "probe.settings.save",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "probe.settings.save",
-      "linuxRpc": "probe.settings.save",
-      "ffiHandler": "dispatch::maintenance::probe_settings_save",
-      "dtoOwner": "probe",
-      "requestDto": "ProbeSettingsSaveRequest",
-      "responseDto": "ProbeSettingsSaveResponse"
-    },
-    {
-      "id": "probe.events",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "probe.events",
-      "linuxRpc": "probe.events",
-      "ffiHandler": "dispatch::maintenance::probe_events",
-      "dtoOwner": "probe",
-      "requestDto": "NoRequest",
-      "responseDto": "ProbeEventsResponse"
-    },
-    {
-      "id": "probe.barkTest",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "probe.barkTest",
-      "linuxRpc": "probe.barkTest",
-      "ffiHandler": "dispatch::maintenance::probe_bark_test",
-      "dtoOwner": "probe",
-      "requestDto": "NoRequest",
-      "responseDto": "ProbeBarkTestResponse"
-    },
-    {
-      "id": "probe.installHooks",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "probe.installHooks",
-      "linuxRpc": "probe.installHooks",
-      "ffiHandler": "dispatch::maintenance::probe_install_hooks",
-      "dtoOwner": "probe",
-      "requestDto": "NoRequest",
-      "responseDto": "ProbeInstallHooksResponse"
-    },
-    {
-      "id": "probe.removeHooks",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "probe.removeHooks",
-      "linuxRpc": "probe.removeHooks",
-      "ffiHandler": "dispatch::maintenance::probe_remove_hooks",
-      "dtoOwner": "probe",
-      "requestDto": "NoRequest",
-      "responseDto": "ProbeRemoveHooksResponse"
-    },
-    {
-      "id": "updates.status",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "updates.status",
-      "linuxRpc": "updates.status",
-      "ffiHandler": "dispatch::maintenance::updates_status",
-      "dtoOwner": "updates",
-      "requestDto": "NoRequest",
-      "responseDto": "UpdatesStatusResponse"
-    },
-    {
-      "id": "updates.check",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "updates.check",
-      "linuxRpc": "updates.check",
-      "ffiHandler": "dispatch::maintenance::updates_check",
-      "dtoOwner": "updates",
-      "requestDto": "NoRequest",
-      "responseDto": "UpdatesCheckResponse"
-    },
-    {
-      "id": "updates.install",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "updates.install",
-      "linuxRpc": "updates.install",
-      "ffiHandler": "dispatch::maintenance::updates_install",
-      "dtoOwner": "updates",
-      "requestDto": "NoRequest",
-      "responseDto": "UpdatesInstallResponse"
-    },
-    {
-      "id": "updates.prune",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "updates.prune",
-      "linuxRpc": "updates.prune",
-      "hostOnlyReason": "Linux server release backup prune only; app updater must not expose Linux prune"
-    },
-    {
-      "id": "cleanup.unifiedDryRun",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "cleanup.unifiedDryRun",
-      "linuxRpc": "cleanup.unifiedDryRun",
-      "ffiHandler": "dispatch::maintenance::cleanup_unified_dry_run",
-      "dtoOwner": "cleanup",
-      "requestDto": "UnifiedCleanupDryRunRequest",
-      "responseDto": "UnifiedCleanupPlan"
-    },
-    {
-      "id": "cleanup.unifiedExecute",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "cleanup.unifiedExecute",
-      "linuxRpc": "cleanup.unifiedExecute",
-      "ffiHandler": "dispatch::maintenance::cleanup_unified_execute",
-      "dtoOwner": "cleanup",
-      "requestDto": "UnifiedCleanupExecuteRequest",
-      "responseDto": "UnifiedCleanupResult"
-    },
-    {
-      "id": "cleanup.hiddenDryRun",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "cleanup.hiddenDryRun",
-      "linuxRpc": "cleanup.hiddenDryRun",
-      "ffiHandler": "dispatch::maintenance::cleanup_hidden_dry_run",
-      "dtoOwner": "cleanup",
-      "requestDto": "HiddenScanRequest",
-      "responseDto": "CleanupHiddenDryRunResponse"
-    },
-    {
-      "id": "grok.list",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "grok.list",
-      "linuxRpc": "grok.list",
-      "ffiHandler": "dispatch::providers::grok_list",
-      "dtoOwner": "grok",
-      "requestDto": "GrokListRequest",
-      "responseDto": "GrokListResponse"
-    },
-    {
-      "id": "grok.detail",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "grok.detail",
-      "linuxRpc": "grok.detail",
-      "ffiHandler": "dispatch::providers::grok_detail",
-      "dtoOwner": "grok",
-      "requestDto": "GrokSessionRequest",
-      "responseDto": "GrokDetailResponse"
-    },
-    {
-      "id": "grok.rename",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "grok.rename",
-      "linuxRpc": "grok.rename",
-      "ffiHandler": "dispatch::providers::grok_rename",
-      "dtoOwner": "grok",
-      "requestDto": "GrokRenameRequest",
-      "responseDto": "GrokMutationResponse"
-    },
-    {
-      "id": "grok.deletePreview",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "grok.delete_preview",
-      "linuxRpc": "grok.deletePreview",
-      "ffiHandler": "dispatch::providers::grok_delete_preview",
-      "dtoOwner": "grok",
-      "requestDto": "GrokSessionRequest",
-      "responseDto": "GrokDeletePreview"
-    },
-    {
-      "id": "grok.deleteExecute",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "grok.delete_execute",
-      "linuxRpc": "grok.deleteExecute",
-      "ffiHandler": "dispatch::providers::grok_delete_execute",
-      "dtoOwner": "grok",
-      "requestDto": "GrokDeleteRequest",
-      "responseDto": "GrokDeleteResult"
-    },
-    {
-      "id": "sessions.bulkPreview",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "sessions.bulk_preview",
-      "linuxRpc": "sessions.bulkPreview",
-      "ffiHandler": "dispatch::conversations::sessions_bulk_preview",
-      "dtoOwner": "sessions",
-      "requestDto": "SessionBatchRequest",
-      "responseDto": "SessionBatchPreview"
-    },
-    {
-      "id": "sessions.bulkExecute",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "sessions.bulk_execute",
-      "linuxRpc": "sessions.bulkExecute",
-      "ffiHandler": "dispatch::conversations::sessions_bulk_execute",
-      "dtoOwner": "sessions",
-      "requestDto": "SessionBatchExecuteRequest",
-      "responseDto": "SessionBatchResult"
-    },
-    {
-      "id": "sessions.attachmentRead",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "sessions.attachment_read",
-      "linuxRpc": "sessions.attachmentRead",
-      "ffiHandler": "dispatch::conversations::sessions_attachment_read",
-      "dtoOwner": "sessions",
-      "requestDto": "SessionAttachmentRequest",
-      "responseDto": "SessionAttachmentResponse"
-    },
-    {
-      "id": "sessions.search",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "sessions.search",
-      "linuxRpc": "sessions.search",
-      "ffiHandler": "dispatch::conversations::sessions_search",
-      "dtoOwner": "sessions",
-      "requestDto": "SessionSearchRequest",
-      "responseDto": "SessionSearchResponse"
-    },
-    {
-      "id": "remote.get",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "desktop.remote.get",
-      "ffiHandler": "dispatch::connections::remote_get",
-      "dtoOwner": "remote",
-      "requestDto": "NoRequest",
-      "responseDto": "RemoteConnectionView",
-      "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"
-    },
-    {
-      "id": "remote.install",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "desktop.remote.install",
-      "ffiHandler": "dispatch::connections::remote_install",
-      "dtoOwner": "remote",
-      "requestDto": "RemoteConnectionCredentials",
-      "responseDto": "RemoteConnectionView",
-      "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"
-    },
-    {
-      "id": "remote.sshHosts",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "desktop.remote.sshHosts",
-      "ffiHandler": "dispatch::connections::remote_ssh_hosts",
-      "dtoOwner": "remote",
-      "requestDto": "NoRequest",
-      "responseDto": "SshHostList",
-      "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"
-    },
-    {
-      "id": "remote.sshDelete",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "desktop.remote.sshDelete",
-      "ffiHandler": "dispatch::connections::remote_ssh_delete",
-      "dtoOwner": "remote",
-      "requestDto": "SshDeleteRequest",
-      "responseDto": "RemoteConnectionView",
-      "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"
-    },
-    {
-      "id": "remote.verify",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "desktop.remote.verify",
-      "ffiHandler": "dispatch::connections::remote_verify",
-      "dtoOwner": "remote",
-      "requestDto": "RemoteConnectionCredentials",
-      "responseDto": "SystemCapabilitiesResponse",
-      "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"
-    },
-    {
-      "id": "remote.save",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "desktop.remote.save",
-      "ffiHandler": "dispatch::connections::remote_save",
-      "dtoOwner": "remote",
-      "requestDto": "RemoteConnectionCredentials",
-      "responseDto": "RemoteConnectionView",
-      "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"
-    },
-    {
-      "id": "remote.remove",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "desktop.remote.remove",
-      "ffiHandler": "dispatch::connections::remote_remove",
-      "dtoOwner": "remote",
-      "requestDto": "RemoteRevisionRequest",
-      "responseDto": "RemoteConnectionView",
-      "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"
-    },
-    {
-      "id": "remote.select",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "desktop.remote.select",
-      "ffiHandler": "dispatch::connections::remote_select",
-      "dtoOwner": "remote",
-      "requestDto": "RemoteSelectionRequest",
-      "responseDto": "RemoteConnectionView",
-      "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"
-    },
-    {
-      "id": "remote.invoke",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "desktop.remote.invoke",
-      "ffiHandler": "dispatch::connections::remote_invoke",
-      "dtoOwner": "remote",
-      "requestDto": "RemoteInvokeRequest",
-      "responseDto": "RemoteInvokeResponse",
-      "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"
-    },
-    {
-      "id": "plans.save",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "desktop.plans.save",
-      "ffiHandler": "dispatch::conversations::plans_save",
-      "dtoOwner": "plans",
-      "requestDto": "PlanSaveRequest",
-      "responseDto": "PlanSaveResult",
-      "hostOnlyReason": "Save a sanitized Markdown filename in the local Downloads directory, including while viewing a remote machine; never a server operation"
-    },
-    {
-      "id": "claude.list",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "claude.list",
-      "linuxRpc": "claude.list",
-      "ffiHandler": "dispatch::providers::claude_list",
-      "dtoOwner": "claude",
-      "requestDto": "ClaudeListRequest",
-      "responseDto": "ClaudeListResponse"
-    },
-    {
-      "id": "claude.detail",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "claude.detail",
-      "linuxRpc": "claude.detail",
-      "ffiHandler": "dispatch::providers::claude_detail",
-      "dtoOwner": "claude",
-      "requestDto": "ClaudeDetailRequest",
-      "responseDto": "ClaudeDetailResponse"
-    },
-    {
-      "id": "claude.ownershipDiagnostics",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "claude.ownership_diagnostics",
-      "ffiHandler": "dispatch::providers::claude_ownership_diagnostics",
-      "dtoOwner": "claude",
-      "requestDto": "ClaudeSessionRequest",
-      "responseDto": "ClaudeOwnershipDiagnostics",
-      "hostOnlyReason": "Local read-only native process ownership diagnostics; never exposed through Linux RPC or remote forwarding."
-    },
-    {
-      "id": "claude.rename",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "claude.rename",
-      "linuxRpc": "claude.rename",
-      "ffiHandler": "dispatch::providers::claude_rename",
-      "dtoOwner": "claude",
-      "requestDto": "ClaudeRenameRequest",
-      "responseDto": "ClaudeMutationResponse"
-    },
-    {
-      "id": "claude.deletePreview",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "claude.delete_preview",
-      "linuxRpc": "claude.deletePreview",
-      "ffiHandler": "dispatch::providers::claude_delete_preview",
-      "dtoOwner": "claude",
-      "requestDto": "ClaudeSessionRequest",
-      "responseDto": "ClaudeDeletePreview"
-    },
-    {
-      "id": "claude.deleteExecute",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "claude.delete_execute",
-      "linuxRpc": "claude.deleteExecute",
-      "ffiHandler": "dispatch::providers::claude_delete_execute",
-      "dtoOwner": "claude",
-      "requestDto": "ClaudeDeleteRequest",
-      "responseDto": "ClaudeDeleteResult"
-    },
-    {
-      "id": "claude.hooksStatus",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "probe.provider_hooks_status",
-      "linuxRpc": "claude.hooksStatus",
-      "ffiHandler": "dispatch::providers::claude_hooks_status",
-      "dtoOwner": "claude",
-      "requestDto": "ProviderHooksStatusRequest",
-      "responseDto": "ClaudeHooksStatus"
-    },
-    {
-      "id": "claude.hooks",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "probe.manage_provider_hooks",
-      "linuxRpc": "claude.hooks",
-      "ffiHandler": "dispatch::providers::claude_hooks",
-      "dtoOwner": "claude",
-      "requestDto": "ProviderHooksRequest",
-      "responseDto": "ClaudeHooksStatus"
-    },
-    {
-      "id": "grokbot.list",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "grokbot.list",
-      "ffiHandler": "dispatch::providers::grokbot_list",
-      "dtoOwner": "antigravity",
-      "requestDto": "ProviderListRequest",
-      "responseDto": "ProviderListResponse",
-      "hostOnlyReason": "Reads the local macOS Grok Bot account cache"
-    },
-    {
-      "id": "grokbot.detail",
-      "kind": "rpc",
-      "scope": "host_only",
-      "coreUseCase": "grokbot.detail",
-      "ffiHandler": "dispatch::providers::grokbot_detail",
-      "dtoOwner": "antigravity",
-      "requestDto": "ProviderDetailRequest",
-      "responseDto": "ProviderDetailResponse",
-      "hostOnlyReason": "Reads the local macOS Grok Bot account cache"
-    },
-    {
-      "id": "antigravity.list",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "antigravity.list",
-      "linuxRpc": "antigravity.list",
-      "ffiHandler": "dispatch::providers::antigravity_list",
-      "dtoOwner": "antigravity",
-      "requestDto": "ProviderListRequest",
-      "responseDto": "ProviderListResponse"
-    },
-    {
-      "id": "antigravity.detail",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "antigravity.detail",
-      "linuxRpc": "antigravity.detail",
-      "ffiHandler": "dispatch::providers::antigravity_detail",
-      "dtoOwner": "antigravity",
-      "requestDto": "ProviderDetailRequest",
-      "responseDto": "ProviderDetailResponse"
-    },
-    {
-      "id": "antigravity.rename",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "antigravity.rename",
-      "linuxRpc": "antigravity.rename",
-      "ffiHandler": "dispatch::providers::antigravity_rename",
-      "dtoOwner": "antigravity",
-      "requestDto": "ProviderRenameRequest",
-      "responseDto": "ProviderMutationResponse"
-    },
-    {
-      "id": "antigravity.archive",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "antigravity.archive",
-      "linuxRpc": "antigravity.archive",
-      "ffiHandler": "dispatch::providers::antigravity_archive",
-      "dtoOwner": "antigravity",
-      "requestDto": "ProviderSessionRequest",
-      "responseDto": "ProviderMutationResponse"
-    },
-    {
-      "id": "antigravity.restore",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "antigravity.restore",
-      "linuxRpc": "antigravity.restore",
-      "ffiHandler": "dispatch::providers::antigravity_restore",
-      "dtoOwner": "antigravity",
-      "requestDto": "ProviderSessionRequest",
-      "responseDto": "ProviderMutationResponse"
-    },
-    {
-      "id": "dsh.list",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "dsh.list",
-      "linuxRpc": "dsh.list",
-      "ffiHandler": "dispatch::providers::dsh_list",
-      "dtoOwner": "dsh",
-      "requestDto": "ProviderListRequest",
-      "responseDto": "ProviderListResponse"
-    },
-    {
-      "id": "dsh.detail",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "dsh.detail",
-      "linuxRpc": "dsh.detail",
-      "ffiHandler": "dispatch::providers::dsh_detail",
-      "dtoOwner": "dsh",
-      "requestDto": "ProviderDetailRequest",
-      "responseDto": "ProviderDetailResponse"
-    },
-    {
-      "id": "dsh.rename",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "dsh.rename",
-      "linuxRpc": "dsh.rename",
-      "ffiHandler": "dispatch::providers::dsh_rename",
-      "dtoOwner": "dsh",
-      "requestDto": "ProviderRenameRequest",
-      "responseDto": "ProviderMutationResponse"
-    },
-    {
-      "id": "dsh.archive",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "dsh.archive",
-      "linuxRpc": "dsh.archive",
-      "ffiHandler": "dispatch::providers::dsh_archive",
-      "dtoOwner": "dsh",
-      "requestDto": "ProviderSessionRequest",
-      "responseDto": "ProviderMutationResponse"
-    },
-    {
-      "id": "dsh.restore",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "dsh.restore",
-      "linuxRpc": "dsh.restore",
-      "ffiHandler": "dispatch::providers::dsh_restore",
-      "dtoOwner": "dsh",
-      "requestDto": "ProviderSessionRequest",
-      "responseDto": "ProviderMutationResponse"
-    },
-    {
-      "id": "pi.list",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "pi.list",
-      "linuxRpc": "pi.list",
-      "ffiHandler": "dispatch::providers::pi_list",
-      "dtoOwner": "pi",
-      "requestDto": "ProviderListRequest",
-      "responseDto": "ProviderListResponse"
-    },
-    {
-      "id": "pi.detail",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "pi.detail",
-      "linuxRpc": "pi.detail",
-      "ffiHandler": "dispatch::providers::pi_detail",
-      "dtoOwner": "pi",
-      "requestDto": "ProviderDetailRequest",
-      "responseDto": "ProviderDetailResponse"
-    },
-    {
-      "id": "pi.rename",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "pi.rename",
-      "linuxRpc": "pi.rename",
-      "ffiHandler": "dispatch::providers::pi_rename",
-      "dtoOwner": "pi",
-      "requestDto": "ProviderRenameRequest",
-      "responseDto": "ProviderMutationResponse"
-    },
-    {
-      "id": "pi.extensionStatus",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "pi.extension_status",
-      "linuxRpc": "pi.extensionStatus",
-      "ffiHandler": "dispatch::providers::pi_extension_status",
-      "dtoOwner": "pi",
-      "requestDto": "NoRequest",
-      "responseDto": "ClaudeHooksStatus"
-    },
-    {
-      "id": "pi.extension",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "pi.extension",
-      "linuxRpc": "pi.extension",
-      "ffiHandler": "dispatch::providers::pi_extension",
-      "dtoOwner": "pi",
-      "requestDto": "ClaudeHooksRequest",
-      "responseDto": "ClaudeHooksStatus"
-    },
-    {
-      "id": "github.ci.status",
-      "kind": "rpc",
-      "scope": "shared",
-      "coreUseCase": "github_ci",
-      "linuxRpc": "github.ci.status",
-      "ffiHandler": "dispatch::maintenance::github_ci_status",
-      "dtoOwner": "github_ci",
-      "requestDto": "GithubCiRequest",
-      "responseDto": "GithubCiStatus"
-    }
+    {"id": "system.capabilities", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "NoRequest", "responseDto": "SystemCapabilitiesResponse"},
+    {"id": "threads.list", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "NoRequest", "responseDto": "ThreadsListResponse"},
+    {"id": "threads.detail", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "NoRequest", "responseDto": "ThreadsDetailResponse"},
+    {"id": "threads.subagentDetail", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "SubagentDetailRequest", "responseDto": "SubagentDetailResponse"},
+    {"id": "threads.blocks", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "NoRequest", "responseDto": "ThreadsBlocksResponse"},
+    {"id": "threads.archive", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "ThreadsArchiveResponse"},
+    {"id": "threads.restore", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "ThreadsRestoreResponse"},
+    {"id": "threads.rename", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "ThreadsRenameResponse"},
+    {"id": "threads.accountScopeStatus", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "NoRequest", "responseDto": "CodexAccountScopeStatus"},
+    {"id": "threads.accountScopeClear", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "NoRequest", "responseDto": "CodexAccountScopeResult"},
+    {"id": "jobs.list", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "JobsListResponse"},
+    {"id": "jobs.detail", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "DesktopJobDetailRequest", "responseDto": "JobsDetailResponse"},
+    {"id": "probe.status", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "ProbeStatusRequest", "responseDto": "ProbeStatusResponse"},
+    {"id": "probe.settings.get", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "ProbeSettingsGetResponse"},
+    {"id": "probe.settings.save", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "ProbeSettingsSaveRequest", "responseDto": "ProbeSettingsSaveResponse"},
+    {"id": "probe.events", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "ProbeEventsResponse"},
+    {"id": "probe.barkTest", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "ProbeBarkTestResponse"},
+    {"id": "probe.installHooks", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "ProbeInstallHooksResponse"},
+    {"id": "probe.removeHooks", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "ProbeRemoveHooksResponse"},
+    {"id": "updates.status", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "UpdatesStatusResponse"},
+    {"id": "updates.check", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "UpdatesCheckResponse"},
+    {"id": "updates.install", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "UpdatesInstallResponse"},
+    {"id": "updates.prune", "scope": "host_only", "linuxRpc": "host", "hostOnlyReason": "Linux server release backup prune only; app updater must not expose Linux prune"},
+    {"id": "cleanup.unifiedDryRun", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "UnifiedCleanupDryRunRequest", "responseDto": "UnifiedCleanupPlan"},
+    {"id": "cleanup.unifiedExecute", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "UnifiedCleanupExecuteRequest", "responseDto": "UnifiedCleanupResult"},
+    {"id": "cleanup.hiddenDryRun", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "HiddenScanRequest", "responseDto": "CleanupHiddenDryRunResponse"},
+    {"id": "grok.list", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "GrokListRequest", "responseDto": "GrokListResponse"},
+    {"id": "grok.detail", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "GrokSessionRequest", "responseDto": "GrokDetailResponse"},
+    {"id": "grok.rename", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "GrokRenameRequest", "responseDto": "GrokMutationResponse"},
+    {"id": "grok.deletePreview", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "GrokSessionRequest", "responseDto": "GrokDeletePreview"},
+    {"id": "grok.deleteExecute", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "GrokDeleteRequest", "responseDto": "GrokDeleteResult"},
+    {"id": "sessions.bulkPreview", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "SessionBatchRequest", "responseDto": "SessionBatchPreview"},
+    {"id": "sessions.bulkExecute", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "SessionBatchExecuteRequest", "responseDto": "SessionBatchResult"},
+    {"id": "sessions.attachmentRead", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "SessionAttachmentRequest", "responseDto": "SessionAttachmentResponse"},
+    {"id": "sessions.search", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "SessionSearchRequest", "responseDto": "SessionSearchResponse"},
+    {"id": "remote.get", "scope": "host_only", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "RemoteConnectionView", "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"},
+    {"id": "remote.install", "scope": "host_only", "ffiHandler": "host", "requestDto": "RemoteConnectionCredentials", "responseDto": "RemoteConnectionView", "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"},
+    {"id": "remote.sshHosts", "scope": "host_only", "ffiHandler": "host", "requestDto": "NoRequest", "responseDto": "SshHostList", "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"},
+    {"id": "remote.sshDelete", "scope": "host_only", "ffiHandler": "host", "requestDto": "SshDeleteRequest", "responseDto": "RemoteConnectionView", "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"},
+    {"id": "remote.verify", "scope": "host_only", "ffiHandler": "host", "requestDto": "RemoteConnectionCredentials", "responseDto": "SystemCapabilitiesResponse", "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"},
+    {"id": "remote.save", "scope": "host_only", "ffiHandler": "host", "requestDto": "RemoteConnectionCredentials", "responseDto": "RemoteConnectionView", "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"},
+    {"id": "remote.remove", "scope": "host_only", "ffiHandler": "host", "requestDto": "RemoteRevisionRequest", "responseDto": "RemoteConnectionView", "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"},
+    {"id": "remote.select", "scope": "host_only", "ffiHandler": "host", "requestDto": "RemoteSelectionRequest", "responseDto": "RemoteConnectionView", "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"},
+    {"id": "remote.invoke", "scope": "host_only", "ffiHandler": "host", "requestDto": "RemoteInvokeRequest", "responseDto": "RemoteInvokeResponse", "hostOnlyReason": "Native desktop SSH connection; never exposed by the server RPC dispatcher"},
+    {"id": "plans.save", "scope": "host_only", "ffiHandler": "host", "requestDto": "PlanSaveRequest", "responseDto": "PlanSaveResult", "hostOnlyReason": "Save a sanitized Markdown filename in the local Downloads directory, including while viewing a remote machine; never a server operation"},
+    {"id": "claude.list", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ClaudeListRequest", "responseDto": "ClaudeListResponse"},
+    {"id": "claude.detail", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ClaudeDetailRequest", "responseDto": "ClaudeDetailResponse"},
+    {"id": "claude.ownershipDiagnostics", "scope": "host_only", "ffiHandler": "host", "requestDto": "ClaudeSessionRequest", "responseDto": "ClaudeOwnershipDiagnostics", "hostOnlyReason": "Local read-only native process ownership diagnostics; never exposed through Linux RPC or remote forwarding."},
+    {"id": "claude.rename", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ClaudeRenameRequest", "responseDto": "ClaudeMutationResponse"},
+    {"id": "claude.deletePreview", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ClaudeSessionRequest", "responseDto": "ClaudeDeletePreview"},
+    {"id": "claude.deleteExecute", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ClaudeDeleteRequest", "responseDto": "ClaudeDeleteResult"},
+    {"id": "claude.hooksStatus", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderHooksStatusRequest", "responseDto": "ClaudeHooksStatus"},
+    {"id": "claude.hooks", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderHooksRequest", "responseDto": "ClaudeHooksStatus"},
+    {"id": "grokbot.list", "scope": "host_only", "ffiHandler": "host", "requestDto": "ProviderListRequest", "responseDto": "ProviderListResponse", "hostOnlyReason": "Reads the local macOS Grok Bot account cache"},
+    {"id": "grokbot.detail", "scope": "host_only", "ffiHandler": "host", "requestDto": "ProviderDetailRequest", "responseDto": "ProviderDetailResponse", "hostOnlyReason": "Reads the local macOS Grok Bot account cache"},
+    {"id": "antigravity.list", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderListRequest", "responseDto": "ProviderListResponse"},
+    {"id": "antigravity.detail", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderDetailRequest", "responseDto": "ProviderDetailResponse"},
+    {"id": "antigravity.rename", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderRenameRequest", "responseDto": "ProviderMutationResponse"},
+    {"id": "antigravity.archive", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderSessionRequest", "responseDto": "ProviderMutationResponse"},
+    {"id": "antigravity.restore", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderSessionRequest", "responseDto": "ProviderMutationResponse"},
+    {"id": "dsh.list", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderListRequest", "responseDto": "ProviderListResponse"},
+    {"id": "dsh.detail", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderDetailRequest", "responseDto": "ProviderDetailResponse"},
+    {"id": "dsh.rename", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderRenameRequest", "responseDto": "ProviderMutationResponse"},
+    {"id": "dsh.archive", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderSessionRequest", "responseDto": "ProviderMutationResponse"},
+    {"id": "dsh.restore", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderSessionRequest", "responseDto": "ProviderMutationResponse"},
+    {"id": "pi.list", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderListRequest", "responseDto": "ProviderListResponse"},
+    {"id": "pi.detail", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderDetailRequest", "responseDto": "ProviderDetailResponse"},
+    {"id": "pi.rename", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ProviderRenameRequest", "responseDto": "ProviderMutationResponse"},
+    {"id": "pi.extensionStatus", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "NoRequest", "responseDto": "ClaudeHooksStatus"},
+    {"id": "pi.extension", "scope": "shared", "linuxRpc": "core", "ffiHandler": "core", "requestDto": "ClaudeHooksRequest", "responseDto": "ClaudeHooksStatus"},
+    {"id": "github.ci.status", "scope": "shared", "linuxRpc": "host", "ffiHandler": "host", "requestDto": "GithubCiRequest", "responseDto": "GithubCiStatus"}
   ],
-  "dtoCatalog": {
-    "SessionStorageSize": {
-      "core": "SessionStorageSize"
-    },
-    "SessionBatchRequest": {
-      "core": "SessionBatchRequest"
-    },
-    "SessionBatchPreview": {
-      "core": "SessionBatchPreview"
-    },
-    "SessionBatchExecuteRequest": {
-      "core": "SessionBatchExecuteRequest"
-    },
-    "SessionBatchResult": {
-      "core": "SessionBatchResult"
-    },
-    "CleanupHiddenDryRunResponse": {
-      "core": "CleanupHiddenDryRunResponse"
-    },
-    "GrokDeletePreview": {
-      "core": "GrokDeletePreview"
-    },
-    "GrokDeleteRequest": {
-      "core": "GrokDeleteRequest"
-    },
-    "GrokDeleteResult": {
-      "core": "GrokDeleteResult"
-    },
-    "GrokDetailResponse": {
-      "core": "GrokDetailResponse"
-    },
-    "GrokListRequest": {
-      "core": "GrokListRequest"
-    },
-    "GrokListResponse": {
-      "core": "GrokListResponse"
-    },
-    "GrokMutationResponse": {
-      "core": "GrokMutationResponse"
-    },
-    "GrokRenameRequest": {
-      "core": "GrokRenameRequest"
-    },
-    "GrokSessionRequest": {
-      "core": "GrokSessionRequest"
-    },
-    "JobsDetailResponse": {
-      "core": "JobsDetailResponse"
-    },
-    "JobsListResponse": {
-      "core": "JobsListResponse"
-    },
-    "NoRequest": {
-      "core": "NoRequest"
-    },
-    "ProbeBarkTestResponse": {
-      "core": "ProbeBarkTestResponse"
-    },
-    "ProbeEventsResponse": {
-      "core": "ProbeEventsResponse"
-    },
-    "ProbeInstallHooksResponse": {
-      "core": "ProbeInstallHooksResponse"
-    },
-    "ProbeRemoveHooksResponse": {
-      "core": "ProbeRemoveHooksResponse"
-    },
-    "ProbeSettingsGetResponse": {
-      "core": "ProbeSettingsGetResponse"
-    },
-    "ProbeSettingsSaveRequest": {
-      "core": "ProbeSettingsSaveRequest"
-    },
-    "ProbeSettingsSaveResponse": {
-      "core": "ProbeSettingsSaveResponse"
-    },
-    "ProbeStatusRequest": {
-      "core": "ProbeStatusRequest"
-    },
-    "ProbeStatusResponse": {
-      "core": "ProbeStatusResponse"
-    },
-    "ThreadsArchiveResponse": {
-      "core": "ThreadsArchiveResponse"
-    },
-    "ThreadsBlocksResponse": {
-      "core": "ThreadsBlocksResponse"
-    },
-    "ThreadsDetailResponse": {
-      "core": "ThreadsDetailResponse"
-    },
-    "ThreadsListResponse": {
-      "core": "ThreadsListResponse"
-    },
-    "ThreadsRenameResponse": {
-      "core": "ThreadsRenameResponse"
-    },
-    "ThreadsRestoreResponse": {
-      "core": "ThreadsRestoreResponse"
-    },
-    "CodexAccountScopeStatus": {
-      "core": "CodexAccountScopeStatus"
-    },
-    "CodexAccountScopeResult": {
-      "core": "CodexAccountScopeResult"
-    },
-    "CodexAccountScopeItem": {
-      "core": "CodexAccountScopeItem"
-    },
-    "CodexAccountScopeReason": {
-      "core": "CodexAccountScopeReason"
-    },
-    "UpdatesCheckResponse": {
-      "core": "UpdatesCheckResponse"
-    },
-    "UpdatesInstallResponse": {
-      "core": "UpdatesInstallResponse"
-    },
-    "UpdatesStatusResponse": {
-      "core": "UpdatesStatusResponse"
-    },
-    "SystemCapabilitiesResponse": {
-      "core": "SystemCapabilitiesResponse"
-    },
-    "SessionAttachmentRequest": {
-      "core": "SessionAttachmentRequest"
-    },
-    "SessionAttachmentResponse": {
-      "core": "SessionAttachmentResponse"
-    },
-    "RemoteMachineSummary": {
-      "core": "RemoteMachineSummary"
-    },
-    "RemoteConnectionView": {
-      "core": "RemoteConnectionView"
-    },
-    "RemoteConnectionCredentials": {
-      "core": "RemoteConnectionCredentials"
-    },
-    "RemoteRevisionRequest": {
-      "core": "RemoteRevisionRequest"
-    },
-    "RemoteSelectionRequest": {
-      "core": "RemoteSelectionRequest"
-    },
-    "RemoteInvokeRequest": {
-      "core": "RemoteInvokeRequest"
-    },
-    "RemoteInvokeResponse": {
-      "core": "RemoteInvokeResponse"
-    },
-    "PlanSaveRequest": {
-      "core": "PlanSaveRequest"
-    },
-    "PlanSaveResult": {
-      "core": "PlanSaveResult"
-    },
-    "ClaudeDeletePreview": {
-      "core": "ClaudeDeletePreview"
-    },
-    "ClaudeDeleteRequest": {
-      "core": "ClaudeDeleteRequest"
-    },
-    "ClaudeDeleteResult": {
-      "core": "ClaudeDeleteResult"
-    },
-    "ClaudeDetailResponse": {
-      "core": "ClaudeDetailResponse"
-    },
-    "ClaudeListRequest": {
-      "core": "ClaudeListRequest"
-    },
-    "ClaudeListResponse": {
-      "core": "ClaudeListResponse"
-    },
-    "ClaudeMutationResponse": {
-      "core": "ClaudeMutationResponse"
-    },
-    "ClaudeRenameRequest": {
-      "core": "ClaudeRenameRequest"
-    },
-    "ClaudeSessionRequest": {
-      "core": "ClaudeSessionRequest"
-    },
-    "ClaudeDetailRequest": {
-      "core": "ClaudeDetailRequest"
-    },
-    "SessionSearchRequest": {
-      "core": "SessionSearchRequest"
-    },
-    "SessionSearchResponse": {
-      "core": "SessionSearchResponse"
-    },
-    "HiddenScanRequest": {
-      "core": "HiddenScanRequest"
-    },
-    "SubagentDetailRequest": {
-      "core": "SubagentDetailRequest"
-    },
-    "SubagentDetailResponse": {
-      "core": "SubagentDetailResponse"
-    },
-    "SubagentActivity": {
-      "core": "SubagentActivity"
-    },
-    "SubagentCollection": {
-      "core": "SubagentCollection"
-    },
-    "ClaudeHooksRequest": {
-      "core": "ClaudeHooksRequest"
-    },
-    "ClaudeHooksStatus": {
-      "core": "ClaudeHooksStatus"
-    },
-    "ProviderHooksRequest": {
-      "core": "ProviderHooksRequest"
-    },
-    "ProviderHooksStatusRequest": {
-      "core": "ProviderHooksStatusRequest"
-    },
-    "ClaudeHooksAction": {
-      "core": "ClaudeHooksAction"
-    },
-    "ClaudeOwnershipDiagnostics": {
-      "core": "ClaudeOwnershipDiagnostics"
-    },
-    "ClaudeOwnershipProcess": {
-      "core": "ClaudeOwnershipProcess"
-    },
-    "UnifiedCleanupCandidate": {
-      "core": "UnifiedCleanupCandidate"
-    },
-    "UnifiedCleanupTargetSelection": {
-      "core": "UnifiedCleanupTargetSelection"
-    },
-    "UnifiedCleanupScopePlan": {
-      "core": "UnifiedCleanupScopePlan"
-    },
-    "UnifiedCleanupPlan": {
-      "core": "UnifiedCleanupPlan"
-    },
-    "UnifiedCleanupDryRunRequest": {
-      "core": "UnifiedCleanupDryRunRequest"
-    },
-    "UnifiedCleanupExecuteRequest": {
-      "core": "UnifiedCleanupExecuteRequest"
-    },
-    "UnifiedCleanupScopeResult": {
-      "core": "UnifiedCleanupScopeResult"
-    },
-    "UnifiedCleanupResult": {
-      "core": "UnifiedCleanupResult"
-    },
-    "ProviderListRequest": {
-      "core": "ProviderListRequest"
-    },
-    "ProviderListResponse": {
-      "core": "ProviderListResponse"
-    },
-    "ProviderDetailRequest": {
-      "core": "ProviderDetailRequest"
-    },
-    "ProviderDetailResponse": {
-      "core": "ProviderDetailResponse"
-    },
-    "ProviderRenameRequest": {
-      "core": "ProviderRenameRequest"
-    },
-    "ProviderSessionRequest": {
-      "core": "ProviderSessionRequest"
-    },
-    "ProviderMutationResponse": {
-      "core": "ProviderMutationResponse"
-    },
-    "SshHostList": {
-      "core": "SshHostList"
-    },
-    "SshDeleteRequest": {
-      "core": "SshDeleteRequest"
-    },
-    "DesktopJobDetailRequest": {
-      "core": "DesktopJobDetailRequest"
-    },
-    "GithubCiRequest": {
-      "core": "GithubCiRequest"
-    },
-    "GithubCiStatus": {
-      "core": "GithubCiStatus"
-    },
-    "GithubCiAccount": {
-      "core": "GithubCiAccount"
-    },
-    "GithubCiRepository": {
-      "core": "GithubCiRepository"
-    },
-    "GithubCiRun": {
-      "core": "GithubCiRun"
-    }
-  }
+  "dtoCatalog": [
+    "ClaudeDeletePreview",
+    "ClaudeDeleteRequest",
+    "ClaudeDeleteResult",
+    "ClaudeDetailRequest",
+    "ClaudeDetailResponse",
+    "ClaudeHooksAction",
+    "ClaudeHooksRequest",
+    "ClaudeHooksStatus",
+    "ClaudeListRequest",
+    "ClaudeListResponse",
+    "ClaudeMutationResponse",
+    "ClaudeOwnershipDiagnostics",
+    "ClaudeOwnershipProcess",
+    "ClaudeRenameRequest",
+    "ClaudeSessionRequest",
+    "CleanupHiddenDryRunResponse",
+    "CodexAccountScopeItem",
+    "CodexAccountScopeReason",
+    "CodexAccountScopeResult",
+    "CodexAccountScopeStatus",
+    "DesktopJobDetailRequest",
+    "GithubCiAccount",
+    "GithubCiRepository",
+    "GithubCiRequest",
+    "GithubCiRun",
+    "GithubCiStatus",
+    "GrokDeletePreview",
+    "GrokDeleteRequest",
+    "GrokDeleteResult",
+    "GrokDetailResponse",
+    "GrokListRequest",
+    "GrokListResponse",
+    "GrokMutationResponse",
+    "GrokRenameRequest",
+    "GrokSessionRequest",
+    "HiddenScanRequest",
+    "JobsDetailResponse",
+    "JobsListResponse",
+    "NoRequest",
+    "PlanSaveRequest",
+    "PlanSaveResult",
+    "ProbeBarkTestResponse",
+    "ProbeEventsResponse",
+    "ProbeInstallHooksResponse",
+    "ProbeRemoveHooksResponse",
+    "ProbeSettingsGetResponse",
+    "ProbeSettingsSaveRequest",
+    "ProbeSettingsSaveResponse",
+    "ProbeStatusRequest",
+    "ProbeStatusResponse",
+    "ProviderDetailRequest",
+    "ProviderDetailResponse",
+    "ProviderHooksRequest",
+    "ProviderHooksStatusRequest",
+    "ProviderListRequest",
+    "ProviderListResponse",
+    "ProviderMutationResponse",
+    "ProviderRenameRequest",
+    "ProviderSessionRequest",
+    "RemoteConnectionCredentials",
+    "RemoteConnectionView",
+    "RemoteInvokeRequest",
+    "RemoteInvokeResponse",
+    "RemoteMachineSummary",
+    "RemoteRevisionRequest",
+    "RemoteSelectionRequest",
+    "SessionAttachmentRequest",
+    "SessionAttachmentResponse",
+    "SessionBatchExecuteRequest",
+    "SessionBatchPreview",
+    "SessionBatchRequest",
+    "SessionBatchResult",
+    "SessionSearchRequest",
+    "SessionSearchResponse",
+    "SessionStorageSize",
+    "SshDeleteRequest",
+    "SshHostList",
+    "SubagentActivity",
+    "SubagentCollection",
+    "SubagentDetailRequest",
+    "SubagentDetailResponse",
+    "SystemCapabilitiesResponse",
+    "ThreadsArchiveResponse",
+    "ThreadsBlocksResponse",
+    "ThreadsDetailResponse",
+    "ThreadsListResponse",
+    "ThreadsRenameResponse",
+    "ThreadsRestoreResponse",
+    "UnifiedCleanupCandidate",
+    "UnifiedCleanupDryRunRequest",
+    "UnifiedCleanupExecuteRequest",
+    "UnifiedCleanupPlan",
+    "UnifiedCleanupResult",
+    "UnifiedCleanupScopePlan",
+    "UnifiedCleanupScopeResult",
+    "UnifiedCleanupTargetSelection",
+    "UpdatesCheckResponse",
+    "UpdatesInstallResponse",
+    "UpdatesStatusResponse"
+  ]
 }

@@ -1005,18 +1005,15 @@ fn children_stay_hidden_from_the_main_list_but_are_readable_from_the_parent() {
         .unwrap()
         .block_on(async {
             use agenthub_core::archive::hidden_scan::{
-                HiddenScanMode, HiddenScanPhase, HiddenScanRequest,
+                self, HiddenScanMode, HiddenScanPhase, HiddenScanRequest,
             };
-            let platform = PlatformPaths::linux_server();
-            let cleanup = AgentHubUseCases::new(&platform).cleanup();
-            let mut plan = cleanup
-                .scan_hidden(
-                    fixture.paths.clone(),
-                    "subagent-test".into(),
-                    HiddenScanRequest::default(),
-                )
-                .await
-                .unwrap();
+            let mut plan = hidden_scan::request(
+                fixture.paths.clone(),
+                "subagent-test".into(),
+                HiddenScanRequest::default(),
+            )
+            .await
+            .unwrap();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             while matches!(
                 plan.scan.as_ref().map(|s| s.phase),
@@ -1028,19 +1025,18 @@ fn children_stay_hidden_from_the_main_list_but_are_readable_from_the_parent() {
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 let scan_id = plan.scan.as_ref().map(|s| s.id.clone());
-                plan = cleanup
-                    .scan_hidden(
-                        fixture.paths.clone(),
-                        "subagent-test".into(),
-                        HiddenScanRequest {
-                            mode: HiddenScanMode::Poll,
-                            scan_id,
-                            cursor: Some(0),
-                            limit: Some(100),
-                        },
-                    )
-                    .await
-                    .unwrap();
+                plan = hidden_scan::request(
+                    fixture.paths.clone(),
+                    "subagent-test".into(),
+                    HiddenScanRequest {
+                        mode: HiddenScanMode::Poll,
+                        scan_id,
+                        cursor: Some(0),
+                        limit: Some(100),
+                    },
+                )
+                .await
+                .unwrap();
             }
             plan.hidden_ids
         });

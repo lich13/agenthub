@@ -191,140 +191,136 @@ fn row_title(row: &Value) -> String {
         .unwrap_or("Grok Bot")
         .into()
 }
-#[derive(Default)]
-struct ReplicaInteractionSummary {
-    has_pending_auth: bool,
-    pending_reply_deadlines: Vec<Option<i64>>,
-    seen_ids: std::collections::HashSet<String>,
+/// A request of the bot nobody has answered yet.
+struct Interaction {
+    kind: &'static str,
+    request: String,
+    body: String,
+    /// A phone-call question stops waiting by itself.
+    deadline_ms: Option<i64>,
 }
 
-static REPLICA_INTERACTION_CACHE: crate::read_cache::ReadCache<ReplicaInteractionSummary> =
+impl Interaction {
+    fn waits_at(&self, now_ms: i64) -> bool {
+        self.deadline_ms.is_none_or(|deadline| deadline > now_ms)
+    }
+}
+
+/// What the status and the notifications need of one transcript cache, kept
+/// until the file changes. Deadlines pass without a change, so they are data.
+#[derive(Default)]
+struct Replica {
+    /// With the time of the entry that made each.
+    interactions: Vec<(i64, Interaction)>,
+    /// Every entry and request ID.
+    seen_ids: std::collections::HashSet<String>,
+    /// The last interaction, answered or not.
+    interaction_ms: Option<i64>,
+    completion: Option<NativeTurnEvent>,
+}
+
+static REPLICA_CACHE: crate::read_cache::ReadCache<Replica> =
     crate::read_cache::ReadCache::new(4 * 1024 * 1024)
         .with_entry_limit(512)
         .with_native_metadata();
 
 pub(crate) fn evict_idle_cache(max_idle: std::time::Duration) {
-    REPLICA_INTERACTION_CACHE.evict_idle(max_idle);
+    REPLICA_CACHE.evict_idle(max_idle);
 }
 
-impl ReplicaInteractionSummary {
-    fn from_replica(replica: &Value) -> Self {
+impl Replica {
+    fn project(entries: &[Value]) -> Self {
         let mut out = Self::default();
-        for entry in replica["entries"].as_array().into_iter().flatten() {
-            for candidate in [
-                entry["id"].as_str(),
-                entry["requestId"].as_str(),
-                entry["message"]["ask"]["requestId"].as_str(),
-                entry["message"]["approval"]["requestId"].as_str(),
-            ]
-            .into_iter()
-            .flatten()
-            .filter(|s| !s.is_empty())
-            {
-                out.seen_ids.insert(candidate.to_owned());
-            }
-            if entry["timestampMs"].as_i64().is_none_or(|t| t <= 0) {
-                continue;
-            }
-            if entry["kind"] != "send-message"
-                || entry.get("respondedValue").is_some_and(|v| !v.is_null())
-                || entry["widgetDismissed"] == true
-                || entry.get("formResolution").is_some_and(|v| !v.is_null())
-            {
-                continue;
-            }
-            let message = &entry["message"];
-            match message["type"].as_str() {
-                Some("local-tool-permission")
-                    if message["ask"]["status"] == "pending"
-                        && message["ask"]["requestId"].as_str().is_some() =>
-                {
-                    out.has_pending_auth = true;
+        for entry in entries {
+            out.seen_ids.extend(
+                [
+                    &entry["id"],
+                    &entry["requestId"],
+                    &entry["message"]["ask"]["requestId"],
+                    &entry["message"]["approval"]["requestId"],
+                ]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            );
+            if let Some(at) = entry["timestampMs"].as_i64().filter(|at| *at > 0) {
+                if is_interaction_entry(entry) {
+                    out.interaction_ms = out.interaction_ms.max(Some(at));
                 }
-                Some(
-                    "auto-review-approval"
-                    | "meeting-join-consent"
-                    | "cookie-origin-approval"
-                    | "virtual-card-approval",
-                ) if message["approval"]["status"] == "pending"
-                    && message["approval"]["requestId"].as_str().is_some() =>
+                out.interactions
+                    .extend(interaction(entry).map(|interaction| (at, interaction)));
+            }
+            if let Some(candidate) = completion_from_entry(entry, None) {
+                if out
+                    .completion
+                    .as_ref()
+                    .is_none_or(|prev| candidate.timestamp_ms >= prev.timestamp_ms)
                 {
-                    out.has_pending_auth = true;
+                    out.completion = Some(candidate);
                 }
-                Some("user-form")
-                    if message["formRequest"].is_object() && entry["id"].as_str().is_some() =>
-                {
-                    let question = &message["phoneCallQuestion"];
-                    if question.is_object() && question.get("closed").is_some() {
-                        continue;
-                    }
-                    let deadline = if question.is_object() {
-                        question["deadlineAtMs"].as_i64()
-                    } else {
-                        None
-                    };
-                    out.pending_reply_deadlines.push(deadline);
-                }
-                _ => {}
             }
         }
+        out.completion = out.completion.map(redacted);
         out
     }
 
     fn weight(&self) -> u64 {
         (std::mem::size_of::<Self>()
-            + self.pending_reply_deadlines.capacity() * std::mem::size_of::<Option<i64>>()
+            + self
+                .interactions
+                .iter()
+                .map(|(_, i)| 96 + i.request.len() + i.body.len())
+                .sum::<usize>()
             + self
                 .seen_ids
                 .iter()
-                .map(|s| std::mem::size_of::<String>() + s.capacity())
-                .sum::<usize>()) as u64
+                .map(|id| std::mem::size_of::<String>() + id.capacity())
+                .sum::<usize>()
+            + self
+                .completion
+                .as_ref()
+                .map_or(0, |event| event.turn_id.len() + event.body.len())) as u64
     }
 }
 
-fn read_replica_interaction_summary(
-    paths: &GrokBotPaths,
-    scope: &str,
-    id: &str,
-    path: &Path,
-) -> Result<Option<Arc<ReplicaInteractionSummary>>> {
-    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+fn read_replica(paths: &GrokBotPaths, scope: &str, id: &str) -> Result<Option<Arc<Replica>>> {
+    let key = replica_key(scope, id);
+    let path = slice_path(&paths.persistence, &key);
+    if fs::symlink_metadata(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
         return Ok(None);
     }
-    let k = replica_key(scope, id);
-    REPLICA_INTERACTION_CACHE
+    REPLICA_CACHE
         .read(
-            path,
-            |summary, _| summary.weight(),
+            &path,
+            |replica, _| replica.weight(),
             || {
-                let value = read_slice(&paths.persistence, &k, 1)?;
-                if let Some(value) = &value {
-                    ensure!(value["entries"].is_array(), "Grok Bot 线程缓存格式错误");
-                }
-                Ok(value
-                    .as_ref()
-                    .map(ReplicaInteractionSummary::from_replica)
-                    .unwrap_or_default())
+                let value =
+                    read_slice(&paths.persistence, &key, 1)?.context("Grok Bot 线程缓存已移除")?;
+                let entries = value["entries"].as_array();
+                Ok(Replica::project(
+                    entries.context("Grok Bot 线程缓存格式错误")?,
+                ))
             },
         )
         .map(Some)
 }
 
-fn derive_session_status(
-    row: &Value,
-    replica_summary: Option<&ReplicaInteractionSummary>,
-) -> &'static str {
-    if let Some(summary) = replica_summary {
-        if summary.has_pending_auth {
-            return "authorization";
-        }
+fn derive_session_status(row: &Value, replica: Option<&Replica>) -> &'static str {
+    if let Some(replica) = replica {
         let now_ms = jiff::Timestamp::now().as_millisecond();
-        if summary
-            .pending_reply_deadlines
-            .iter()
-            .any(|d| d.is_none_or(|deadline| deadline > now_ms))
+        let waiting = |kind: &str| {
+            replica
+                .interactions
+                .iter()
+                .any(|(_, i)| i.kind == kind && i.waits_at(now_ms))
+        };
+        if let Some(kind) = ["authorization", "reply_needed"]
+            .into_iter()
+            .find(|kind| waiting(kind))
         {
-            return "reply_needed";
+            return kind;
         }
     }
     let awaiting = &row["awaitingUserResponse"];
@@ -332,14 +328,10 @@ fn derive_session_status(
         awaiting["id"].as_str(),
         row["lastActivityAt"].as_i64().filter(|&t| t > 0),
     ) {
-        if replica_summary.is_none_or(|s| !s.seen_ids.contains(request)) {
+        if replica.is_none_or(|replica| !replica.seen_ids.contains(request)) {
             return "reply_needed";
         }
-    } else if replica_summary.is_none()
-        && row
-            .get("awaitingUserResponse")
-            .is_some_and(|v| !v.is_null())
-    {
+    } else if replica.is_none() && !awaiting.is_null() {
         return "reply_needed";
     }
     "unknown"
@@ -362,14 +354,8 @@ fn summary_inner(
     let path = slice_path(&paths.persistence, &replica_key(scope, id));
     let available =
         fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
-    let replica_summary = if available {
-        read_replica_interaction_summary(paths, scope, id, &path)
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
-    let status = derive_session_status(row, replica_summary.as_deref());
+    let replica = read_replica(paths, scope, id).ok().flatten();
+    let status = derive_session_status(row, replica.as_deref());
     Ok(ProviderSessionSummary {
         storage_size: (include_storage && available)
             .then(|| crate::session_storage::file_size(&paths.persistence, &path)),
@@ -439,51 +425,48 @@ pub fn session_summary(paths: &GrokBotPaths, session: &str) -> Result<ProviderSe
     let (scope, row) = locate(paths, session)?;
     summary(paths, &scope, &row)
 }
-fn interaction(entry: &Value) -> Option<(&'static str, String, String)> {
-    if entry["kind"] != "send-message"
-        || entry.get("respondedValue").is_some_and(|v| !v.is_null())
+fn is_answered(entry: &Value) -> bool {
+    !entry["respondedValue"].is_null()
         || entry["widgetDismissed"] == true
-        || entry.get("formResolution").is_some_and(|v| !v.is_null())
-    {
+        || !entry["formResolution"].is_null()
+}
+fn interaction(entry: &Value) -> Option<Interaction> {
+    if entry["kind"] != "send-message" || is_answered(entry) {
         return None;
     }
     let message = &entry["message"];
-    match message["type"].as_str()? {
-        "local-tool-permission" if message["ask"]["status"] == "pending" => Some((
+    let (kind, request, body) = match message["type"].as_str()? {
+        "local-tool-permission" if message["ask"]["status"] == "pending" => (
             "authorization",
-            message["ask"]["requestId"].as_str()?.into(),
-            text(&message["ask"]),
-        )),
+            &message["ask"]["requestId"],
+            &message["ask"],
+        ),
         "auto-review-approval"
         | "meeting-join-consent"
         | "cookie-origin-approval"
         | "virtual-card-approval"
             if message["approval"]["status"] == "pending" =>
         {
-            Some((
+            (
                 "authorization",
-                message["approval"]["requestId"].as_str()?.into(),
-                text(&message["approval"]),
-            ))
+                &message["approval"]["requestId"],
+                &message["approval"],
+            )
         }
-        "user-form" if message["formRequest"].is_object() => {
-            let question = &message["phoneCallQuestion"];
-            if question.is_object()
-                && (question.get("closed").is_some()
-                    || question["deadlineAtMs"].as_i64().is_some_and(|deadline| {
-                        deadline <= jiff::Timestamp::now().as_millisecond()
-                    }))
-            {
-                return None;
-            }
-            Some((
-                "reply_needed",
-                entry["id"].as_str()?.into(),
-                text(&message["formRequest"]),
-            ))
+        "user-form"
+            if message["formRequest"].is_object()
+                && message["phoneCallQuestion"].get("closed").is_none() =>
+        {
+            ("reply_needed", &entry["id"], &message["formRequest"])
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(Interaction {
+        kind,
+        request: request.as_str()?.into(),
+        body: text(body),
+        deadline_ms: message["phoneCallQuestion"]["deadlineAtMs"].as_i64(),
+    })
 }
 fn events(replica: &Value) -> Vec<ProviderHistoryEvent> {
     replica["entries"]
@@ -539,7 +522,9 @@ fn events(replica: &Value) -> Vec<ProviderHistoryEvent> {
                             event.role = None;
                             event.detail = Some(text(if msg["type"] == "widget" { &msg["widget"] } else if msg["type"] == "user-form" { &msg["formRequest"] } else { msg }));
                             event.result = entry.get("respondedValue").map(text).filter(|s| !s.is_empty());
-                            event.status = interaction(entry).map(|(kind, _, _)| kind.into());
+                            event.status = interaction(entry)
+                                .filter(|i| i.waits_at(jiff::Timestamp::now().as_millisecond()))
+                                .map(|i| i.kind.into());
                             if let Some(result) = &event.result {
                                 event.detail = Some(format!("{}\n\n{result}", event.detail.as_deref().unwrap_or_default()));
                             }
@@ -861,71 +846,51 @@ pub fn detail(
 ) -> Result<ProviderSessionDetail> {
     anyhow::ensure!(request.agent_id.is_none(), "Grok Bot 不支持子智能体详情");
     let (scope, row) = locate(paths, &request.session_key)?;
-    let mut summary = summary(paths, &scope, &row)?;
-    let replica_path = slice_path(&paths.persistence, &replica_key(&scope, &summary.id));
-    let replica_summary =
-        read_replica_interaction_summary(paths, &scope, &summary.id, &replica_path)?;
-    summary.status = derive_session_status(&row, replica_summary.as_deref()).into();
+    let summary = summary(paths, &scope, &row)?;
     let snap = snapshot_for_id(paths, &scope, &summary.id)?;
     provider_sessions::paginate_provider_detail(summary, snap.as_ref(), request)
 }
-fn pending_events(row: &Value, replica: Option<&Value>) -> Vec<NativeTurnEvent> {
-    let mut pending = Vec::new();
-    for entry in replica
-        .and_then(|v| v["entries"].as_array())
+fn pending_events(row: &Value, replica: Option<&Replica>) -> Vec<NativeTurnEvent> {
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let event = |at: i64, kind: &str, request: &str, body: String| NativeTurnEvent {
+        prompt_id: Some(request.into()),
+        position: at as u64,
+        turn_id: request.into(),
+        kind: kind.into(),
+        body,
+        timestamp_ms: at,
+        background: false,
+    };
+    let mut pending = replica
         .into_iter()
-        .flatten()
-    {
-        if let Some((kind, request, body)) = interaction(entry) {
-            if let Some(ts) = entry["timestampMs"].as_i64().filter(|t| *t > 0) {
-                pending.push(NativeTurnEvent {
-                    prompt_id: Some(request.clone()),
-                    position: ts as u64,
-                    turn_id: request,
-                    kind: kind.into(),
-                    body: if body.is_empty() {
-                        if kind == "authorization" {
-                            "需要授权，请打开 Grok Bot 处理。".into()
-                        } else {
-                            "需要回复，请打开 Grok Bot 处理。".into()
-                        }
-                    } else {
-                        body
-                    },
-                    timestamp_ms: ts,
-                    background: false,
-                });
-            }
-        }
-    }
+        .flat_map(|replica| &replica.interactions)
+        .filter(|(_, interaction)| interaction.waits_at(now_ms))
+        .map(|(at, interaction)| {
+            let body = match (interaction.body.as_str(), interaction.kind) {
+                ("", "authorization") => "需要授权，请打开 Grok Bot 处理。",
+                ("", _) => "需要回复，请打开 Grok Bot 处理。",
+                (body, _) => body,
+            };
+            event(*at, interaction.kind, &interaction.request, body.into())
+        })
+        .collect::<Vec<_>>();
     let awaiting = &row["awaitingUserResponse"];
-    if let (Some(request), Some(ts)) = (
+    if let (Some(request), Some(at)) = (
         awaiting["id"].as_str(),
         row["lastActivityAt"].as_i64().filter(|t| *t > 0),
     ) {
-        let matching_entry = replica
-            .and_then(|v| v["entries"].as_array())
-            .and_then(|entries| {
-                entries.iter().find(|e| {
-                    e["id"] == request
-                        || e["requestId"] == request
-                        || e["message"]["ask"]["requestId"] == request
-                        || e["message"]["approval"]["requestId"] == request
-                })
-            });
-        if matching_entry.is_none() && !pending.iter().any(|e| e.turn_id == request) {
-            pending.push(NativeTurnEvent {
-                prompt_id: Some(request.into()),
-                position: ts as u64,
-                turn_id: request.into(),
-                kind: "reply_needed".into(),
-                body: text(awaiting),
-                timestamp_ms: ts,
-                background: false,
-            });
+        if replica.is_none_or(|replica| !replica.seen_ids.contains(request)) {
+            pending.push(event(at, "reply_needed", request, text(awaiting)));
         }
     }
     pending
+}
+fn redacted(mut completion: NativeTurnEvent) -> NativeTurnEvent {
+    completion.body = crate::security::redact_output(&completion.body)
+        .chars()
+        .take(1200)
+        .collect();
+    completion
 }
 fn completion_from_entry(entry: &Value, fallback_ts: Option<i64>) -> Option<NativeTurnEvent> {
     if entry["kind"].as_str() != Some("send-message")
@@ -957,10 +922,7 @@ fn completion_from_entry(entry: &Value, fallback_ts: Option<i64>) -> Option<Nati
                 .to_owned(),
             _ => return None,
         }
-    } else if entry.get("respondedValue").is_some_and(|v| !v.is_null())
-        || entry["widgetDismissed"] == true
-        || entry.get("formResolution").is_some_and(|v| !v.is_null())
-    {
+    } else if is_answered(entry) {
         return None;
     } else {
         text(&entry["text"])
@@ -974,10 +936,7 @@ fn completion_from_entry(entry: &Value, fallback_ts: Option<i64>) -> Option<Nati
         position: ts as u64,
         turn_id: id.to_owned(),
         kind: "completion".into(),
-        body: crate::security::redact_output(trimmed)
-            .chars()
-            .take(1200)
-            .collect(),
+        body: trimmed.into(),
         timestamp_ms: ts,
         background: false,
     })
@@ -998,54 +957,27 @@ fn is_interaction_entry(entry: &Value) -> bool {
         )
 }
 
+/// The last message as a completion, and how far messages are settled. An
+/// interaction that came with or after the message takes its place.
 fn latest_completion_event(
     row: &Value,
-    replica: Option<&Value>,
+    replica: Option<&Replica>,
     pending: &[NativeTurnEvent],
 ) -> (u64, Option<NativeTurnEvent>) {
-    let mut latest: Option<NativeTurnEvent> = None;
-    let mut latest_interaction_ms: Option<i64> = None;
-    for entry in replica
-        .and_then(|v| v["entries"].as_array())
-        .into_iter()
-        .flatten()
-    {
-        if is_interaction_entry(entry) {
-            if let Some(ts) = entry["timestampMs"].as_i64().filter(|&t| t > 0) {
-                latest_interaction_ms = Some(latest_interaction_ms.map_or(ts, |prev| prev.max(ts)));
-            }
-        }
-        if let Some(candidate) = completion_from_entry(entry, None) {
-            if latest
-                .as_ref()
-                .is_none_or(|prev| candidate.timestamp_ms >= prev.timestamp_ms)
-            {
-                latest = Some(candidate);
-            }
-        }
-    }
-    if let Some(roster_last) =
-        completion_from_entry(&row["lastEntry"], row["lastActivityAt"].as_i64())
-    {
-        if latest
-            .as_ref()
-            .is_none_or(|prev| roster_last.timestamp_ms > prev.timestamp_ms)
-        {
-            latest = Some(roster_last);
-        }
-    }
-    let Some(candidate) = latest else {
+    let cached = replica.and_then(|replica| replica.completion.as_ref());
+    let latest = completion_from_entry(&row["lastEntry"], row["lastActivityAt"].as_i64())
+        .filter(|roster| cached.is_none_or(|prev| roster.timestamp_ms > prev.timestamp_ms))
+        .map(redacted)
+        .or_else(|| cached.cloned());
+    let Some(latest) = latest else {
         return (0, None);
     };
-    let settled_count = candidate.position;
-    if pending
+    let replaced = pending
         .iter()
-        .any(|p| p.timestamp_ms >= candidate.timestamp_ms)
-        || latest_interaction_ms.is_some_and(|ts| ts >= candidate.timestamp_ms)
-    {
-        return (settled_count, None);
-    }
-    (settled_count, Some(candidate))
+        .map(|event| event.timestamp_ms)
+        .chain(replica.and_then(|replica| replica.interaction_ms))
+        .any(|at| at >= latest.timestamp_ms);
+    (latest.position, (!replaced).then_some(latest))
 }
 
 pub fn scan(paths: &GrokBotPaths) -> Result<NativeScan> {
@@ -1065,32 +997,17 @@ pub fn scan_selected(paths: &GrokBotPaths, selected: Option<&str>) -> Result<Nat
         if selected.is_some_and(|selected| selected != id) {
             continue;
         };
-        let replica = match read_slice(&paths.persistence, &replica_key(&scope, id), 1) {
-            Ok(v) => v,
-            Err(_) => {
-                scan.errors += 1;
-                continue;
-            }
-        };
-        if replica
-            .as_ref()
-            .is_some_and(|value| !value["entries"].is_array())
-        {
+        let Ok(replica) = read_replica(paths, &scope, id) else {
             scan.errors += 1;
             continue;
-        }
-        let mut events = pending_events(row, replica.as_ref());
-        let (settled_count, completion) = latest_completion_event(row, replica.as_ref(), &events);
-        if let Some(comp) = completion {
-            events.push(comp);
-        }
+        };
+        let mut events = pending_events(row, replica.as_deref());
+        let (settled_count, completion) = latest_completion_event(row, replica.as_deref(), &events);
+        events.extend(completion);
         events.sort_by_key(|e| e.position);
         let count = events
-            .iter()
-            .map(|e| e.position)
-            .max()
-            .unwrap_or(settled_count)
-            .max(settled_count);
+            .last()
+            .map_or(settled_count, |e| e.position.max(settled_count));
         let session_key = session_key(&scope, id);
         scan.streams.push(NativeStreamSnapshot {
             provider: NativeProvider::GrokBot,

@@ -87,6 +87,46 @@ fn fixture() -> Value {
         .unwrap()
 }
 
+/// How many levels of a section take a line per entry. Below them an entry stays on one line, so
+/// that a changed type is a one-line diff. `scripts/check-wire-types.mjs` writes the same layout.
+const SECTION_LEVELS: [(&str, usize); 4] =
+    [("catalog", 1), ("rust", 2), ("swift", 3), ("swiftFiles", 1)];
+
+fn layout(value: &Value, levels: usize, indent: &str) -> String {
+    let inner = format!("{indent}  ");
+    let next = |value| layout(value, levels - 1, &inner);
+    let (open, close, entries) = match value {
+        Value::Object(map) if levels > 0 && !map.is_empty() => (
+            '{',
+            '}',
+            map.iter()
+                .map(|(key, value)| format!("{inner}{}: {}", json!(key), next(value)))
+                .collect::<Vec<_>>(),
+        ),
+        Value::Array(items) if levels > 0 && !items.is_empty() => (
+            '[',
+            ']',
+            items
+                .iter()
+                .map(|value| format!("{inner}{}", next(value)))
+                .collect(),
+        ),
+        _ => return value.to_string(),
+    };
+    format!("{open}\n{}\n{indent}{close}", entries.join(",\n"))
+}
+
+fn fixture_text(fixture: &Value) -> String {
+    let sections = fixture.as_object().unwrap();
+    assert_eq!(
+        sections.keys().collect::<Vec<_>>(),
+        SECTION_LEVELS.map(|(name, _)| name)
+    );
+    let sections = SECTION_LEVELS
+        .map(|(name, levels)| format!("  \"{name}\": {}", layout(&sections[name], levels, "  ")));
+    format!("{{\n{}\n}}\n", sections.join(",\n"))
+}
+
 #[test]
 fn cleanup_interaction_vectors_match_serialized_service_dtos() {
     use agenthub_core::{
@@ -116,18 +156,15 @@ fn actual_rust_types_match_reviewed_wire_fields_and_serde_rules() {
     let mut expected = fixture();
     if std::env::var_os("AGENTHUB_UPDATE_WIRE_FIXTURE").is_some() {
         expected["rust"] = actual.clone();
-        if let Some(obj) = expected.as_object_mut() {
-            obj.remove("rustAdapters");
-        }
-        std::fs::write(
-            path,
-            serde_json::to_string_pretty(&expected).unwrap() + "\n",
-        )
-        .unwrap();
+        std::fs::write(&path, fixture_text(&expected)).unwrap();
     }
     assert_eq!(
         expected["rust"], actual,
         "wire field, optional/null, enum or serde attribute changed; follow Shared changes"
+    );
+    assert!(
+        std::fs::read_to_string(path).unwrap() == fixture_text(&expected),
+        "contracts/wire-types.json is not in its generated layout; regenerate it"
     );
 }
 #[test]
@@ -191,12 +228,8 @@ fn registry_maps_to_real_types() {
     .unwrap();
     let mappings = f["catalog"].as_object().unwrap();
     assert_eq!(
-        mappings.keys().collect::<Vec<_>>(),
+        json!(mappings.keys().collect::<Vec<_>>()),
         registry["dtoCatalog"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .collect::<Vec<_>>()
     );
     let actual = current_types();
     for (name, mapping) in mappings {

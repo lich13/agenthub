@@ -56,11 +56,6 @@ class PrivacyChecks(unittest.TestCase):
         public_ip_elf = b"\x7fELF\0" + b".".join([b"7", b"0", b"0", b"1"]) + b":80\0"
         self.assertEqual(privacy.problems(public_ip_elf, []), ["public_ip"])
 
-    def test_generated_frontend_skips_lexical_url_false_positives(self):
-        bundle = b'"ht' + b'tps://www.css";const source="https://service.example.invalid";'
-        self.assertIn("unreviewed_endpoint", privacy.problems(bundle, []))
-        self.assertEqual(privacy.problems(bundle, [], scan_endpoint_literals=False), [])
-
 
 class PrivacyCommandChecks(unittest.TestCase):
     """Run the real CLI against isolated repositories and synthetic payloads."""
@@ -285,20 +280,14 @@ class PrivacyCommandChecks(unittest.TestCase):
             {"source": "payload:native.bin", "rule": "private_value"},
         ])
 
-    def test_generated_payloads_relax_only_endpoint_literal_checks(self):
+    def test_text_payloads_check_endpoints_and_credentials(self):
         endpoint = "https://" + "fixture" + ".invalid-host/"
         secret = "ghp_" + "b" * 36
-        contents = endpoint + "\n" + secret
         payload = self.base / "payload"
-        for filename in ("bundle.js", "styles.CSS", "content.txt"):
-            self.write(payload / filename, contents)
-        self.write(self.root / "source.js", endpoint)
+        self.write(payload / "content.txt", endpoint + "\n" + secret)
 
         report = self.report(self.run_check("--payload", payload), 1, endpoint, secret)
         self.assertCountEqual(report["failures"], [
-            {"source": "source.js", "rule": "unreviewed_endpoint"},
-            {"source": "payload:bundle.js", "rule": "credential"},
-            {"source": "payload:styles.CSS", "rule": "credential"},
             {"source": "payload:content.txt", "rule": "credential"},
             {"source": "payload:content.txt", "rule": "unreviewed_endpoint"},
         ])

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { assertCatalog, assertRegistrySchema, normalized } from "./check-wire-types.mjs";
+import { assertCatalog, assertRegistrySchema, fixtureText, normalized } from "./check-wire-types.mjs";
 
 const fixture = JSON.parse(readFileSync(new URL("../contracts/wire-types.json", import.meta.url), "utf8"));
 const registry = JSON.parse(readFileSync(new URL("../contracts/agenthub-contract.json", import.meta.url), "utf8"));
@@ -29,6 +29,42 @@ test("unknown dynamic JSON cannot silently bypass classification", () => {
   assert.throws(() => assertCatalog(copy, registry, copy.swift), /unclassified/);
 });
 
+test("the fixture gives every type one line, with sorted keys", () => {
+  const type = { serde: ['rename_all = "camelCase"'], kind: "struct", fields: [{ type: "u64", name: "数", serde: [] }] };
+  const text = fixtureText({
+    swiftFiles: ["B.swift", "A.swift"],
+    swift: { "A.swift": { types: { B: "struct B{}", A: "struct A{}" }, calls: [] } },
+    rust: { "a.rs": { B: type, A: { kind: "enum" } } },
+    catalog: { ADto: { swift: "A.swift#A", rust: "a.rs#A" } },
+  });
+  assert.equal(text, `{
+  "catalog": {
+    "ADto": {"rust":"a.rs#A","swift":"A.swift#A"}
+  },
+  "rust": {
+    "a.rs": {
+      "A": {"kind":"enum"},
+      "B": {"fields":[{"name":"数","serde":[],"type":"u64"}],"kind":"struct","serde":["rename_all = \\"camelCase\\""]}
+    }
+  },
+  "swift": {
+    "A.swift": {
+      "calls": [],
+      "types": {
+        "A": "struct A{}",
+        "B": "struct B{}"
+      }
+    }
+  },
+  "swiftFiles": [
+    "B.swift",
+    "A.swift"
+  ]
+}
+`);
+  assert.throws(() => fixtureText({ ...fixture, typescript: {} }), /section/);
+});
+
 test("normalization preserves optionality, types, CodingKeys and literal spaces", () => {
   const original = normalized('struct A: Codable { let value: String?; let state = "has space" }');
   assert.equal(original, normalized('struct A:Codable{let value:String?;let state="has space"}'));
@@ -46,9 +82,10 @@ test("registry satisfies the actual schema", () => assertRegistrySchema(registry
 
 test("schema rejects missing, mistyped and unexpected fields", () => {
   for (const mutate of [
-    value => delete value.actions[0].coreUseCase,
+    value => delete value.actions[0].scope,
     value => (value.schemaVersion = "1"),
     value => (value.actions[0].unregistered = true),
+    value => (value.actions[0].linuxRpc = value.actions[0].id),
   ]) {
     const copy = structuredClone(registry);
     mutate(copy);

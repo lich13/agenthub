@@ -104,7 +104,12 @@ async fn process_job_preserves_program_path_and_literal_argument_boundaries() {
     let runner = JobRunner::new(db.clone());
 
     let job_id = runner
-        .start_process_job("probe_bark_test", "Fixture Probe process", process)
+        .start_exclusive_process_job(
+            "probe_bark_test",
+            "Fixture Probe process",
+            process,
+            "probe_bark",
+        )
         .expect("start fixture process");
     let job = wait_for_status(&db, &job_id, "succeeded").await;
 

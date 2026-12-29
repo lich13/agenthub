@@ -96,15 +96,12 @@ pub(crate) fn probe_action_with_state(
         &state.platform().config_file,
         action,
     );
-    let job_id = if let Some(group) = job.exclusive_group.as_deref() {
-        state
-            .jobs
-            .start_exclusive_process_job(&job.kind, &job.title, process, group)?
-    } else {
-        state
-            .jobs
-            .start_process_job(&job.kind, &job.title, process)?
-    };
+    let job_id = state.jobs.start_exclusive_process_job(
+        &job.kind,
+        &job.title,
+        process,
+        &job.exclusive_group,
+    )?;
     Ok(job_service::action_ok(
         command,
         "started local Probe job",
@@ -247,10 +244,6 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                notifications: Some(ProbeNotificationsSavePatch {
-                    device_key: Some(" top-key ".to_string()),
-                    ..Default::default()
-                }),
                 ..Default::default()
             },
         )
@@ -266,7 +259,7 @@ mod tests {
                 .get_secret_setting_bytes(settings_service::PROBE_BARK_DEVICE_KEY_SETTING)
                 .unwrap()
                 .as_deref(),
-            Some(b"top-key".as_slice())
+            Some(b"nested-key".as_slice())
         );
     }
 
@@ -285,13 +278,10 @@ mod tests {
         for request in [
             full_form,
             ProbeSettingsSaveRequest::default(),
-            ProbeSettingsSaveRequest {
-                notifications: Some(ProbeNotificationsSavePatch {
-                    device_key: Some("fixture-key-only".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
+            serde_json::from_value(serde_json::json!({
+                "probe": {"notifications": {"device_key": "fixture-key-only"}}
+            }))
+            .unwrap(),
         ] {
             test_probe_save_settings_with_state(&state, request).unwrap();
             let after = std::fs::metadata(&platform.config_file).unwrap();
@@ -308,8 +298,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn probe_fixed_process_job_executes_the_core_command_with_literal_arguments() {
+    #[tokio::test]
+    async fn probe_fixed_process_job_executes_the_core_command_with_literal_arguments() {
         let (_temp, state, platform) = command_test_state(PlatformKind::Macos);
         std::fs::create_dir_all(platform.daemon_binary().parent().unwrap()).unwrap();
         std::fs::write(
@@ -358,7 +348,7 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "Probe process job did not finish in time"
             );
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         };
 
         assert!(response.available);

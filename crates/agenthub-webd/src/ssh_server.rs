@@ -64,14 +64,45 @@ async fn serve_at(state: AppState, path: &Path) -> Result<()> {
     }
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let mut failing = false;
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            // Waiting clients stay in the backlog, and jobs already running
+            // here must not end because one accept failed.
+            Err(error) if accept_may_recover(&error) => {
+                if !std::mem::replace(&mut failing, true) {
+                    tracing::warn!("service socket accept failed, retrying: {error}");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
+            Err(error) => return Err(error).context("service socket accept failed"),
+        };
+        failing = false;
         let state = state.clone();
         tokio::spawn(async move {
             let _ = connection(state, stream).await;
         });
     }
 }
+/// Accept failures caused by the peer or by exhausted resources, which say
+/// nothing about the listener itself.
+fn accept_may_recover(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    const ENOBUFS: i32 = if cfg!(target_os = "macos") { 55 } else { 105 };
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::Interrupted
+            | ErrorKind::OutOfMemory
+            | ErrorKind::WouldBlock
+    ) || matches!(error.raw_os_error(), Some(ENFILE | EMFILE | ENOBUFS))
+}
+
 pub(crate) struct OutboundResponse {
     pub id: u64,
     pub result: Option<Box<serde_json::value::RawValue>>,
@@ -137,7 +168,7 @@ pub(crate) async fn dispatch_raw(state: AppState, request: Request) -> OutboundR
         Err(error) => OutboundResponse {
             id: request.id,
             result: None,
-            error: Some(agenthub_core::security::redact_output(&error.message)),
+            error: Some(agenthub_core::security::redact_output(&error.to_string())),
         },
     }
 }
@@ -241,10 +272,11 @@ mod tests {
         assert_eq!(ids, vec![7, 8]);
         let job = state
             .jobs
-            .start_process_job(
+            .start_exclusive_process_job(
                 "fixture",
                 "fixture",
                 ProcessCommand::new("/bin/sh", ["-c", "sleep 0.05; printf 'complete\\n'"]),
+                "fixture",
             )
             .unwrap();
         drop(client);
@@ -280,6 +312,61 @@ mod tests {
         )
         .await;
         assert!(!list.result.unwrap().to_string().contains("complete"));
+    }
+    /// The listener runs in a child whose descriptor limit a burst of clients
+    /// exhausts, so accept really fails with EMFILE.
+    #[tokio::test]
+    async fn listener_survives_running_out_of_descriptors() {
+        if let Some(path) = std::env::var_os("AGENTHUB_ACCEPT_FIXTURE_SOCKET") {
+            serve_at(state(), Path::new(&path)).await.unwrap();
+            unreachable!();
+        }
+        const LIMIT: usize = 64;
+        let sandbox = state();
+        let path = sandbox.config().codex.home.join("accept.sock");
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", &format!("ulimit -n {LIMIT}; exec \"$0\" \"$@\"")])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ssh_server::tests::listener_survives_running_out_of_descriptors",
+            ])
+            .env("AGENTHUB_ACCEPT_FIXTURE_SOCKET", &path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while UnixStream::connect(&path).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let mut burst = Vec::new();
+            while burst.len() < LIMIT {
+                burst.push(UnixStream::connect(&path).await.unwrap());
+            }
+            // Long enough for the listener to meet the limit at least once.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(child.try_wait().unwrap().is_none(), "listener exited");
+            drop(burst);
+            let mut client = UnixStream::connect(&path).await.unwrap();
+            ssh_rpc::write(
+                &mut client,
+                &Request {
+                    id: 3,
+                    command: "system.capabilities".into(),
+                    args: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+            let response: Response = ssh_rpc::read(&mut client).await.unwrap().unwrap();
+            assert_eq!(response.id, 3);
+            assert!(response.error.is_none());
+        })
+        .await
+        .unwrap();
     }
     #[tokio::test]
     async fn socket_has_private_permissions_and_unsupported_actions_fail() {
