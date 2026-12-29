@@ -772,15 +772,12 @@ pub(super) fn read_offline_transcript_events(
                                 .as_str()
                                 .or_else(|| call["tool_name"].as_str())
                                 .unwrap_or("tool");
-                            let args = call
-                                .get("arguments")
-                                .or_else(|| call.get("args"))
-                                .map(|v| {
-                                    v.as_str()
-                                        .map(str::to_owned)
-                                        .unwrap_or_else(|| format!("{v:#}"))
-                                })
-                                .filter(|s| !s.trim().is_empty());
+                            let args = match super::super::transcript_call_args(call) {
+                                Value::Null => None,
+                                Value::String(text) => Some(text),
+                                value => Some(format!("{value:#}")),
+                            }
+                            .filter(|s| !s.trim().is_empty());
                             let result = call
                                 .get("output")
                                 .or_else(|| call.get("result"))

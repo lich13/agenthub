@@ -3462,7 +3462,7 @@ mod tests {
             concat!(
                 r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-10-29T01:00:00Z","content":"跑检查并提交"}"#,
                 "\n",
-                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-29T01:00:02Z","thinking":"先编辑再运行命令","content":"正在应用修改并运行测试","tool_calls":[{"name":"edit_file","arguments":{"Path":"/workspace/demo.rs"}},{"name":"run_command","arguments":{"CommandLine":"cargo test"}}]}"#,
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-29T01:00:02Z","thinking":"先编辑再运行命令","content":"正在应用修改并运行测试","tool_calls":[{"name":"edit_file","arguments":{"Path":"/workspace/demo.rs"}},{"name":"run_command","args":{"CommandLine":"\"cargo test\"","WaitMs":"500"}}]}"#,
                 "\n",
                 r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-10-29T01:00:03Z","content":"Created At: 2026-10-29T01:00:03Z Completed At: 2026-10-29T01:00:03Z Made 1 replacement in /workspace/demo.rs."}"#,
                 "\n",
@@ -3495,6 +3495,11 @@ mod tests {
         );
         assert_eq!(events[3].call_id, events[5].call_id);
         assert_eq!(events[4].call_id, events[6].call_id);
+        let shown = serde_json::to_string(&events[4]).unwrap();
+        assert!(
+            shown.contains(r#"\"CommandLine\": \"cargo test\""#),
+            "{shown}"
+        );
         for ev in &events {
             assert_eq!(ev.turn_id.as_deref(), Some("turn-1"));
         }
