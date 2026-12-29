@@ -791,7 +791,7 @@ final class ConversationRowCellView: NSTableCellView {
         headerRow.spacing = 6
         headerRow.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
 
-        let badgeTitle = NSTextField(labelWithString: "Proposed Plan")
+        let badgeTitle = NSTextField(labelWithString: "计划")
         badgeTitle.font = DesignFonts.nsBodyFont(size: 12, weight: .medium)
         badgeTitle.textColor = palette.textMuted.nsColor
 
@@ -895,7 +895,7 @@ final class ConversationRowCellView: NSTableCellView {
         metaRow.orientation = .horizontal
         metaRow.alignment = .centerY
         metaRow.spacing = 8
-        let metaPrimary = NSTextField(labelWithString: "Questions")
+        let metaPrimary = NSTextField(labelWithString: answers == nil ? "提问" : "回答")
         metaPrimary.font = DesignFonts.nsBodyFont(size: 12, weight: .medium)
         metaPrimary.textColor = palette.textMuted.nsColor
         let metaSub = NSTextField(labelWithString: header)
@@ -994,7 +994,7 @@ final class ConversationRowCellView: NSTableCellView {
                     ansBox.layer?.borderWidth = 1
                     ansBox.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
 
-                    let qIdLbl = NSTextField(labelWithString: ans.questionId)
+                    let qIdLbl = NSTextField(labelWithString: Self.answerLabel(for: ans, in: questions))
                     qIdLbl.font = DesignFonts.nsBodyFont(size: 12)
                     qIdLbl.textColor = palette.textMuted.nsColor
                     qIdLbl.lineBreakMode = .byTruncatingTail
@@ -1024,7 +1024,7 @@ final class ConversationRowCellView: NSTableCellView {
                 }
                 innerStack.addArrangedSubview(ansList)
             } else {
-                let pLbl = NSTextField(labelWithString: "Questions answered")
+                let pLbl = NSTextField(labelWithString: "已回答")
                 pLbl.font = DesignFonts.nsBodyFont(size: 13)
                 pLbl.textColor = palette.textMuted.nsColor
                 innerStack.addArrangedSubview(pLbl)
@@ -1039,6 +1039,15 @@ final class ConversationRowCellView: NSTableCellView {
             innerStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
         ])
         containerStack.addArrangedSubview(card)
+    }
+
+    /// Answers carry only the native question ID; readers get the question's own header or its position.
+    static func answerLabel(for answer: UserInputAnswer, in questions: [UserInputQuestion]) -> String {
+        guard let index = questions.firstIndex(where: { $0.id == answer.questionId }) else { return "回答" }
+        if let header = questions[index].header?.trimmingCharacters(in: .whitespacesAndNewlines), !header.isEmpty {
+            return header
+        }
+        return questions.count > 1 ? "问题 \(index + 1)" : "回答"
     }
 
     static func subagentActivityVerb(_ sub: SubagentActivity) -> String {

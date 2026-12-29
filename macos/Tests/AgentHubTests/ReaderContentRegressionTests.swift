@@ -202,6 +202,62 @@ final class ReaderContentRegressionTests: XCTestCase {
         XCTAssertFalse(ticks(visibleOnly: true).isEmpty)
     }
 
+    // MARK: - Native identifiers stay out of cards
+
+    func testPlanAndQuestionCardsShowNoNativeIdentifiersOrEnglishLabels() throws {
+        let question = { (id: String, header: String?) in
+            UserInputQuestion(id: id, header: header, question: "部署到哪里？", options: [UserInputOption(label: "预发", description: nil)])
+        }
+        var ask = MessageBlock(id: "ask", role: "assistant", kind: "request_user_input", callId: "call_native", turnId: "turn_native")
+        ask.questions = [question("q_native", nil)]
+        var single = MessageBlock(id: "reply", role: "assistant", kind: "request_user_input_result", status: "completed")
+        single.questions = [question("q_native", nil)]
+        single.answers = [UserInputAnswer(questionId: "q_native", answers: ["预发"])]
+        var several = single
+        several.id = "replies"
+        several.questions = [question("q_one", "环境"), question("q_two", nil)]
+        several.answers = [
+            UserInputAnswer(questionId: "q_one", answers: ["预发"]),
+            UserInputAnswer(questionId: "q_two", answers: []),
+            UserInputAnswer(questionId: "q_gone", answers: ["是"]),
+        ]
+        var plan = MessageBlock(id: "plan", role: "assistant", kind: "plan", text: "# 上线计划", turnId: "turn_native")
+        plan.planStatus = "plan_state_native"
+
+        let rows = ConversationRowBuilder.buildCodexRows(
+            blocks: [ask, single, several, plan], showAllHistory: true, planFallbackTitle: "计划", subagentsSupported: true
+        )
+        XCTAssertEqual(rows.count, 4)
+        for (scheme, appearance) in [(ColorSchemeKind.light, NSAppearance.Name.aqua), (.dark, .darkAqua)] {
+            let coordinator = ConversationTableCoordinator(store: makeStore(), disclosureStore: ActivityDisclosureStore())
+            coordinator.scheme = scheme
+            var texts: [[String]] = []
+            let page = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: 720, height: 0))
+            for row in rows {
+                let (cell, height) = configuredCell(row.kind, coordinator: coordinator)
+                XCTAssertLessThanOrEqual(cell.containerStack.fittingSize.height, height)
+                texts.append(descendants(of: cell, as: NSTextField.self).map(\.stringValue))
+                cell.frame.origin.y = page.frame.height
+                page.addSubview(cell)
+                page.frame.size.height += height
+            }
+            XCTAssertEqual(Array(texts[0].prefix(2)), ["提问", ""])
+            XCTAssertEqual(Array(texts[1].prefix(2)), ["回答", "已完成"])
+            XCTAssertTrue(texts[2].contains("环境") && texts[2].contains("问题 2") && texts[2].contains("未回答"))
+            XCTAssertEqual(Array(texts[3].prefix(2)), ["计划", ""])
+            let shown = texts.joined().joined(separator: "\n")
+            XCTAssertNil(shown.range(of: "native|q_|Plan|Question", options: .regularExpression), shown)
+            _ = try OffscreenRenderHelper.renderNSView(
+                stage(page, scheme: scheme), size: page.frame.size, appearance: appearance,
+                pngPath: pngDir.map { "\($0)/cards-\(scheme.rawValue).png" }
+            )
+        }
+        XCTAssertEqual(
+            ConversationViewModel.toolBlockDetailText(MessageBlock(id: "t", role: "tool", kind: "tool", text: "ok", input: "ls")),
+            "输入\nls\n\n输出\nok"
+        )
+    }
+
     // MARK: - Saving a plan
 
     func testPlanSaveButtonWaitsForTheResultAndReportsFailure() async throws {

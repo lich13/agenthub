@@ -151,7 +151,7 @@ enum ConversationRowBuilder {
                     ))
                 } else if ConversationViewModel.isHistoryCollapsedBlock(block) {
                     let cKind = ConversationViewModel.historyCollapseKind(block)
-                    let eyebrow = cKind == "tool" ? "Tool activity" : (cKind == "action" ? "Plan & questions" : "Earlier messages")
+                    let eyebrow = cKind == "tool" ? "工具活动" : (cKind == "action" ? "计划与提问" : "较早消息")
                     let label = block.summary ?? block.text ?? "较早消息已折叠"
                     rows.append(ConversationRowItem(
                         id: key,
@@ -164,7 +164,7 @@ enum ConversationRowBuilder {
                         (block.text ?? "").replacing(MarkdownPatterns.proposedPlanTag, with: "")
                     )
                     let md = cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "暂无计划内容" : cleaned
-                    let statusText = block.planStatus ?? block.status ?? block.turnId ?? block.kind
+                    let statusText = ConversationViewModel.nativeStatusLabel(block.planStatus ?? block.status)
                     rows.append(ConversationRowItem(
                         id: key,
                         timelineId: block.id,
@@ -177,7 +177,7 @@ enum ConversationRowBuilder {
                         timelineId: block.id,
                         timelineAliases: sourceIds,
                         kind: .questionResult(
-                            statusText: block.status ?? "completed",
+                            statusText: ConversationViewModel.nativeStatusLabel(block.status ?? "completed"),
                             questions: block.questions,
                             answers: block.answers
                         )
@@ -187,10 +187,7 @@ enum ConversationRowBuilder {
                         id: key,
                         timelineId: block.id,
                         timelineAliases: sourceIds,
-                        kind: .question(
-                            header: block.turnId ?? block.itemId ?? block.callId ?? "request_user_input",
-                            questions: block.questions
-                        )
+                        kind: .question(header: "", questions: block.questions)
                     ))
                 } else if block.role == "user", ConversationViewModel.shouldRenderConversationMessage(block) {
                     rows.append(ConversationRowItem(
@@ -347,7 +344,7 @@ enum ConversationRowBuilder {
                 id: key,
                 timelineId: key,
                 timelineAliases: sourceIds,
-                kind: .plan(markdown: cleaned.isEmpty ? "暂无计划内容" : cleaned, statusText: ev.status ?? "计划", fallbackTitle: fallbackTitle)
+                kind: .plan(markdown: cleaned.isEmpty ? "暂无计划内容" : cleaned, statusText: ConversationViewModel.nativeStatusLabel(ev.status), fallbackTitle: fallbackTitle)
             ))
         } else if ev.kind == "thinking" {
             let cleaned = VisibleMarkdownEngine.visibleMarkdown(ev.text ?? "")
@@ -428,7 +425,7 @@ enum ConversationRowBuilder {
                         id: key,
                         timelineId: tid,
                         timelineAliases: sourceIds,
-                        kind: .plan(markdown: cleaned.isEmpty ? "暂无计划内容" : cleaned, statusText: ev.status ?? "计划", fallbackTitle: fallbackTitle)
+                        kind: .plan(markdown: cleaned.isEmpty ? "暂无计划内容" : cleaned, statusText: ConversationViewModel.nativeStatusLabel(ev.status), fallbackTitle: fallbackTitle)
                     ))
                 } else if let text = ev.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let cleaned = VisibleMarkdownEngine.visibleMarkdown(text)
@@ -540,7 +537,7 @@ enum ConversationRowBuilder {
                         id: key,
                         timelineId: ev.id,
                         timelineAliases: sourceIds,
-                        kind: .plan(markdown: cleaned.isEmpty ? "暂无计划内容" : cleaned, statusText: ev.status ?? "计划", fallbackTitle: providerLabel)
+                        kind: .plan(markdown: cleaned.isEmpty ? "暂无计划内容" : cleaned, statusText: ConversationViewModel.nativeStatusLabel(ev.status), fallbackTitle: providerLabel)
                     ))
                 } else if let text = ev.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let cleaned = VisibleMarkdownEngine.visibleMarkdown(text)

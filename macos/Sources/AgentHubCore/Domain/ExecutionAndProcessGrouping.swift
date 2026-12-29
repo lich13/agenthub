@@ -212,16 +212,30 @@ enum ConversationViewModel {
     static func toolBlockDetailText(_ block: MessageBlock) -> String {
         var sections: [String] = []
         if let input = block.input?.trimmingCharacters(in: .whitespacesAndNewlines), !input.isEmpty {
-            sections.append("Input\n\(input)")
+            sections.append("输入\n\(input)")
         }
         let rawOut = block.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !rawOut.isEmpty {
-            sections.append(sections.isEmpty ? rawOut : "Output\n\(rawOut)")
+            sections.append(sections.isEmpty ? rawOut : "输出\n\(rawOut)")
         }
         if block.truncated == true {
-            sections.append("[output truncated]")
+            sections.append("[输出已截断]")
         }
-        return sections.isEmpty ? "No output" : sections.joined(separator: "\n\n")
+        return sections.isEmpty ? "暂无输出" : sections.joined(separator: "\n\n")
+    }
+
+    /// Plan and question states as readers see them; an unknown native value is left out rather than shown raw.
+    static func nativeStatusLabel(_ status: String?) -> String {
+        switch (status ?? "").lowercased().replacingOccurrences(of: "_", with: "") {
+        case "completed", "succeeded", "success": "已完成"
+        case "streaming", "running", "inprogress", "active": "进行中"
+        case "pending": "待处理"
+        case "failed", "error": "失败"
+        case "interrupted", "cancelled", "canceled": "已中断"
+        case "approved", "accepted": "已批准"
+        case "rejected", "declined": "已拒绝"
+        default: ""
+        }
     }
 
     static func messageBlockText(_ block: MessageBlock) -> String {
