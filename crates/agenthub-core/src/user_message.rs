@@ -8,6 +8,7 @@ use std::{
     hash::{Hash, Hasher},
     io::Read,
     path::Path,
+    sync::Arc,
 };
 
 mod context;
@@ -159,8 +160,12 @@ pub struct UserAttachment {
 
 #[derive(Debug, Clone, PartialEq)]
 enum AttachmentSource {
-    Embedded(String),
-    File { path: String, fingerprint: String },
+    /// Shared: every history snapshot that holds the message copies it.
+    Embedded(Arc<str>),
+    File {
+        path: String,
+        fingerprint: String,
+    },
     Unavailable,
 }
 
@@ -437,7 +442,7 @@ fn parse_user_message_inner(
                 if embedded_paths.contains(path) || !consumed.insert(path.to_owned()) {
                     continue;
                 }
-                result.add_file_with_stat(
+                result.add_file(
                     mentions
                         .iter()
                         .find(|mention| mention.path == path)
@@ -455,7 +460,7 @@ fn parse_user_message_inner(
     }
     for mention in mentions {
         if consumed.insert(mention.path.clone()) {
-            result.add_file_with_stat(mention, stat_files);
+            result.add_file(mention, stat_files);
         }
     }
     result
@@ -508,11 +513,14 @@ impl UserMessage {
                 path.to_owned()
             };
             let mut next = UserMessage::default();
-            next.add_file(FileMention {
-                name: attachment.name.clone(),
-                path,
-                image: attachment.kind == "image",
-            });
+            next.add_file(
+                FileMention {
+                    name: attachment.name.clone(),
+                    path,
+                    image: attachment.kind == "image",
+                },
+                true,
+            );
             let mut updated = next.attachments.remove(0);
             updated.id = format!("{index}-{}", updated.id.split_once('-').unwrap().1);
             self.attachments[index] = updated;
@@ -559,17 +567,13 @@ impl UserMessage {
             reason: reason.map(str::to_owned),
         });
         self.sources.push(if reason.is_none() {
-            AttachmentSource::Embedded(data)
+            AttachmentSource::Embedded(data.into())
         } else {
             AttachmentSource::Unavailable
         });
     }
 
-    fn add_file(&mut self, file: FileMention) {
-        self.add_file_with_stat(file, true);
-    }
-
-    fn add_file_with_stat(&mut self, file: FileMention, stat_file: bool) {
+    fn add_file(&mut self, file: FileMention, stat_file: bool) {
         let fingerprint = stat_file
             .then(|| file_fingerprint(Path::new(&file.path)).ok())
             .flatten();
@@ -633,7 +637,7 @@ impl UserMessage {
                 .sources
                 .iter()
                 .map(|s| match s {
-                    AttachmentSource::Embedded(data) => data.capacity(),
+                    AttachmentSource::Embedded(data) => data.len(),
                     AttachmentSource::File { path, fingerprint } => {
                         path.capacity() + fingerprint.capacity()
                     }
