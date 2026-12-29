@@ -1249,7 +1249,7 @@ pub(crate) async fn background_work(delivery: &NativeDelivery) -> Result<Backgro
         let (id, event) = (id.to_owned(), delivery.event.clone());
         return agenthub_core::read_tasks::spawn_blocking(move || {
             let paths = AntigravityPaths::default_for_user()?;
-            let store = paths.offline_store_for_id(&id);
+            let store = AntigravityPaths::offline(paths.store_for_id(&id).home);
             antigravity::sessions::offline_background_work(&store, &id, &event)
         })
         .await?;

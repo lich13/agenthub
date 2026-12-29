@@ -920,22 +920,13 @@ impl LiveEndpointSet {
         }
     }
 
-    pub(crate) fn has_multi_instance_conflict<'a>(
-        &self,
-        target_ids: impl IntoIterator<Item = &'a str>,
-    ) -> bool {
-        let mut unique = BTreeSet::new();
-        for id in target_ids {
-            if let Some(indices) = self.owners.get(id) {
-                for &idx in indices {
-                    unique.insert(idx);
-                    if unique.len() > 1 {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+    pub(crate) fn other_instances(&self, owner: &LiveRpc) -> Vec<LiveRpc> {
+        self.instances
+            .iter()
+            .map(|(rpc, _)| rpc)
+            .filter(|rpc| rpc.port != owner.port)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn resolve_mutation_owner<'a>(

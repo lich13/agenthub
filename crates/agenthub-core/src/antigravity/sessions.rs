@@ -201,24 +201,9 @@ impl AntigravityPaths {
         has_primary_session_storage(&cli, id).then_some(cli)
     }
 
-    /// The store whose files hold the conversation, without asking the app.
-    pub fn offline_store_for_id(&self, id: &str) -> Self {
+    pub fn store_for_id(&self, id: &str) -> Self {
         self.cli_store_for_id(id)
-            .unwrap_or_else(|| Self::offline(self.home.clone()))
-    }
-
-    pub(crate) fn store_for_id(&self, id: &str, live: Option<&Value>) -> Self {
-        if let Some(cli) = self.cli_store_for_id(id) {
-            return cli;
-        }
-        if live
-            .and_then(|v| v["trajectorySummaries"].get(id))
-            .is_some()
-            || has_primary_session_storage(self, id)
-        {
-            return self.primary_store();
-        }
-        self.primary_store()
+            .unwrap_or_else(|| self.primary_store())
     }
 
     pub(crate) fn other_store_for(&self, chosen_home: &Path) -> Option<Self> {
@@ -2354,7 +2339,7 @@ pub fn list_sessions(
 ) -> Result<Vec<ProviderSessionSummary>> {
     let mut items = list_sessions_without_storage(paths, request)?;
     for item in &mut items {
-        let store = paths.store_for_id(&item.id, None);
+        let store = paths.store_for_id(&item.id);
         attach_storage_size(&store, item);
     }
     Ok(items)
@@ -2379,7 +2364,7 @@ pub(crate) fn list_sessions_without_storage(
 
 pub fn session_summary(paths: &AntigravityPaths, key: &str) -> Result<ProviderSessionSummary> {
     let mut summary = session_summary_without_storage(paths, key)?;
-    let store = paths.store_for_id(&summary.id, None);
+    let store = paths.store_for_id(&summary.id);
     attach_storage_size(&store, &mut summary);
     Ok(summary)
 }

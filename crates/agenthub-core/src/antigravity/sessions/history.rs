@@ -1189,14 +1189,12 @@ fn summary_and_events(paths: &AntigravityPaths, id: &str) -> Result<LoadedSessio
         .into_iter()
         .next()
         .context("未找到 Antigravity 会话")?;
-    let store = paths.store_for_id(id, endpoints.merged_payload.as_ref());
-    let store_ep = (store.home == primary.home).then_some(owner).flatten();
-    let events = load_events_from_source(&store, id, store_ep.as_ref())?;
+    let events = load_events_from_source(&primary, id, owner.as_ref())?;
     Ok(LoadedSessionSource {
         summary,
         events,
-        store,
-        endpoint: store_ep,
+        store: primary,
+        endpoint: owner,
     })
 }
 

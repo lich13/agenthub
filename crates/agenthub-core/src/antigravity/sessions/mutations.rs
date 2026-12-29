@@ -190,12 +190,8 @@ pub(crate) fn resolve_target_store_and_endpoint(
     }
     let primary = paths.primary_store();
     let endpoints = connect_all_endpoints(&primary)?;
-    let store = paths.store_for_id(key, endpoints.merged_payload.as_ref());
-    if store.home == primary.home {
-        Ok((primary, endpoints.owner_for_read(key).cloned()))
-    } else {
-        Ok((store, None))
-    }
+    let owner = endpoints.owner_for_read(key).cloned();
+    Ok((primary, owner))
 }
 
 fn resolve_mutation_store_and_endpoint(
@@ -208,10 +204,6 @@ fn resolve_mutation_store_and_endpoint(
     }
     let primary = paths.primary_store();
     let endpoints = connect_all_endpoints_for_mutation(&primary)?;
-    let store = paths.store_for_id(key, endpoints.merged_payload.as_ref());
-    if store.home != primary.home {
-        return Ok((store, None));
-    }
     if endpoints.instances.is_empty() && endpoints.is_complete() {
         return Ok((primary, None));
     }
@@ -833,87 +825,194 @@ fn clean_other_store_mirror_rows(
     }
 }
 
+/// Both stores and the running instances, read once for several sessions.
+struct Inventory<'a> {
+    paths: &'a AntigravityPaths,
+    primary: AntigravityPaths,
+    cli: Option<AntigravityPaths>,
+    live_set: LiveEndpointSet,
+    primary_children: BTreeMap<String, Vec<String>>,
+    cli_children: BTreeMap<String, Vec<String>>,
+}
+
+impl<'a> Inventory<'a> {
+    fn connect(paths: &'a AntigravityPaths) -> Result<Self> {
+        let primary = paths.primary_store();
+        Ok(Self {
+            paths,
+            live_set: connect_all_endpoints_for_mutation(&primary)?,
+            primary,
+            cli: paths.cli_store().filter(|cli| cli.home.is_dir()),
+            primary_children: BTreeMap::new(),
+            cli_children: BTreeMap::new(),
+        })
+    }
+
+    fn live(&self) -> Option<&Value> {
+        self.live_set.merged_payload.as_ref()
+    }
+
+    fn read_children(&mut self, roots: &[String], primary_too: bool) -> Result<()> {
+        let read = |store: &AntigravityPaths, live: Option<&Value>| -> Result<_> {
+            let mut children = read_children_map(store, live)?;
+            expand_transcript_children_for_roots(store, &mut children, roots);
+            Ok(children)
+        };
+        if primary_too {
+            self.primary_children = read(&self.primary, self.live())?;
+        }
+        if let Some(cli) = &self.cli {
+            self.cli_children = read(cli, None)?;
+        }
+        Ok(())
+    }
+
+    fn preview(
+        &self,
+        summary: ProviderSessionSummary,
+        operation: SessionOperation,
+        include_descendants: bool,
+    ) -> Result<SessionBatchItem> {
+        let store = self.paths.store_for_id(&summary.id);
+        let (owner, children) = if store.home == self.primary.home {
+            let kids = descendant_ids(&self.primary_children, &summary.id);
+            let ids = std::iter::once(&summary.id).chain(&kids);
+            let owner = self
+                .live_set
+                .resolve_mutation_owner(ids.map(String::as_str))?;
+            (owner, &self.primary_children)
+        } else {
+            (None, &self.cli_children)
+        };
+        preview_from_summary(
+            &store,
+            summary,
+            owner.as_ref().map(|(_, live)| live),
+            children,
+            operation,
+            include_descendants,
+        )
+    }
+
+    /// Orphans of both stores. Those whose locks cannot be probed are left out
+    /// and named in `lock_errors` instead.
+    fn orphans(
+        &self,
+        lock_errors: &mut BTreeMap<String, String>,
+    ) -> Result<Vec<VerifiedOrphanSubagent>> {
+        let mut orphans = scan_store_orphan_subagents(
+            self.paths,
+            &self.primary,
+            self.live(),
+            &self.primary_children,
+            lock_errors,
+        )?;
+        if let Some(cli) = &self.cli {
+            orphans.extend(scan_store_orphan_subagents(
+                self.paths,
+                cli,
+                None,
+                &self.cli_children,
+                lock_errors,
+            )?);
+        }
+        Ok(orphans)
+    }
+
+    /// The instance to delete an orphan of the app's store through.
+    fn orphan_owner(&self, orphan: &VerifiedOrphanSubagent) -> Result<Option<(LiveRpc, Value)>> {
+        if orphan.store.home != self.primary.home {
+            return Ok(None);
+        }
+        let ids = std::iter::once(&orphan.id).chain(&orphan.descendants);
+        self.live_set
+            .resolve_mutation_owner(ids.map(String::as_str))
+    }
+
+    /// Deletes an orphan with its descendants, unless something changed since
+    /// it was found.
+    fn delete_orphan(
+        &self,
+        orphan: &VerifiedOrphanSubagent,
+    ) -> Result<UnifiedAntigravityStepOutcome> {
+        let store = &orphan.store;
+        let live = self.live().filter(|_| store.home == self.primary.home);
+        let lock_error = |err| anyhow::anyhow!("无法探测 Antigravity 会话锁：{err}");
+        for ancestor in &orphan.missing_ancestors {
+            if check_ancestor_exists(self.paths, store, live, ancestor).map_err(lock_error)? {
+                return Ok(UnifiedAntigravityStepOutcome::Skipped(
+                    "父会话已恢复或存在，已跳过".into(),
+                ));
+            }
+        }
+        let owner = self.orphan_owner(orphan)?;
+        let mut ordered_ids: Vec<String> = orphan.descendants.iter().rev().cloned().collect();
+        ordered_ids.push(orphan.id.clone());
+        for id in &ordered_ids {
+            if is_cascade_running(live, id)
+                || probe_presence_locked_shared(store, id).map_err(lock_error)?
+            {
+                return Ok(UnifiedAntigravityStepOutcome::Skipped(
+                    "孤立子会话当前处于活跃或打开状态，已跳过".into(),
+                ));
+            }
+        }
+        let (_, residuals) = delete_ordered_ids_in_store(
+            self.paths,
+            store,
+            owner.as_ref().map(|(rpc, _)| rpc),
+            &owner
+                .as_ref()
+                .map(|(rpc, _)| self.live_set.other_instances(rpc))
+                .unwrap_or_default(),
+            owner.as_ref().map(|(_, live)| live),
+            &ordered_ids,
+        )?;
+        Ok(if residuals.is_empty() {
+            UnifiedAntigravityStepOutcome::Deleted(orphan.bytes)
+        } else {
+            UnifiedAntigravityStepOutcome::Failed(
+                Some("部分孤立子会话文件未完成删除".into()),
+                residuals,
+            )
+        })
+    }
+}
+
 pub fn preview_batch(
     paths: &AntigravityPaths,
     keys: &[String],
     operation: SessionOperation,
     include_descendants: bool,
 ) -> Vec<Result<SessionBatchItem>> {
-    let primary = paths.primary_store();
-    let cli = paths.cli_store();
     let context = (|| -> Result<_> {
-        let live_set = connect_all_endpoints_for_mutation(&primary)?;
-        let live = live_set.merged_payload.clone();
-        let summaries = list_summaries_from_source(paths, None, live.as_ref())?
+        let mut inventory = Inventory::connect(paths)?;
+        let summaries = list_summaries_from_source(paths, None, inventory.live())?
             .into_iter()
             .map(|summary| (summary.id.clone(), summary))
             .collect::<BTreeMap<_, _>>();
-        let mut primary_children = if operation == SessionOperation::Delete
-            || live.is_none()
-            || live_set.instances.len() > 1
-        {
-            read_children_map(&primary, live.as_ref())?
-        } else {
-            BTreeMap::new()
-        };
-        let mut cli_children = match &cli {
-            Some(c) if c.home.is_dir() => read_children_map(c, None)?,
-            _ => BTreeMap::new(),
-        };
-        if operation == SessionOperation::Delete || live.is_none() || live_set.instances.len() > 1 {
-            let valid_keys: Vec<String> = keys
-                .iter()
-                .filter(|k| uuid::Uuid::parse_str(k).is_ok())
-                .cloned()
-                .collect();
-            expand_transcript_children_for_roots(&primary, &mut primary_children, &valid_keys);
-            if let Some(c) = &cli {
-                expand_transcript_children_for_roots(c, &mut cli_children, &valid_keys);
-            }
-        }
-        Ok((live_set, live, summaries, primary_children, cli_children))
+        let roots: Vec<String> = keys
+            .iter()
+            .filter(|key| uuid::Uuid::parse_str(key).is_ok())
+            .cloned()
+            .collect();
+        // The only running instance archives its own tree.
+        let archived_by_app = operation != SessionOperation::Delete
+            && inventory.live().is_some()
+            && inventory.live_set.instances.len() == 1;
+        inventory.read_children(&roots, !archived_by_app)?;
+        Ok((inventory, summaries))
     })();
     keys.iter()
         .map(|key| {
             valid_cascade_id(key)?;
-            let (live_set, live, summaries, primary_children, cli_children) = context
+            let (inventory, summaries) = context
                 .as_ref()
                 .map_err(|error| anyhow::anyhow!("{error:#}"))?;
             let summary = summaries
                 .get(key)
-                .with_context(|| format!("未找到 Antigravity 会话：{key}"))?
-                .clone();
-            let store = paths.store_for_id(key, live.as_ref());
-            if cli.as_ref().is_some_and(|c| c.home == store.home) {
-                preview_from_summary(
-                    &store,
-                    summary,
-                    None,
-                    cli_children,
-                    operation,
-                    include_descendants,
-                )
-            } else {
-                let kids = descendant_ids(primary_children, key);
-                if live_set.has_multi_instance_conflict(
-                    std::iter::once(key.as_str()).chain(kids.iter().map(String::as_str)),
-                ) {
-                    bail!("该会话同时在多个 Antigravity 实例中加载，请先关闭重复窗口后再操作");
-                }
-                let owner_live = live_set
-                    .resolve_mutation_owner(
-                        std::iter::once(key.as_str()).chain(kids.iter().map(String::as_str)),
-                    )?
-                    .map(|(_, payload)| payload);
-                preview_from_summary(
-                    &primary,
-                    summary,
-                    owner_live.as_ref(),
-                    primary_children,
-                    operation,
-                    include_descendants,
-                )
-            }
+                .with_context(|| format!("未找到 Antigravity 会话：{key}"))?;
+            inventory.preview(summary.clone(), operation, include_descendants)
         })
         .collect()
 }
@@ -1204,19 +1303,12 @@ fn resolve_delete_store_and_endpoints(
     }
     let primary = paths.primary_store();
     let endpoints = connect_all_endpoints_for_mutation(&primary)?;
-    if endpoints
+    let in_primary = endpoints
         .merged_payload
         .as_ref()
-        .and_then(|v| v["trajectorySummaries"].get(key))
-        .is_some()
-        || has_primary_session_storage(&primary, key)
-    {
-        return Ok((
-            primary,
-            (!endpoints.instances.is_empty() || !endpoints.is_complete()).then_some(endpoints),
-        ));
-    }
-    if let Some(cli) = paths.cli_store() {
+        .is_some_and(|live| live["trajectorySummaries"].get(key).is_some())
+        || has_primary_session_storage(&primary, key);
+    if let Some(cli) = paths.cli_store().filter(|_| !in_primary) {
         if store_has_shared_session_entry(&cli, key)
             || (store_has_residual_session_data(&cli, key)
                 && !store_has_residual_session_data(&primary, key))
@@ -1224,15 +1316,8 @@ fn resolve_delete_store_and_endpoints(
             return Ok((cli, None));
         }
     }
-    let store = paths.store_for_id(key, endpoints.merged_payload.as_ref());
-    if store.home == primary.home {
-        Ok((
-            primary,
-            (!endpoints.instances.is_empty() || !endpoints.is_complete()).then_some(endpoints),
-        ))
-    } else {
-        Ok((store, None))
-    }
+    let reachable = !endpoints.instances.is_empty() || !endpoints.is_complete();
+    Ok((primary, reachable.then_some(endpoints)))
 }
 
 fn session_exists_or_claimed_by_other_root(
@@ -1591,14 +1676,8 @@ pub fn execute_batch_item(
             }
             ordered_ids.push(key.to_owned());
 
-            let extra_live_rpcs: Vec<LiveRpc> = match (&live_set, &live_rpc) {
-                (Some(set), Some(primary_rpc)) => set
-                    .instances
-                    .iter()
-                    .map(|(r, _)| r)
-                    .filter(|r| r.port != primary_rpc.port)
-                    .cloned()
-                    .collect(),
+            let extra_live_rpcs = match (&live_set, &live_rpc) {
+                (Some(set), Some(owner)) => set.other_instances(owner),
                 _ => Vec::new(),
             };
             let (deleted_ids, residuals) = delete_ordered_ids_in_store(
@@ -1634,6 +1713,23 @@ pub struct UnifiedAntigravityCleanupCandidate {
     pub blocked_reason: Option<String>,
 }
 
+impl UnifiedAntigravityCleanupCandidate {
+    /// Offers the bytes and fingerprint to clean, or the reason it cannot be.
+    fn new(id: String, title: String, preview: Result<(u64, Option<String>)>) -> Self {
+        let (bytes, fingerprint, blocked_reason) = match preview {
+            Ok((bytes, fingerprint)) => (bytes, fingerprint, None),
+            Err(err) => (0, None, Some(err.to_string())),
+        };
+        Self {
+            id,
+            title,
+            bytes,
+            fingerprint,
+            blocked_reason,
+        }
+    }
+}
+
 pub enum UnifiedAntigravityStepOutcome {
     Deleted(u64),
     Skipped(String),
@@ -1647,7 +1743,7 @@ struct VerifiedOrphanSubagent {
     bytes: u64,
     fingerprint: String,
     descendants: Vec<String>,
-    is_cli_store: bool,
+    store: AntigravityPaths,
 }
 
 fn check_ancestor_exists(
@@ -1681,18 +1777,50 @@ fn check_ancestor_exists(
     Ok(false)
 }
 
+/// The ancestors of a subagent when none of them is left. `None` when one still
+/// exists, or when the records do not name a single line of them.
+fn missing_ancestors(
+    paths: &AntigravityPaths,
+    store: &AntigravityPaths,
+    all_live: Option<&Value>,
+    parent_sets: &BTreeMap<String, BTreeSet<String>>,
+    root_id: Option<&String>,
+    id: &String,
+) -> std::io::Result<Option<Vec<String>>> {
+    let mut missing: Vec<String> = Vec::new();
+    let mut parents = parent_sets.get(id);
+    while let Some(parent) = parents.and_then(BTreeSet::first) {
+        if parents.is_some_and(|parents| parents.len() > 1)
+            || missing.len() == 32
+            || parent == id
+            || missing.contains(parent)
+            || check_ancestor_exists(paths, store, all_live, parent)?
+        {
+            return Ok(None);
+        }
+        missing.push(parent.clone());
+        parents = parent_sets.get(parent);
+    }
+    if let Some(root_id) = root_id.filter(|root_id| !missing.contains(root_id)) {
+        if check_ancestor_exists(paths, store, all_live, root_id)? {
+            return Ok(None);
+        }
+        missing.push(root_id.clone());
+    }
+    Ok(Some(missing))
+}
+
 fn scan_store_orphan_subagents(
     paths: &AntigravityPaths,
     store: &AntigravityPaths,
-    is_cli_store: bool,
     all_live: Option<&Value>,
     children_map: &BTreeMap<String, Vec<String>>,
-    now_ms: i64,
-    mut lock_errors: Option<&mut BTreeMap<String, String>>,
-) -> Result<BTreeMap<String, VerifiedOrphanSubagent>> {
+    lock_errors: &mut BTreeMap<String, String>,
+) -> Result<Vec<VerifiedOrphanSubagent>> {
     if !store.home.is_dir() {
-        return Ok(BTreeMap::new());
+        return Ok(Vec::new());
     }
+    let now_ms = super::now_epoch_ms();
     let mut parent_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut root_ids: BTreeMap<String, String> = BTreeMap::new();
     let mut titles: BTreeMap<String, String> = BTreeMap::new();
@@ -1867,115 +1995,48 @@ fn scan_store_orphan_subagents(
         }
     }
 
-    let mut out = BTreeMap::new();
+    let is_busy = |node_id: &str| -> std::io::Result<bool> {
+        Ok(probe_presence_locked_shared(store, node_id)?
+            || is_cascade_running(all_live, node_id)
+            || is_session_busy_status(super::evaluate_node_status_offline(
+                store,
+                node_id,
+                sqlite_statuses.get(node_id).copied(),
+                now_ms,
+            )))
+    };
+    let mut out = Vec::new();
     for (cid, parents) in &parent_sets {
-        if parents.len() != 1
+        let Some(direct_parent) = parents.first().filter(|_| parents.len() == 1) else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(direct_parent).is_err()
             || !has_primary_session_storage(store, cid)
-            || paths.store_for_id(cid, all_live).home != store.home
+            || paths.store_for_id(cid).home != store.home
         {
             continue;
         }
-        let direct_parent = parents.iter().next().expect("single parent").clone();
-        if uuid::Uuid::parse_str(&direct_parent).is_err() {
-            continue;
-        }
-        let mut visited = BTreeSet::from([cid.clone()]);
-        let mut missing_ancestors = Vec::new();
-        let mut curr = direct_parent.clone();
-        let mut valid_orphan_chain = true;
-        let mut ancestor_lock_err = None;
-        let mut hops = 0usize;
-        loop {
-            hops += 1;
-            if hops > 32 || !visited.insert(curr.clone()) {
-                valid_orphan_chain = false;
-                break;
-            }
-            match check_ancestor_exists(paths, store, all_live, &curr) {
-                Ok(true) => {
-                    valid_orphan_chain = false;
-                    break;
-                }
-                Ok(false) => missing_ancestors.push(curr.clone()),
-                Err(err) => {
-                    ancestor_lock_err = Some(format!("无法探测 Antigravity 会话锁：{err}"));
-                    valid_orphan_chain = false;
-                    break;
-                }
-            }
-            match parent_sets.get(&curr) {
-                Some(anc_parents) if anc_parents.len() == 1 => {
-                    curr = anc_parents.iter().next().expect("single parent").clone();
-                }
-                Some(anc_parents) if anc_parents.is_empty() => break,
-                Some(_) => {
-                    valid_orphan_chain = false;
-                    break;
-                }
-                None => break,
-            }
-        }
-        if let Some(reason) = ancestor_lock_err {
-            if let Some(errs) = lock_errors.as_deref_mut() {
-                errs.entry(cid.clone()).or_insert(reason);
-            }
-            continue;
-        }
-        if !valid_orphan_chain {
-            continue;
-        }
-        if let Some(rid) = root_ids.get(cid) {
-            if !missing_ancestors.iter().any(|anc| anc == rid) {
-                match check_ancestor_exists(paths, store, all_live, rid) {
-                    Ok(true) => continue,
-                    Ok(false) => missing_ancestors.push(rid.clone()),
-                    Err(err) => {
-                        if let Some(errs) = lock_errors.as_deref_mut() {
-                            errs.entry(cid.clone())
-                                .or_insert_with(|| format!("无法探测 Antigravity 会话锁：{err}"));
-                        }
-                        continue;
+        let descendants = descendant_ids(children_map, cid);
+        let verified = (|| {
+            let root_id = root_ids.get(cid);
+            let missing = missing_ancestors(paths, store, all_live, &parent_sets, root_id, cid)?;
+            if missing.is_some() {
+                for node_id in std::iter::once(cid).chain(&descendants) {
+                    if is_busy(node_id)? {
+                        return Ok(None);
                     }
                 }
             }
-        }
-
-        let descendants = descendant_ids(children_map, cid);
-        let mut node_or_desc_busy = false;
-        let mut subtree_lock_err = None;
-        for node_id in std::iter::once(cid).chain(descendants.iter()) {
-            match probe_presence_locked_shared(store, node_id) {
-                Ok(true) => {
-                    node_or_desc_busy = true;
-                    break;
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    subtree_lock_err = Some(format!("无法探测 Antigravity 会话锁：{err}"));
-                    break;
-                }
+            Ok::<_, std::io::Error>(missing)
+        })();
+        let missing_ancestors = match verified {
+            Ok(Some(missing)) => missing,
+            Ok(None) => continue,
+            Err(err) => {
+                lock_errors.insert(cid.clone(), format!("无法探测 Antigravity 会话锁：{err}"));
+                continue;
             }
-            if is_cascade_running(all_live, node_id)
-                || is_session_busy_status(super::evaluate_node_status_offline(
-                    store,
-                    node_id,
-                    sqlite_statuses.get(node_id).copied(),
-                    now_ms,
-                ))
-            {
-                node_or_desc_busy = true;
-                break;
-            }
-        }
-        if let Some(reason) = subtree_lock_err {
-            if let Some(errs) = lock_errors.as_deref_mut() {
-                errs.entry(cid.clone()).or_insert(reason);
-            }
-            continue;
-        }
-        if node_or_desc_busy {
-            continue;
-        }
+        };
 
         let mut target_paths = owned_disk_paths(store, cid);
         for desc in &descendants {
@@ -1994,18 +2055,15 @@ fn scan_store_orphan_subagents(
         let fingerprint = hex::encode(Sha256::digest(format!(
             "antigravity:orphan:{cid}:{bytes}:{direct_parent}"
         )));
-        out.insert(
-            cid.clone(),
-            VerifiedOrphanSubagent {
-                id: cid.clone(),
-                missing_ancestors,
-                title,
-                bytes,
-                fingerprint,
-                descendants,
-                is_cli_store,
-            },
-        );
+        out.push(VerifiedOrphanSubagent {
+            id: cid.clone(),
+            missing_ancestors,
+            title,
+            bytes,
+            fingerprint,
+            descendants,
+            store: store.clone(),
+        });
     }
     Ok(out)
 }
@@ -2013,129 +2071,35 @@ fn scan_store_orphan_subagents(
 pub fn preview_unified_cleanup_candidates(
     paths: &AntigravityPaths,
 ) -> Result<Vec<UnifiedAntigravityCleanupCandidate>> {
-    let primary = paths.primary_store();
-    let cli = paths.cli_store();
-    let now_ms = super::now_epoch_ms();
-    let live_set = connect_all_endpoints_for_mutation(&primary)?;
-    let live = live_set.merged_payload.clone();
-    let archived_summaries: Vec<ProviderSessionSummary> =
-        super::list_summaries_from_source_filtered(paths, None, Some(true), live.as_ref())?;
-    let mut primary_children = read_children_map(&primary, live.as_ref())?;
-    let archived_ids: Vec<String> = archived_summaries.iter().map(|s| s.id.clone()).collect();
-    expand_transcript_children_for_roots(&primary, &mut primary_children, &archived_ids);
-    let cli_children = match &cli {
-        Some(c) if c.home.is_dir() => {
-            let mut m = read_children_map(c, None)?;
-            expand_transcript_children_for_roots(c, &mut m, &archived_ids);
-            m
-        }
-        _ => BTreeMap::new(),
-    };
+    let mut inventory = Inventory::connect(paths)?;
+    let archived =
+        super::list_summaries_from_source_filtered(paths, None, Some(true), inventory.live())?;
+    let archived_ids: Vec<String> = archived.iter().map(|s| s.id.clone()).collect();
+    inventory.read_children(&archived_ids, true)?;
 
-    let mut out = Vec::new();
-    let mut seen_ids = BTreeSet::new();
-    for summary in archived_summaries {
-        seen_ids.insert(summary.id.clone());
-        let store = paths.store_for_id(&summary.id, live.as_ref());
-        let res = if cli.as_ref().is_some_and(|c| c.home == store.home) {
-            preview_from_summary(
-                &store,
-                summary.clone(),
-                None,
-                &cli_children,
-                SessionOperation::Delete,
-                true,
-            )
-        } else {
-            let kids = descendant_ids(&primary_children, &summary.id);
-            match live_set.resolve_mutation_owner(
-                std::iter::once(summary.id.as_str()).chain(kids.iter().map(String::as_str)),
-            ) {
-                Ok(owner) => preview_from_summary(
-                    &primary,
-                    summary.clone(),
-                    owner.as_ref().map(|(_, v)| v),
-                    &primary_children,
-                    SessionOperation::Delete,
-                    true,
-                ),
-                Err(err) => Err(err),
-            }
-        };
-        match res {
-            Ok(preview) => {
-                let blocked = (!preview.allowed)
-                    .then(|| preview.reason.unwrap_or_else(|| "当前无法安全清理".into()));
-                out.push(UnifiedAntigravityCleanupCandidate {
-                    id: summary.session_key,
-                    title: summary.title,
-                    bytes: preview.bytes,
-                    fingerprint: preview.fingerprint,
-                    blocked_reason: blocked,
-                });
-            }
-            Err(err) => {
-                out.push(UnifiedAntigravityCleanupCandidate {
-                    id: summary.session_key,
-                    title: summary.title,
-                    bytes: 0,
-                    fingerprint: None,
-                    blocked_reason: Some(err.to_string()),
-                });
-            }
-        }
-    }
-
-    let primary_orphans = scan_store_orphan_subagents(
-        paths,
-        &primary,
-        false,
-        live.as_ref(),
-        &primary_children,
-        now_ms,
-        None,
-    )?;
-    for (_, orphan) in primary_orphans {
+    let mut out: Vec<_> = archived
+        .into_iter()
+        .map(|summary| {
+            let (id, title) = (summary.session_key.clone(), summary.title.clone());
+            let preview = inventory
+                .preview(summary, SessionOperation::Delete, true)
+                .map(|preview| (preview.bytes, preview.fingerprint));
+            UnifiedAntigravityCleanupCandidate::new(id, title, preview)
+        })
+        .collect();
+    let mut seen_ids = BTreeSet::from_iter(archived_ids);
+    for orphan in inventory.orphans(&mut BTreeMap::new())? {
         if seen_ids.insert(orphan.id.clone()) {
-            match live_set.resolve_mutation_owner(
-                std::iter::once(orphan.id.as_str())
-                    .chain(orphan.descendants.iter().map(String::as_str)),
-            ) {
-                Ok(_) => out.push(UnifiedAntigravityCleanupCandidate {
-                    id: orphan.id,
-                    title: orphan.title,
-                    bytes: orphan.bytes,
-                    fingerprint: Some(orphan.fingerprint),
-                    blocked_reason: None,
-                }),
-                Err(err) => out.push(UnifiedAntigravityCleanupCandidate {
-                    id: orphan.id,
-                    title: orphan.title,
-                    bytes: 0,
-                    fingerprint: None,
-                    blocked_reason: Some(err.to_string()),
-                }),
-            }
+            let preview = inventory
+                .orphan_owner(&orphan)
+                .map(|_| (orphan.bytes, Some(orphan.fingerprint)));
+            out.push(UnifiedAntigravityCleanupCandidate::new(
+                orphan.id,
+                orphan.title,
+                preview,
+            ));
         }
     }
-    if let Some(c) = &cli {
-        if c.home.is_dir() {
-            let cli_orphans =
-                scan_store_orphan_subagents(paths, c, true, None, &cli_children, now_ms, None)?;
-            for (_, orphan) in cli_orphans {
-                if seen_ids.insert(orphan.id.clone()) {
-                    out.push(UnifiedAntigravityCleanupCandidate {
-                        id: orphan.id,
-                        title: orphan.title,
-                        bytes: orphan.bytes,
-                        fingerprint: Some(orphan.fingerprint),
-                        blocked_reason: None,
-                    });
-                }
-            }
-        }
-    }
-
     Ok(out)
 }
 
@@ -2143,317 +2107,61 @@ pub fn execute_unified_cleanup_targets(
     paths: &AntigravityPaths,
     targets: &[(String, Option<String>)],
 ) -> Result<Vec<(String, UnifiedAntigravityStepOutcome)>> {
-    let primary = paths.primary_store();
-    let cli = paths.cli_store();
-    let now_ms = super::now_epoch_ms();
-    let live_set = connect_all_endpoints_for_mutation(&primary)?;
-    let live_payload = live_set.merged_payload.clone();
-    let archived_map: BTreeMap<String, ProviderSessionSummary> =
-        super::list_summaries_from_source_filtered(paths, None, Some(true), live_payload.as_ref())?
+    let mut inventory = Inventory::connect(paths)?;
+    let archived: BTreeMap<String, ProviderSessionSummary> =
+        super::list_summaries_from_source_filtered(paths, None, Some(true), inventory.live())?
             .into_iter()
             .map(|s| (s.id.clone(), s))
             .collect();
-    let mut primary_children = read_children_map(&primary, live_payload.as_ref())?;
+    let target_id = |raw: &str| raw.strip_prefix("ag:").unwrap_or(raw).to_owned();
     let target_ids: Vec<String> = targets
         .iter()
-        .map(|(raw, _)| raw.strip_prefix("ag:").unwrap_or(raw).to_owned())
+        .map(|(raw, _)| target_id(raw))
         .filter(|id| uuid::Uuid::parse_str(id).is_ok())
         .collect();
-    expand_transcript_children_for_roots(&primary, &mut primary_children, &target_ids);
-    let cli_children = match &cli {
-        Some(c) if c.home.is_dir() => {
-            let mut m = read_children_map(c, None)?;
-            expand_transcript_children_for_roots(c, &mut m, &target_ids);
-            m
-        }
-        _ => BTreeMap::new(),
-    };
-    let mut orphan_lock_errors = BTreeMap::new();
-    let mut orphan_map = scan_store_orphan_subagents(
-        paths,
-        &primary,
-        false,
-        live_payload.as_ref(),
-        &primary_children,
-        now_ms,
-        Some(&mut orphan_lock_errors),
-    )?;
-    if let Some(c) = &cli {
-        if c.home.is_dir() {
-            for (k, v) in scan_store_orphan_subagents(
-                paths,
-                c,
-                true,
-                None,
-                &cli_children,
-                now_ms,
-                Some(&mut orphan_lock_errors),
-            )? {
-                orphan_map.entry(k).or_insert(v);
-            }
-        }
-    }
+    inventory.read_children(&target_ids, true)?;
+    let mut lock_errors = BTreeMap::new();
+    let orphans = inventory.orphans(&mut lock_errors)?;
 
-    let mut results = Vec::with_capacity(targets.len());
-    for (raw_id, maybe_fp) in targets {
-        let Some(req_fp) = maybe_fp.as_deref() else {
-            results.push((
-                raw_id.clone(),
-                UnifiedAntigravityStepOutcome::Skipped("缺少预览指纹，已跳过".into()),
-            ));
-            continue;
+    let skipped = |reason: &str| Ok(UnifiedAntigravityStepOutcome::Skipped(reason.into()));
+    let clean = |id: &str, previewed: Option<&str>| {
+        let Some(previewed) = previewed else {
+            return skipped("缺少预览指纹，已跳过");
         };
-        let id = raw_id.strip_prefix("ag:").unwrap_or(raw_id);
-        if let Some(summary) = archived_map.get(id).cloned() {
-            let store = paths.store_for_id(id, live_payload.as_ref());
-            let preview_res = if cli.as_ref().is_some_and(|c| c.home == store.home) {
-                preview_from_summary(
-                    &store,
-                    summary,
-                    None,
-                    &cli_children,
-                    SessionOperation::Delete,
-                    true,
-                )
+        if let Some(summary) = archived.get(id) {
+            let preview = inventory.preview(summary.clone(), SessionOperation::Delete, true)?;
+            if preview.fingerprint.as_deref() != Some(previewed) {
+                return skipped("会话状态或指纹已变化，已跳过");
+            }
+            if !session_summary_without_storage(paths, id)?.archived {
+                return skipped("会话已恢复为非归档状态");
+            }
+            let descendants = &preview.descendants;
+            let item = execute_batch_item(paths, id, SessionOperation::Delete, descendants, true)?;
+            return Ok(if item.status == "succeeded" && item.residuals.is_empty() {
+                UnifiedAntigravityStepOutcome::Deleted(preview.bytes)
             } else {
-                let kids = descendant_ids(&primary_children, id);
-                match live_set.resolve_mutation_owner(
-                    std::iter::once(id).chain(kids.iter().map(String::as_str)),
-                ) {
-                    Ok(owner) => preview_from_summary(
-                        &primary,
-                        summary,
-                        owner.as_ref().map(|(_, v)| v),
-                        &primary_children,
-                        SessionOperation::Delete,
-                        true,
-                    ),
-                    Err(err) => Err(err),
-                }
-            };
-            let preview = match preview_res {
-                Ok(p) if p.allowed => p,
-                Ok(p) => {
-                    results.push((
-                        raw_id.clone(),
-                        UnifiedAntigravityStepOutcome::Failed(p.reason, Vec::new()),
-                    ));
-                    continue;
-                }
-                Err(err) => {
-                    results.push((
-                        raw_id.clone(),
-                        UnifiedAntigravityStepOutcome::Failed(Some(err.to_string()), Vec::new()),
-                    ));
-                    continue;
-                }
-            };
-            if preview.fingerprint.as_deref() != Some(req_fp) {
-                results.push((
-                    raw_id.clone(),
-                    UnifiedAntigravityStepOutcome::Skipped("会话状态或指纹已变化，已跳过".into()),
-                ));
-                continue;
-            }
-            match session_summary_without_storage(paths, id) {
-                Ok(latest) if !latest.archived => {
-                    results.push((
-                        raw_id.clone(),
-                        UnifiedAntigravityStepOutcome::Skipped("会话已恢复为非归档状态".into()),
-                    ));
-                    continue;
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    results.push((
-                        raw_id.clone(),
-                        UnifiedAntigravityStepOutcome::Failed(Some(err.to_string()), Vec::new()),
-                    ));
-                    continue;
-                }
-            }
-            let step = match execute_batch_item(
-                paths,
-                id,
-                SessionOperation::Delete,
-                &preview.descendants,
-                true,
-            ) {
-                Ok(item) if item.status == "succeeded" && item.residuals.is_empty() => {
-                    UnifiedAntigravityStepOutcome::Deleted(preview.bytes)
-                }
-                Ok(item) => UnifiedAntigravityStepOutcome::Failed(item.message, item.residuals),
-                Err(err) => {
-                    UnifiedAntigravityStepOutcome::Failed(Some(err.to_string()), Vec::new())
-                }
-            };
-            results.push((raw_id.clone(), step));
-            continue;
+                UnifiedAntigravityStepOutcome::Failed(item.message, item.residuals)
+            });
         }
-
-        if let Some(orphan) = orphan_map.get(id) {
-            if orphan.fingerprint != req_fp {
-                results.push((
-                    raw_id.clone(),
-                    UnifiedAntigravityStepOutcome::Skipped(
-                        "孤立子会话状态或指纹已变化，已跳过".into(),
-                    ),
-                ));
-                continue;
+        if let Some(orphan) = orphans.iter().find(|orphan| orphan.id == id) {
+            if orphan.fingerprint != previewed {
+                return skipped("孤立子会话状态或指纹已变化，已跳过");
             }
-            let store = if orphan.is_cli_store {
-                match &cli {
-                    Some(c) => c.clone(),
-                    None => {
-                        results.push((
-                            raw_id.clone(),
-                            UnifiedAntigravityStepOutcome::Skipped("CLI 存储不可用，已跳过".into()),
-                        ));
-                        continue;
-                    }
-                }
-            } else {
-                primary.clone()
-            };
-            let mut ordered_ids: Vec<String> = orphan.descendants.iter().rev().cloned().collect();
-            ordered_ids.push(orphan.id.clone());
-            let store_live = (!orphan.is_cli_store)
-                .then_some(live_payload.as_ref())
-                .flatten();
-            let mut anc_exists = false;
-            let mut anc_err = None;
-            for anc_id in &orphan.missing_ancestors {
-                match check_ancestor_exists(paths, &store, store_live, anc_id) {
-                    Ok(true) => {
-                        anc_exists = true;
-                        break;
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        anc_err = Some(err);
-                        break;
-                    }
-                }
-            }
-            if let Some(err) = anc_err {
-                results.push((
-                    raw_id.clone(),
-                    UnifiedAntigravityStepOutcome::Failed(
-                        Some(format!("无法探测 Antigravity 会话锁：{err}")),
-                        Vec::new(),
-                    ),
-                ));
-                continue;
-            }
-            if anc_exists {
-                results.push((
-                    raw_id.clone(),
-                    UnifiedAntigravityStepOutcome::Skipped("父会话已恢复或存在，已跳过".into()),
-                ));
-                continue;
-            }
-            let orphan_owner = if orphan.is_cli_store {
-                None
-            } else {
-                match live_set.resolve_mutation_owner(ordered_ids.iter().map(String::as_str)) {
-                    Ok(owner) => owner,
-                    Err(err) => {
-                        results.push((
-                            raw_id.clone(),
-                            UnifiedAntigravityStepOutcome::Failed(
-                                Some(err.to_string()),
-                                Vec::new(),
-                            ),
-                        ));
-                        continue;
-                    }
-                }
-            };
-            let mut lock_check_failed = None;
-            let mut active_or_open = false;
-            for nid in &ordered_ids {
-                if is_cascade_running(store_live, nid) {
-                    active_or_open = true;
-                    break;
-                }
-                match probe_presence_locked_shared(&store, nid) {
-                    Ok(true) => {
-                        active_or_open = true;
-                        break;
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        lock_check_failed = Some(format!("无法探测 Antigravity 会话锁：{err}"));
-                        break;
-                    }
-                }
-            }
-            if let Some(reason) = lock_check_failed {
-                results.push((
-                    raw_id.clone(),
-                    UnifiedAntigravityStepOutcome::Failed(Some(reason), Vec::new()),
-                ));
-                continue;
-            }
-            if active_or_open {
-                results.push((
-                    raw_id.clone(),
-                    UnifiedAntigravityStepOutcome::Skipped(
-                        "孤立子会话当前处于活跃或打开状态，已跳过".into(),
-                    ),
-                ));
-                continue;
-            }
-            let orphan_extra_rpcs: Vec<LiveRpc> = if orphan.is_cli_store {
-                Vec::new()
-            } else if let Some((ref primary_rpc, _)) = orphan_owner {
-                live_set
-                    .instances
-                    .iter()
-                    .map(|(r, _)| r)
-                    .filter(|r| r.port != primary_rpc.port)
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let step = match delete_ordered_ids_in_store(
-                paths,
-                &store,
-                orphan_owner.as_ref().map(|(r, _)| r),
-                &orphan_extra_rpcs,
-                orphan_owner.as_ref().map(|(_, v)| v),
-                &ordered_ids,
-            ) {
-                Ok((_, residuals)) if residuals.is_empty() => {
-                    UnifiedAntigravityStepOutcome::Deleted(orphan.bytes)
-                }
-                Ok((_, residuals)) => UnifiedAntigravityStepOutcome::Failed(
-                    Some("部分孤立子会话文件未完成删除".into()),
-                    residuals,
-                ),
-                Err(err) => {
-                    UnifiedAntigravityStepOutcome::Failed(Some(err.to_string()), Vec::new())
-                }
-            };
-            results.push((raw_id.clone(), step));
-            continue;
+            return inventory.delete_orphan(orphan);
         }
-
-        if let Some(reason) = orphan_lock_errors.get(id) {
-            results.push((
-                raw_id.clone(),
-                UnifiedAntigravityStepOutcome::Failed(Some(reason.clone()), Vec::new()),
-            ));
-            continue;
+        match lock_errors.get(id) {
+            Some(reason) => bail!("{reason}"),
+            None => skipped("目标不在当前已归档或孤立子会话允许集合中，已跳过"),
         }
-
-        results.push((
-            raw_id.clone(),
-            UnifiedAntigravityStepOutcome::Skipped(
-                "目标不在当前已归档或孤立子会话允许集合中，已跳过".into(),
-            ),
-        ));
-    }
-    Ok(results)
+    };
+    Ok(targets
+        .iter()
+        .map(|(raw_id, previewed)| {
+            let outcome = clean(&target_id(raw_id), previewed.as_deref()).unwrap_or_else(|err| {
+                UnifiedAntigravityStepOutcome::Failed(Some(err.to_string()), Vec::new())
+            });
+            (raw_id.clone(), outcome)
+        })
+        .collect())
 }

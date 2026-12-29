@@ -996,10 +996,7 @@ fn load_verified_subagent(
         "子智能体记录已清理或不属于当前存储"
     );
     ensure!(
-        paths
-            .store_for_id(agent_id, endpoint.as_ref().map(|(_, v)| v))
-            .home
-            == store.home,
+        paths.store_for_id(agent_id).home == store.home,
         "拒绝跨存储读取 Antigravity 子智能体"
     );
 
