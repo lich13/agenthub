@@ -45,6 +45,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
     nonisolated(unsafe) private var highlightClearTask: Task<Void, Never>?
     private var isRestoringScroll = false
     private var lastLaidOutWidth: CGFloat = 0
+    private var nextLiveResizeLayout: TimeInterval = 0
     private var requestedAnchor: (scopeKey: String, anchor: ScrollAnchorSnapshot)?
     private var lastClipOriginY: CGFloat = .greatestFiniteMagnitude
     private var upwardScrollIntent: Bool = false
@@ -969,6 +970,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             refreshViewportAttachmentsAndTimeline()
             return
         }
+        if scrollView.inLiveResize, !wasZero, deferLiveResizeLayout() { return }
         let anchor = takeRequestedAnchor(in: rows) ?? (wasZero ? nil : captureScrollAnchor())
         lastLaidOutWidth = w
         column?.width = w
@@ -994,7 +996,21 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             self.lastClipOriginY = clipView.bounds.origin.y
         }
         isRestoringScroll = false
+        nextLiveResizeLayout = ProcessInfo.processInfo.systemUptime + Self.liveResizeInterval
         refreshViewportAttachmentsAndTimeline()
+    }
+
+    /// A new width remeasures every row, which cannot keep up with each frame of a window drag.
+    private static let liveResizeInterval: TimeInterval = 0.1
+
+    private func deferLiveResizeLayout() -> Bool {
+        let wait = nextLiveResizeLayout - ProcessInfo.processInfo.systemUptime
+        guard wait > 0 else { return false }
+        let layout = #selector(scrollViewFrameDidChange(_:))
+        let trailing = Notification(name: NSView.frameDidChangeNotification, object: scrollView)
+        NSObject.cancelPreviousPerformRequests(withTarget: self)
+        perform(layout, with: trailing, afterDelay: wait, inModes: [.common])
+        return true
     }
 
     var renderedContentHeight: CGFloat {

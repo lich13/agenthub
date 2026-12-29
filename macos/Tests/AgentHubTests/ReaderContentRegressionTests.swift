@@ -401,9 +401,11 @@ final class ReaderContentRegressionTests: XCTestCase {
         }
     }
 
-    private func makeTable(_ coordinator: ConversationTableCoordinator) -> (scroll: NSScrollView, table: NSTableView) {
-        let frame = NSRect(x: 0, y: 0, width: 840, height: 600)
-        let scroll = NSScrollView(frame: frame)
+    private func makeTable(
+        _ coordinator: ConversationTableCoordinator,
+        in scroll: NSScrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 840, height: 600))
+    ) -> (scroll: NSScrollView, table: NSTableView) {
+        let frame = scroll.frame
         let table = NSTableView(frame: frame)
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("MainCol"))
         column.width = frame.width
@@ -577,6 +579,42 @@ final class ReaderContentRegressionTests: XCTestCase {
                 pngPath: pngDir.map { "\($0)/drawer-\(scheme.rawValue).png" }
             )
         }
+    }
+
+    func testDraggingTheWindowEdgeRemeasuresRowsAtIntervalsAndEndsAtTheFinalWidth() async throws {
+        final class LiveResizingScrollView: NSScrollView {
+            override var inLiveResize: Bool { true }
+        }
+        let coordinator = ConversationTableCoordinator(store: makeStore(), disclosureStore: ActivityDisclosureStore())
+        let (scroll, table) = makeTable(coordinator, in: LiveResizingScrollView(frame: NSRect(x: 0, y: 0, width: 840, height: 600)))
+        coordinator.updateRowsPreservingAnchor((0 ..< 40).map { index in
+            ConversationRowItem(
+                id: "row-\(index)", timelineId: "row-\(index)",
+                kind: .assistant(markdown: String(repeating: "Reply \(index) wraps when it gets narrow. ", count: 8), foldInstructions: false)
+            )
+        })
+        func resize(to width: CGFloat) {
+            scroll.setFrameSize(NSSize(width: width, height: 600))
+            coordinator.scrollViewFrameDidChange(Notification(name: NSView.frameDidChangeNotification, object: scroll))
+        }
+        func contentHeight() -> CGFloat { table.rect(ofRow: 39).maxY }
+        resize(to: 840)
+        XCTAssertTrue(coordinator.scrollToPositionKey("row-20", reduceMotion: true))
+        let anchor = try XCTUnwrap(coordinator.captureScrollAnchor())
+        let wide = contentHeight()
+
+        for width in stride(from: CGFloat(800), through: 480, by: -40) { resize(to: width) }
+        XCTAssertEqual(contentHeight(), wide, "Frames right after a layout do not measure every row again")
+        try await waitUntil { contentHeight() > wide }
+        let settled = contentHeight()
+        XCTAssertEqual(coordinator.captureScrollAnchor()?.timelineId, anchor.timelineId)
+        XCTAssertEqual(try XCTUnwrap(coordinator.captureScrollAnchor()).deltaY, anchor.deltaY, accuracy: 0.5)
+
+        let reference = ConversationTableCoordinator(store: makeStore(), disclosureStore: ActivityDisclosureStore())
+        let (narrow, narrowTable) = makeTable(reference, in: NSScrollView(frame: NSRect(x: 0, y: 0, width: 480, height: 600)))
+        reference.updateRowsPreservingAnchor(coordinator.rows)
+        XCTAssertEqual(narrow.frame.width, scroll.frame.width)
+        XCTAssertEqual(narrowTable.rect(ofRow: 39).maxY, settled, accuracy: 0.5, "The last frame of the drag is not lost")
     }
 
     func testDrawerKeyTargetShowsWhereKeyboardFocusIs() throws {
