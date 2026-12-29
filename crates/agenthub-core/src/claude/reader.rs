@@ -52,6 +52,27 @@ impl ReadContext {
     }
 }
 
+/// The tool calls a message starts and answers.
+#[derive(Default)]
+struct CallIds<'a> {
+    uses: Vec<&'a str>,
+    results: Vec<&'a str>,
+}
+impl<'a> CallIds<'a> {
+    fn of(record: &'a Value) -> Self {
+        let mut ids = Self::default();
+        let parts = record.pointer("/message/content").and_then(Value::as_array);
+        for part in parts.into_iter().flatten() {
+            match field(part, "type") {
+                "tool_use" => ids.uses.push(field(part, "id")),
+                "tool_result" => ids.results.push(field(part, "tool_use_id")),
+                _ => {}
+            }
+        }
+        ids
+    }
+}
+
 #[derive(Default)]
 struct ReaderState {
     parser: Parser,
@@ -59,6 +80,8 @@ struct ReaderState {
     issues: Vec<String>,
     main: Vec<String>,
     positions: HashMap<String, usize>,
+    /// Calls of the open turn without a result, by their place in `main`.
+    open_calls: HashMap<String, usize>,
     records: usize,
     retained_records: usize,
     rebuild: bool,
@@ -121,12 +144,30 @@ impl ReaderState {
             && !uuid.is_empty()
             && !self.positions.contains_key(uuid)
         {
+            let calls = CallIds::of(&value);
             if let Some(parent) = self.positions.get(field(&value, "parentUuid")).copied() {
-                if parent + 1 < self.main.len() {
+                // Parallel results hang off their own calls, so an earlier parent
+                // is not a rewind while the call it answers is still open.
+                let answers_open_calls = !calls.results.is_empty()
+                    && calls
+                        .results
+                        .iter()
+                        .all(|call| self.open_calls.contains_key(*call));
+                if parent + 1 < self.main.len() && !answers_open_calls {
                     self.main.truncate(parent + 1);
                     self.positions.retain(|_, index| *index <= parent);
+                    self.open_calls.retain(|_, index| *index <= parent);
                     self.rebuild = true;
                 }
+            }
+            if kind == "user" && calls.results.is_empty() && value["isMeta"] != true {
+                self.open_calls.clear();
+            }
+            for call in &calls.results {
+                self.open_calls.remove(*call);
+            }
+            for call in &calls.uses {
+                self.open_calls.insert((*call).into(), self.main.len());
             }
             self.positions.insert(uuid.into(), self.main.len());
             self.main.push(uuid.into());

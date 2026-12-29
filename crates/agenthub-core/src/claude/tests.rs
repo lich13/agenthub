@@ -537,6 +537,116 @@ fn follows_rewound_branch_and_never_reports_tool_failure_as_terminal_failure() {
     assert!(parsed.turn_open);
 }
 
+/// Two calls of one response are answered in parallel: each result hangs off
+/// its own call, so the first result's parent is no longer the last record.
+fn parallel_calls(f: &Fixture) -> Vec<Value> {
+    let call = |id: &str, parent: &str, call: &str| {
+        let mut row = f.row(
+            id,
+            Some(parent),
+            "assistant",
+            json!([{"type":"tool_use","id":call,"name":"Bash","input":{"command":call}}]),
+        );
+        row["message"]["stop_reason"] = json!("tool_use");
+        row
+    };
+    let result = |id: &str, parent: &str, call: &str| {
+        f.row(
+            id,
+            Some(parent),
+            "user",
+            json!([{"type":"tool_result","tool_use_id":call,"content":format!("result of {call}")}]),
+        )
+    };
+    vec![
+        f.row("u1", None, "user", json!("Run both")),
+        call("a1", "u1", "first-call"),
+        call("a2", "a1", "second-call"),
+        result("r1", "a1", "first-call"),
+        result("r2", "a2", "second-call"),
+        f.row(
+            "done",
+            Some("r2"),
+            "assistant",
+            json!([{"type":"text","text":"Both finished"}]),
+        ),
+    ]
+}
+
+#[test]
+fn parallel_tool_results_are_not_a_rewind() {
+    let f = Fixture::new();
+    let rows = parallel_calls(&f);
+    f.write(&rows);
+    let results = |parsed: &Parsed| {
+        parsed
+            .events
+            .iter()
+            .filter(|event| event.kind == "tool_call")
+            .map(|event| {
+                (
+                    event.call_id.clone().unwrap_or_default(),
+                    event.result.clone().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = ["first-call", "second-call"]
+        .map(|call| (call.to_owned(), format!("result of {call}")))
+        .to_vec();
+    let parsed = reader::read(&f.file).unwrap();
+    assert_eq!(results(&parsed), expected);
+    assert_eq!(parsed.native_events.len(), 1);
+
+    // The calls are settled now, so going back to one of them is a real rewind.
+    f.append(&f.row("u2", Some("a1"), "user", json!("Try another way")));
+    let rewound = reader::read(&f.file).unwrap();
+    assert_eq!(
+        results(&rewound)
+            .into_iter()
+            .map(|(call, _)| call)
+            .collect::<Vec<_>>(),
+        ["first-call"]
+    );
+    assert!(rewound.native_events.is_empty());
+}
+
+#[test]
+fn parallel_tool_results_stay_in_a_subagent_transcript() {
+    let f = Fixture::new();
+    let (path, _) = subagent_fixture(&f);
+    let mut rows = parallel_calls(&f);
+    for row in &mut rows {
+        row["isSidechain"] = json!(true);
+        row["agentId"] = json!("child-fixture");
+    }
+    write_subagent(&path, &rows);
+    let child = claude_session_detail(&f.paths, &child_request(&f)).unwrap();
+    let calls = child
+        .events
+        .iter()
+        .filter(|event| event.kind == "tool_call" && event.result.is_some());
+    assert_eq!(calls.count(), 2);
+}
+
+#[test]
+fn results_outside_the_open_turn_still_select_the_branch() {
+    let f = Fixture::new();
+    let mut rows = parallel_calls(&f);
+    let late = rows.remove(3);
+    rows.pop();
+    // The user moved on while the first call had no result, so its late result
+    // continues the earlier branch.
+    rows.push(f.row("u2", Some("r2"), "user", json!("Next request")));
+    rows.push(late);
+    f.write(&rows);
+    let parsed = reader::read(&f.file).unwrap();
+    assert!(!parsed
+        .events
+        .iter()
+        .any(|event| event.text.as_deref() == Some("Next request")));
+}
+
 #[test]
 fn explicit_question_waits_for_result_and_does_not_infer_questions_from_prose() {
     let f = Fixture::new();
