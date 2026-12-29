@@ -1673,6 +1673,7 @@ fn session_metadata_between_tool_call_and_result_is_discarded() {
         let mut rows = vec![f.row("u1", None, "user", json!("Fixture request")), call];
         if metadata {
             rows.extend([
+                json!({"type":"call-started","toolUseId":"call-1","name":"Bash","input":{"command":"true"},"promptUuid":"u1","lastRowUuid":"a1","sessionId":"native-fixture"}),
                 json!({"type":"session-owner","accountUuid":"account-fixture","organizationUuid":"organization-fixture","via":"login","sessionId":"native-fixture"}),
                 json!({"type":"api-request-route","provider":"anthropic","credential":"login","sessionId":"native-fixture"}),
                 json!({"type":"data-flow-records","v":1,"sessionId":"native-fixture","records":[{"tool_name":"Bash","tool_use_id":"call-1","response_id":"response-fixture"}],"snapshot":true}),

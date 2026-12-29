@@ -723,6 +723,7 @@ fn is_discarded_telemetry_kind(kind: &str) -> bool {
             | "session-owner"
             | "data-flow-records"
             | "derived-from"
+            | "call-started"
     )
 }
 
