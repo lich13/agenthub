@@ -86,10 +86,20 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
         let workspace: WorkspaceId
     }
 
-    private var proseHeightCache = BoundedLRUCache<SegmentWidthKey, CGFloat>(maxEntries: 512)
+    /// Prose and tables are keyed by object identity, so an entry keeps its texts alive: a freed one's address
+    /// may otherwise be reused by different text of the same length.
+    private var proseHeightCache = BoundedLRUCache<SegmentWidthKey, (owner: NSAttributedString, height: CGFloat)>(
+        maxEntries: 512, maxBytes: 8 * 1024 * 1024
+    )
     private var thoughtLayoutCache = BoundedLRUCache<SegmentWidthKey, (attributed: NSAttributedString, height: CGFloat)>(maxEntries: 256)
     private var codeLayoutCache = BoundedLRUCache<SegmentWidthKey, (normalized: String, codeHeight: CGFloat, docWidth: CGFloat)>(maxEntries: 256)
-    private var tableLayoutCache = BoundedLRUCache<SegmentWidthKey, (colWidths: [CGFloat], rowHeights: [CGFloat], totalWidth: CGFloat, totalHeight: CGFloat)>(maxEntries: 128)
+    private var tableLayoutCache = BoundedLRUCache<
+        SegmentWidthKey,
+        (
+            owners: [[NSAttributedString]],
+            layout: (colWidths: [CGFloat], rowHeights: [CGFloat], totalWidth: CGFloat, totalHeight: CGFloat)
+        )
+    >(maxEntries: 128)
 
     struct ScrollAnchorSnapshot: Equatable, Sendable {
         let timelineId: String
@@ -1659,10 +1669,10 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             workspace: workspace
         )
         if let hit = proseHeightCache.value(forKey: key) {
-            return hit
+            return hit.height
         }
         let measured = max(22, ReaderSelectableTextView.measureHeight(attributed: attributed, width: width))
-        proseHeightCache.setValue(measured, forKey: key)
+        proseHeightCache.setValue((attributed, measured), forKey: key, cost: 256 + attributed.length * 4)
         return measured
     }
 
@@ -1730,12 +1740,15 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             workspace: workspace
         )
         if let hit = tableLayoutCache.value(forKey: key) {
-            return hit
+            return hit.layout
         }
         let computed = Self.measureTableLayout(headers: headers, rows: rows, maxWidth: maxWidth)
-        tableLayoutCache.setValue(computed, forKey: key)
+        tableLayoutCache.setValue((owners: [headers] + rows, layout: computed), forKey: key)
         return computed
     }
+
+    static let maxUserContextBodyHeight: CGFloat = 300
+    static let maxMonospaceBoxHeight: CGFloat = 240
 
     static func measureUserContextBodyHeight(text: String, width: CGFloat) -> CGFloat {
         let para = NSMutableParagraphStyle()
@@ -1748,8 +1761,10 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
                 .paragraphStyle: para,
             ]
         )
-        let measured = ReaderSelectableTextView.measureHeight(attributed: attr, width: max(80, width))
-        return min(300, max(32, measured + 20))
+        let measured = ReaderSelectableTextView.measureHeight(
+            attributed: attr, width: max(80, width), upTo: maxUserContextBodyHeight
+        )
+        return min(maxUserContextBodyHeight, max(32, measured + 20))
     }
 
     static func normalizeCodeBlockText(_ code: String) -> String {
@@ -2130,22 +2145,26 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
         return max(84, total)
     }
 
+    static let monospaceBoxAttributes: [NSAttributedString.Key: Any] = {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.minimumLineHeight = 19.2 // 12pt * 1.6
+        paragraph.maximumLineHeight = 19.2
+        return [.font: DesignFonts.nsMonoFont(size: 12), .paragraphStyle: paragraph]
+    }()
+
     static func measureMonospaceBoxHeight(text: String, width: CGFloat) -> CGFloat {
         let cleaned = VisibleMarkdownEngine.visibleMarkdown(text)
-        let pStyle = NSMutableParagraphStyle()
-        pStyle.minimumLineHeight = 19.2 // 12pt * 1.6 (matches makeMonospaceDetailBox)
-        pStyle.maximumLineHeight = 19.2
-        let attr = NSAttributedString(
-            string: cleaned.isEmpty ? " " : cleaned,
-            attributes: [
-                .font: DesignFonts.nsMonoFont(size: 12),
-                .paragraphStyle: pStyle,
-            ]
+        return monospaceBoxHeight(
+            NSAttributedString(string: cleaned.isEmpty ? " " : cleaned, attributes: monospaceBoxAttributes),
+            width: width
         )
-        let boxWidth = max(106, width)
-        let innerW = boxWidth - 26
-        let measured = max(22, ReaderSelectableTextView.measureHeight(attributed: attr, width: innerW))
-        return min(240, max(48, measured + 22))
+    }
+
+    static func monospaceBoxHeight(_ attributed: NSAttributedString, width: CGFloat) -> CGFloat {
+        let measured = ReaderSelectableTextView.measureHeight(
+            attributed: attributed, width: max(106, width) - 26, upTo: maxMonospaceBoxHeight
+        )
+        return min(maxMonospaceBoxHeight, max(48, measured + 22))
     }
 
     private func measureMarkdownSegmentsHeight(

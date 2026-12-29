@@ -1108,6 +1108,42 @@ final class ReaderSelectableTextView: NSTextView {
         return (storage, container, manager)
     }()
 
+    /// Fills a height-capped box whose text scrolls inside it once `height` reaches `maxHeight`.
+    static func embed(
+        _ attributed: NSAttributedString,
+        in scroll: NSScrollView,
+        width: CGFloat,
+        height: CGFloat,
+        maxHeight: CGFloat,
+        inset: NSSize
+    ) -> ReaderSelectableTextView {
+        scroll.hasVerticalScroller = height >= maxHeight
+        scroll.autohidesScrollers = true
+        // Laying out at the width left beside a visible scroller avoids doing it twice.
+        let scrollerWidth = scroll.hasVerticalScroller && ConversationTableCoordinator.effectiveScrollerStyle == .legacy
+            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+        let textWidth = width - scrollerWidth
+        let view = ReaderSelectableTextView(frame: NSRect(x: 0, y: 0, width: textWidth, height: height))
+        view.textContainerInset = inset
+        view.minSize = NSSize(width: 0, height: height)
+        view.isVerticallyResizable = true
+        view.applyAttributedText(attributed, width: textWidth)
+        view.sizeToFit()
+        scroll.documentView = view
+        return view
+    }
+
+    /// The height of `attributed`, or `limit` when it is taller; a long text is not laid out beyond that.
+    static func measureHeight(attributed: NSAttributedString, width: CGFloat, upTo limit: CGFloat) -> CGFloat {
+        // Four characters per point of width fill every capped box unless the glyphs are unusually narrow.
+        let headLength = max(2_048, Int(width) * 4)
+        if attributed.length > headLength {
+            let head = attributed.attributedSubstring(from: NSRange(location: 0, length: headLength))
+            if measureHeight(attributed: head, width: width) >= limit { return limit }
+        }
+        return min(limit, measureHeight(attributed: attributed, width: width))
+    }
+
     static func measureHeight(attributed: NSAttributedString, width: CGFloat) -> CGFloat {
         MainActor.assertIsolated("ReaderSelectableTextView.measureHeight must run on MainActor")
         guard attributed.length > 0, width > 1 else { return 0 }

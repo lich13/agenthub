@@ -628,19 +628,16 @@ final class ConversationRowCellView: NSTableCellView {
                 .paragraphStyle: para,
             ]
         )
-        let measuredH = max(24, ReaderSelectableTextView.measureHeight(attributed: attr, width: innerW))
-        let bodyBoxH = min(300, max(32, measuredH + 20))
+        let bodyBoxH = ConversationTableCoordinator.measureUserContextBodyHeight(text: text, width: innerW)
 
         let scroll = PassthroughInnerScrollView(allowsVerticalScroll: true)
-        scroll.hasVerticalScroller = measuredH + 20 > bodyBoxH
-        scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
-        let tv = ReaderSelectableTextView(frame: NSRect(x: 0, y: 0, width: innerW, height: max(bodyBoxH, measuredH + 16)))
-        tv.textContainerInset = NSSize(width: 0, height: 8)
-        tv.applyAttributedText(attr, width: innerW)
-        scroll.documentView = tv
+        _ = ReaderSelectableTextView.embed(
+            attr, in: scroll, width: innerW, height: bodyBoxH,
+            maxHeight: ConversationTableCoordinator.maxUserContextBodyHeight, inset: NSSize(width: 0, height: 8)
+        )
         card.addSubview(scroll)
 
         NSLayoutConstraint.activate([

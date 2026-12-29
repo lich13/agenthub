@@ -142,10 +142,13 @@ final class ReaderContentRegressionTests: XCTestCase {
         window.contentView = host
         defer { window.contentView = nil }
 
-        func settle() {
-            host.layoutSubtreeIfNeeded()
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
-            host.layoutSubtreeIfNeeded()
+        func settle(until reached: () -> Bool = { true }) {
+            let deadline = Date().addingTimeInterval(3)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+                host.layoutSubtreeIfNeeded()
+            } while !reached() && Date() < deadline
         }
         func ticks(visibleOnly: Bool) -> [String] {
             descendants(of: host, as: NSView.self).filter { view in
@@ -154,52 +157,104 @@ final class ReaderContentRegressionTests: XCTestCase {
         }
         settle()
         let scroll = try XCTUnwrap(descendants(of: host, as: NSScrollView.self).first)
-        func scrollTo(_ y: CGFloat) {
+        func shows(_ tick: Int) -> Bool { ticks(visibleOnly: true).contains("时间线：Prompt \(tick)") }
+        func scrollTo(_ y: CGFloat, showing tick: Int) {
             scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
             scroll.reflectScrolledClipView(scroll.contentView)
-            settle()
+            settle { shows(tick) }
         }
 
         for tick in [150, 260, 390, 40] {
-            scrollTo(min(CGFloat(tick) * 12, CGFloat(model.entries.count) * 12 - scroll.contentView.bounds.height))
-            XCTAssertTrue(ticks(visibleOnly: true).contains("时间线：Prompt \(tick)"), "Tick \(tick) must be mounted when scrolled to")
+            scrollTo(min(CGFloat(tick) * 12, CGFloat(model.entries.count) * 12 - scroll.contentView.bounds.height), showing: tick)
+            XCTAssertTrue(shows(tick), "Tick \(tick) must be mounted when scrolled to")
             XCTAssertLessThanOrEqual(ticks(visibleOnly: false).count, 100, "Mounted markers stay bounded")
         }
 
         // Keyboard jumps reach entries outside the mounted window and keep focus on a visible tick.
-        func press(_ keyCode: UInt16) throws {
+        func focusedLabel() -> String? { (window.firstResponder as? NSView)?.accessibilityLabel() }
+        func press(_ keyCode: UInt16, expecting tick: Int) throws {
             let focused = try XCTUnwrap(window.firstResponder as? NSView)
             focused.keyDown(with: try XCTUnwrap(NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
                 context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: keyCode
             )))
-            settle()
+            settle { focusedLabel() == "时间线：Prompt \(tick)" && shows(tick) }
         }
         window.makeFirstResponder(try XCTUnwrap(descendants(of: host, as: NSView.self).first {
             $0.accessibilityLabel() == "时间线：Prompt 40"
         }))
         settle()
         for (keyCode, expected) in [(UInt16(119), 399), (126, 398), (115, 0), (125, 1)] {
-            try press(keyCode)
-            XCTAssertEqual((window.firstResponder as? NSView)?.accessibilityLabel(), "时间线：Prompt \(expected)")
-            XCTAssertTrue(ticks(visibleOnly: true).contains("时间线：Prompt \(expected)"))
+            try press(keyCode, expecting: expected)
+            XCTAssertEqual(focusedLabel(), "时间线：Prompt \(expected)")
+            XCTAssertTrue(shows(expected))
         }
         window.makeFirstResponder(nil)
         settle()
         model.activeId = "t-300"
-        settle()
-        XCTAssertTrue(ticks(visibleOnly: true).contains("时间线：Prompt 300"), "The rail follows the active prompt")
+        settle { shows(300) }
+        XCTAssertTrue(shows(300), "The rail follows the active prompt")
 
         // A refresh that appends a prompt must not blank the scrolled position.
-        scrollTo(200 * 12)
+        scrollTo(200 * 12, showing: 210)
         model.entries = entries(0 ..< 401)
         settle()
-        XCTAssertTrue(ticks(visibleOnly: true).contains("时间线：Prompt 210"))
+        XCTAssertTrue(shows(210))
 
         // Switching to a shorter session clamps the scroll offset and the window together.
         model.entries = entries(0 ..< 60)
-        settle()
+        settle { !ticks(visibleOnly: true).isEmpty }
         XCTAssertFalse(ticks(visibleOnly: true).isEmpty)
+    }
+
+    // MARK: - Heights
+
+    func testLongToolOutputIsCappedButScrollsToItsLastLine() throws {
+        let coordinator = ConversationTableCoordinator(store: makeStore(), disclosureStore: ActivityDisclosureStore())
+        for lineCount in [1, 11, 12, 13, 600] {
+            let text = (0 ..< lineCount).map { "\($0) " + String(repeating: "wrapped output ", count: $0 % 9) }.joined(separator: "\n")
+            let command = ExecutionCommand(
+                id: "cmd", sourceIds: [], title: "ls", status: .completed, sections: [ExecutionSection(label: "", text: text)]
+            )
+            let group = ExecutionGroup(
+                id: "group", mergedIds: [], commands: [command], kind: "command", provider: "Codex",
+                running: false, recordedOnly: false, failedCount: 0, turnId: nil
+            )
+            for key in ["group", "cmd"] {
+                coordinator.disclosureStore.setOpen(scope: coordinator.sessionScopeKey, stateKey: key, isOpen: true)
+            }
+            let (cell, _) = configuredCell(.executionGroup(group), coordinator: coordinator)
+            let document = try XCTUnwrap(descendants(of: cell, as: ReaderSelectableTextView.self).first { $0.string == text })
+            let box = try XCTUnwrap(document.enclosingScrollView)
+            XCTAssertEqual(
+                box.frame.height, ConversationTableCoordinator.measureMonospaceBoxHeight(text: text, width: box.frame.width), accuracy: 0.5
+            )
+            XCTAssertLessThanOrEqual(box.frame.height, 240)
+            let layout = try XCTUnwrap(document.layoutManager)
+            let lastLine = layout.boundingRect(
+                forGlyphRange: NSRange(location: layout.numberOfGlyphs - 1, length: 1), in: try XCTUnwrap(document.textContainer)
+            )
+            XCTAssertLessThanOrEqual(lastLine.maxY + 22, document.frame.height + 0.5, "\(lineCount) lines: the last one is reachable")
+            XCTAssertEqual(box.hasVerticalScroller, document.frame.height > box.contentView.bounds.height + 0.5)
+        }
+    }
+
+    func testCachedHeightsNeverBelongToAnotherTextAtAReusedAddress() {
+        let coordinator = ConversationTableCoordinator(store: makeStore(), disclosureStore: ActivityDisclosureStore())
+        let attributes: [NSAttributedString.Key: Any] = [.font: DesignFonts.nsBodyFont(size: 15)]
+        for index in 0 ..< 400 {
+            autoreleasepool {
+                let text = index.isMultiple(of: 2) ? String(repeating: "a", count: 40) : String(repeating: "a\n", count: 20)
+                let attributed = NSAttributedString(string: text, attributes: attributes)
+                let expected = max(22, ReaderSelectableTextView.measureHeight(attributed: attributed, width: 600))
+                XCTAssertEqual(coordinator.cachedProseHeight(attributed: attributed, width: 600), expected)
+                let table = coordinator.cachedTableLayout(headers: [attributed], rows: [], maxWidth: 600)
+                XCTAssertEqual(
+                    table.totalHeight,
+                    ConversationTableCoordinator.measureTableLayout(headers: [attributed], rows: [], maxWidth: 600).totalHeight
+                )
+            }
+        }
     }
 
     // MARK: - Native identifiers stay out of cards

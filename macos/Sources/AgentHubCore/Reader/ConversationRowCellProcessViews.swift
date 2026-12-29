@@ -807,8 +807,7 @@ extension ConversationRowCellView {
                         text: detail.isEmpty ? "暂无输出" : detail,
                         width: innerW,
                         palette: palette,
-                        coordinator: coordinator,
-                        linkifyFiles: true
+                        coordinator: coordinator
                     )
                 )
             }
@@ -852,50 +851,34 @@ extension ConversationRowCellView {
         text: String,
         width: CGFloat,
         palette: DesignPalette,
-        coordinator: ConversationTableCoordinator,
-        linkifyFiles: Bool
+        coordinator: ConversationTableCoordinator
     ) -> NSView {
         let cleaned = VisibleMarkdownEngine.visibleMarkdown(text)
-        let pStyle = NSMutableParagraphStyle()
-        pStyle.minimumLineHeight = 19.2 // 12pt * 1.6
-        pStyle.maximumLineHeight = 19.2
-        let baseAttrs: [NSAttributedString.Key: Any] = [
-            .font: DesignFonts.nsMonoFont(size: 12),
-            .foregroundColor: palette.textSecondary.nsColor,
-            .paragraphStyle: pStyle,
-        ]
+        var baseAttrs = ConversationTableCoordinator.monospaceBoxAttributes
+        baseAttrs[.foregroundColor] = palette.textSecondary.nsColor
         let attr = NSMutableAttributedString()
-        if linkifyFiles {
-            let spans = FileLinksAndPlanExport.fileLinkSpans(cleaned)
-            let ns = cleaned as NSString
-            var cursor = 0
-            for span in spans where span.nsRange.location >= cursor {
-                if span.nsRange.location > cursor {
-                    let prefix = ns.substring(with: NSRange(location: cursor, length: span.nsRange.location - cursor))
-                    attr.append(NSAttributedString(string: prefix, attributes: baseAttrs))
-                }
-                var linkAttrs = baseAttrs
-                linkAttrs[.foregroundColor] = palette.accent.nsColor
-                linkAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                linkAttrs[.link] = span.href
-                attr.append(NSAttributedString(string: span.label, attributes: linkAttrs))
-                cursor = span.nsRange.location + span.nsRange.length
+        let ns = cleaned as NSString
+        var cursor = 0
+        for span in FileLinksAndPlanExport.fileLinkSpans(cleaned) where span.nsRange.location >= cursor {
+            if span.nsRange.location > cursor {
+                let prefix = ns.substring(with: NSRange(location: cursor, length: span.nsRange.location - cursor))
+                attr.append(NSAttributedString(string: prefix, attributes: baseAttrs))
             }
-            if cursor < ns.length {
-                attr.append(NSAttributedString(string: ns.substring(from: cursor), attributes: baseAttrs))
-            }
-        } else {
-            attr.append(NSAttributedString(string: cleaned, attributes: baseAttrs))
+            var linkAttrs = baseAttrs
+            linkAttrs[.foregroundColor] = palette.accent.nsColor
+            linkAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            linkAttrs[.link] = span.href
+            attr.append(NSAttributedString(string: span.label, attributes: linkAttrs))
+            cursor = span.nsRange.location + span.nsRange.length
+        }
+        if cursor < ns.length {
+            attr.append(NSAttributedString(string: ns.substring(from: cursor), attributes: baseAttrs))
         }
 
         let boxWidth = max(106, width)
-        let innerW = boxWidth - 26
-        let contentH = max(22, ReaderSelectableTextView.measureHeight(attributed: attr, width: innerW))
-        let boxH = min(240, max(48, contentH + 22))
+        let boxH = ConversationTableCoordinator.monospaceBoxHeight(attr, width: width)
 
         let scroll = PassthroughInnerScrollView(allowsVerticalScroll: true)
-        scroll.hasVerticalScroller = contentH + 22 > boxH
-        scroll.autohidesScrollers = true
         scroll.drawsBackground = true
         scroll.backgroundColor = palette.codeBg.nsColor
         scroll.wantsLayer = true
@@ -903,16 +886,14 @@ extension ConversationRowCellView {
         scroll.layer?.borderWidth = 1
         scroll.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
 
-        let tv = ReaderSelectableTextView(
-            frame: NSRect(x: 0, y: 0, width: boxWidth, height: max(boxH, contentH + 22))
+        let tv = ReaderSelectableTextView.embed(
+            attr, in: scroll, width: boxWidth, height: boxH,
+            maxHeight: ConversationTableCoordinator.maxMonospaceBoxHeight, inset: NSSize(width: 13, height: 11)
         )
-        tv.textContainerInset = NSSize(width: 13, height: 11)
-        tv.applyAttributedText(attr, width: boxWidth)
         tv.onLinkActivated = { [weak self, weak coordinator] href in
             guard let self, let coordinator else { return false }
             return self.handleActivatedHref(href, coordinator: coordinator)
         }
-        scroll.documentView = tv
         scroll.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             scroll.widthAnchor.constraint(equalToConstant: boxWidth),
