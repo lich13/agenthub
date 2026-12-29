@@ -187,24 +187,25 @@ fn aborted_and_continued_turns_supersede_their_completion() {
 
 #[test]
 fn unreadable_or_foreign_records_never_answer() {
-    let cases: [(&str, &dyn Fn(&Fixture)); 4] = [
-        ("unfinished tail", &|f| f.append_raw("{\"type\":")),
-        ("malformed record", &|f| f.append_raw("{\"type\":\n")),
-        ("foreign rollout", &|f| {
-            f.append(json!({"type":"session_meta","payload":{"id":"other"}}))
-        }),
-        ("missing rollout", &|f| fs::remove_file(&f.rollout).unwrap()),
-    ];
-    for (name, damage) in cases {
+    for damage in [
+        "{\"type\":".to_owned(),
+        "{\"type\":\n".to_owned(),
+        format!(
+            "{}\n",
+            json!({"type":"session_meta","payload":{"id":"other"}})
+        ),
+    ] {
         let fixture = Fixture::new();
         fixture.start("turn-1");
         fixture.sessions(running("1"));
         fixture.complete("turn-1");
-        damage(&fixture);
-        assert!(fixture.work("turn-1").is_err(), "{name}");
+        fixture.append_raw(&damage);
+        assert!(fixture.work("turn-1").is_err(), "{damage}");
     }
     let fixture = Fixture::new();
     fixture.start("turn-1");
     assert!(background_work(&fixture.paths, THREAD, None).is_err());
     assert!(background_work(&fixture.paths, "unknown", Some("turn-1")).is_err());
+    fs::remove_file(&fixture.rollout).unwrap();
+    assert!(fixture.work("turn-1").is_err());
 }
