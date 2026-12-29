@@ -153,10 +153,7 @@ enum TimelineViewModel {
             seen.insert(identity)
 
             let rawText = source.userMessage?.text ?? source.text ?? ""
-            let contextBlocks: [UserContextBlock]? = provider == .antigravity
-                ? []
-                : source.userMessage?.contextBlocks
-            let segments = UserContextEngine.userMessageSegments(rawText, contextBlocks: contextBlocks)
+            let segments = UserContextEngine.userMessageSegments(rawText)
             let extracted = segments.compactMap { seg -> String? in
                 switch seg {
                 case let .text(_, t): t

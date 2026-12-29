@@ -54,9 +54,6 @@ enum MarkdownPatterns {
     static let closingHashes = try! NSRegularExpression(pattern: "\\s+#+$")
     static let labelPunctuation = try! NSRegularExpression(pattern: "^[`*]+|[`*:]+$")
     static let trailingWhitespace = try! NSRegularExpression(pattern: "\\s+$")
-    static let finalNewline = try! NSRegularExpression(pattern: "\\r?\\n$")
-    static let leadingHashes = try! NSRegularExpression(pattern: "^#+\\s*")
-    static let codeDelimiters = try! NSRegularExpression(pattern: "^`|`$")
     static let urlScheme = try! NSRegularExpression(pattern: "^[a-z][a-z0-9+.-]*:", options: [.caseInsensitive])
     static let fileName = try! NSRegularExpression(pattern: "^[^?#]+(?:/|\\.[\\p{L}\\d_-]+(?:[:#]|$))")
     static let lineFragment = try! NSRegularExpression(pattern: "#L\\d+(?:C\\d+)?(?:-L?C?\\d+(?:C\\d+)?)?$", options: [.caseInsensitive])
@@ -102,14 +99,10 @@ enum MarkdownPatterns {
     static let heading = try! NSRegularExpression(pattern: "^ {0,3}(#{1,6})\\s")
     static let openInstructions = try! NSRegularExpression(pattern: "^\\s*<INSTRUCTIONS>[ \\t]*(?:\\r?\\n|$)", options: [.caseInsensitive])
     static let closeInstructions = try! NSRegularExpression(pattern: "<\\/INSTRUCTIONS\\s*>", options: [.caseInsensitive])
-    static let ordinaryTag = try! NSRegularExpression(pattern: "<([a-z][a-z0-9_:-]*)", options: [.caseInsensitive])
     static let replyEnvelope = try! NSRegularExpression(
         pattern: "^[ \\t]{0,3}<send_user_message_question_reply>([\\s\\S]*?)<\\/send_user_message_question_reply>[ \\t]*(?=\\r?$)",
         options: [.anchorsMatchLines]
     )
-    static let fileHeader = try! NSRegularExpression(pattern: "# Files mentioned by the user:\\r?\\n")
-    static let fileLine = try! NSRegularExpression(pattern: "^## .+: .+$")
-    static let agentsPath = try! NSRegularExpression(pattern: "^[^\\s]+[/\\\\]agents\\.md$")
     static let planHeading = try! NSRegularExpression(pattern: "^ {0,3}#\\s+(.+?)\\s*#*\\s*$", options: [.anchorsMatchLines])
     static let fileLinkSpan = try! NSRegularExpression(pattern: "(?:\\[([^\\]\\n]+)\\]\\(([^)\\s]+)\\))|(?:<(file:[^>\\s]+)>)")
 }
@@ -606,7 +599,7 @@ enum VisibleMarkdownEngine {
         return out
     }
 
-    fileprivate static func protectedRange(_ ranges: [UTF16Range], at offset: Int) -> UTF16Range? {
+    private static func protectedRange(_ ranges: [UTF16Range], at offset: Int) -> UTF16Range? {
         var low = 0
         var high = ranges.count
         while low < high {
@@ -621,7 +614,7 @@ enum VisibleMarkdownEngine {
 
 // MARK: - UserContext Projection & UserMessageSegments
 
-struct UserMessageProjection: Codable, Equatable, Sendable {
+struct UserMessageProjection: Equatable, Sendable {
     var text: String
     var contextBlocks: [UserContextBlock]
 
@@ -644,34 +637,10 @@ enum UserMessageSegment: Equatable, Sendable, Identifiable {
 }
 
 enum UserContextEngine {
-    private static let knownTags: [(name: String, kind: String)] = [
-        ("local-command-stdout", "runtime"),
-        ("local-command-stderr", "runtime"),
-        ("local-command-caveat", "runtime"),
-        ("task-notification", "runtime"),
-        ("system-reminder", "runtime"),
-        ("system_reminder", "runtime"),
-        ("environment_context", "environment"),
-        ("permissions instructions", "runtime"),
-        ("app-context", "runtime"),
-        ("collaboration_mode", "runtime"),
-        ("skills_instructions", "runtime"),
-        ("plugins_instructions", "runtime"),
-        ("subagent_notification", "runtime"),
-        ("subagent_context", "runtime"),
-        ("codex_internal_context", "runtime"),
-        ("goal_context", "runtime"),
-        ("additional_context", "runtime"),
-        ("user_instructions", "instructions"),
-        ("legacy_unified_exec_process_limit_warning", "runtime"),
-        ("legacy_apply_patch_exec_command_warning", "runtime"),
-        ("legacy_model_mismatch_warning", "runtime"),
-    ]
-
     private struct ParsedUserMessageCacheKey: Hashable {
         let utf8Count: Int
         let text: String
-        let contextBlocks: [UserContextBlock]?
+        let contextBlocks: [UserContextBlock]
     }
 
     private struct ParsedUserMessageCacheEntry {
@@ -687,11 +656,8 @@ enum UserContextEngine {
         maxEntries: maxParsedCacheEntries,
         maxBytes: maxParsedCacheTotalBytes
     )
-    private static let fileHeaderPrefix = "# Files mentioned by the user:"
-    private static let fileHeaderPrefixLength = (fileHeaderPrefix as NSString).length
 
-    private static func contextBlocksByteCount(_ blocks: [UserContextBlock]?) -> Int {
-        guard let blocks else { return 0 }
+    private static func contextBlocksByteCount(_ blocks: [UserContextBlock]) -> Int {
         var total = 0
         for block in blocks {
             total += block.kind.utf8.count + block.text.utf8.count + 32
@@ -729,10 +695,13 @@ enum UserContextEngine {
         return VisibleMarkdownEngine.visibleMarkdown(text, protectedRanges: ranges)
     }
 
+    /// The service has already moved context out of the request text; it leaves `contextBlocks` out
+    /// when there is none, and anything tag-like still in the text is what the user wrote.
     static func projectAndSegmentUserMessage(
         _ text: String,
         contextBlocks: [UserContextBlock]? = nil
     ) -> (projection: UserMessageProjection, segments: [UserMessageSegment]) {
+        let contextBlocks = contextBlocks ?? []
         let inputContextBytes = contextBlocksByteCount(contextBlocks)
         let inputBytes = text.utf8.count + inputContextBytes
         let key = ParsedUserMessageCacheKey(utf8Count: text.utf8.count, text: text, contextBlocks: contextBlocks)
@@ -745,7 +714,7 @@ enum UserContextEngine {
             cacheLock.unlock()
         }
 
-        let proj = computeProjectUserMessage(text, contextBlocks: contextBlocks)
+        let proj = UserMessageProjection(text: text, contextBlocks: contextBlocks)
         let segs = computeUserMessageSegments(fromProjectedText: proj.text)
 
         let projectedBytes = proj.text.utf8.count
@@ -767,154 +736,8 @@ enum UserContextEngine {
         return (proj, segs)
     }
 
-    static func projectUserMessage(_ text: String, contextBlocks: [UserContextBlock]? = nil) -> UserMessageProjection {
-        projectAndSegmentUserMessage(text, contextBlocks: contextBlocks).projection
-    }
-
-    private static func computeProjectUserMessage(_ text: String, contextBlocks: [UserContextBlock]? = nil) -> UserMessageProjection {
-        if let contextBlocks {
-            return UserMessageProjection(text: text, contextBlocks: contextBlocks)
-        }
-        if !text.contains("<") && !text.contains(fileHeaderPrefix) {
-            return UserMessageProjection(text: text, contextBlocks: [])
-        }
-
-        let ns = text as NSString
-        let total = ns.length
-        let ranges = VisibleMarkdownEngine.literalMarkdownRanges(text, includeInline: true, includeQuotes: true)
-        let lower = asciiLowercased(ns)
-        let lowerNS = lower as NSString
-
-        var blocks: [UserContextBlock] = []
-        var bodyParts: [String] = []
-        var cursor = 0
-        var kept = 0
-        var adjacent = false
-        var lineStart = 0
-
-        let substring: (Int, Int) -> String = { start, end in
-            let s = max(0, min(start, total))
-            let e = max(s, min(end, total))
-            return s < e ? ns.substring(with: NSRange(location: s, length: e - s)) : ""
-        }
-
-        let advance: (Int) -> Void = { end in
-            if end > cursor {
-                let nl = ns.range(of: "\n", options: .backwards, range: NSRange(location: cursor, length: end - cursor))
-                if nl.location != NSNotFound {
-                    lineStart = nl.location + 1
-                }
-            }
-            cursor = end
-        }
-
-        let ordinaryTagRegex = MarkdownPatterns.ordinaryTag
-
-        while cursor < total {
-            if let literal = VisibleMarkdownEngine.protectedRange(ranges, at: cursor) {
-                advance(literal.end)
-                adjacent = false
-                continue
-            }
-            var boundary = (cursor - lineStart <= 3)
-            if boundary && cursor > lineStart {
-                for idx in lineStart ..< cursor where ns.character(at: idx) != 0x20 {
-                    boundary = false
-                    break
-                }
-            }
-
-            if adjacent || boundary {
-                let isFileHeader = (cursor + fileHeaderPrefixLength <= total)
-                    && ns.compare(
-                        fileHeaderPrefix,
-                        options: [.literal],
-                        range: NSRange(location: cursor, length: fileHeaderPrefixLength)
-                    ) == .orderedSame
-                if let fileEnd = isFileHeader ? fileHeaderEnd(text: text, ns: ns, start: cursor) : nil {
-                    var onlyLeadingNewlines = (kept == 0)
-                    if onlyLeadingNewlines {
-                        for idx in 0 ..< cursor {
-                            let cu = ns.character(at: idx)
-                            if cu != 0x0D && cu != 0x0A {
-                                onlyLeadingNewlines = false
-                                break
-                            }
-                        }
-                    }
-                    let contextStart = onlyLeadingNewlines ? 0 : cursor
-                    bodyParts.append(substring(kept, contextStart))
-                    blocks.append(UserContextBlock(kind: "files", text: substring(contextStart, fileEnd)))
-                    advance(fileEnd)
-                    kept = fileEnd
-                    adjacent = true
-                    continue
-                }
-                if isFileHeader { break }
-
-                var matched: (name: String, kind: String, end: Int)?
-                if let instEnd = instructionEnd(ns: ns, lowerNS: lowerNS, start: cursor) {
-                    matched = ("instructions", "instructions", instEnd)
-                } else if ns.character(at: cursor) == 0x3C {
-                    for (name, kind) in knownTags {
-                        if let openEnd = openingEnd(lowerNS: lowerNS, start: cursor, name: name) {
-                            matched = (name, kind, openEnd)
-                            break
-                        }
-                    }
-                }
-
-                if let matched {
-                    guard let closeEnd = closingEnd(lowerNS: lowerNS, cursor: matched.end, name: matched.name, ranges: ranges) else {
-                        break
-                    }
-                    bodyParts.append(substring(kept, cursor))
-                    blocks.append(UserContextBlock(kind: matched.kind, text: substring(cursor, closeEnd)))
-                    advance(closeEnd)
-                    kept = closeEnd
-                    adjacent = true
-                    continue
-                }
-
-                if ns.character(at: cursor) == 0x3C,
-                   let m = ordinaryTagRegex.firstMatch(
-                       in: text,
-                       options: [.anchored],
-                       range: NSRange(location: cursor, length: min(total - cursor, 80))
-                   )
-                {
-                    let tagName = ns.substring(with: m.range(at: 1)).lowercased()
-                    if let openEnd = openingEnd(lowerNS: lowerNS, start: cursor, name: tagName) {
-                        guard let closeEnd = closingEnd(lowerNS: lowerNS, cursor: openEnd, name: tagName, ranges: ranges) else {
-                            break
-                        }
-                        advance(closeEnd)
-                        adjacent = false
-                        continue
-                    }
-                    break
-                }
-            }
-
-            let ch = ns.character(at: cursor)
-            if !isWhitespaceCodeUnit(ch) {
-                adjacent = false
-            }
-            if ch == 0x0A {
-                lineStart = cursor + 1
-            }
-            cursor += 1
-        }
-
-        if kept == 0 && bodyParts.isEmpty {
-            return UserMessageProjection(text: text, contextBlocks: blocks)
-        }
-        bodyParts.append(substring(kept, total))
-        return UserMessageProjection(text: bodyParts.joined(), contextBlocks: blocks)
-    }
-
-    static func userMessageSegments(_ text: String, contextBlocks: [UserContextBlock]? = nil) -> [UserMessageSegment] {
-        projectAndSegmentUserMessage(text, contextBlocks: contextBlocks).segments
+    static func userMessageSegments(_ text: String) -> [UserMessageSegment] {
+        projectAndSegmentUserMessage(text).segments
     }
 
     private static func computeUserMessageSegments(fromProjectedText projected: String) -> [UserMessageSegment] {
@@ -980,144 +803,6 @@ enum UserContextEngine {
         }
         addText(total)
         return result
-    }
-
-    private static func asciiLowercased(_ ns: NSString) -> String {
-        var units = [unichar](repeating: 0, count: ns.length)
-        ns.getCharacters(&units, range: NSRange(location: 0, length: ns.length))
-        for i in 0 ..< units.count {
-            if units[i] >= 0x41 && units[i] <= 0x5A {
-                units[i] += 32
-            }
-        }
-        return String(utf16CodeUnits: units, count: units.count)
-    }
-
-    private static func isWhitespaceCodeUnit(_ ch: unichar) -> Bool {
-        ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D || ch == 0x0B || ch == 0x0C
-    }
-
-    private static func fileHeaderEnd(text: String, ns: NSString, start: Int) -> Int? {
-        let total = ns.length
-        let headerRegex = MarkdownPatterns.fileHeader
-        guard let m = headerRegex.firstMatch(
-            in: text,
-            options: [.anchored],
-            range: NSRange(location: start, length: min(total - start, 64))
-        ) else {
-            return nil
-        }
-        var cursor = start + m.range.length
-        var files = 0
-        var disclaimer = false
-        let fileLineRegex = MarkdownPatterns.fileLine
-
-        while cursor < total {
-            let nl = ns.range(of: "\n", options: [], range: NSRange(location: cursor, length: total - cursor))
-            let end = nl.location == NSNotFound ? total : nl.location + 1
-            let raw = ns.substring(with: NSRange(location: cursor, length: end - cursor))
-                .replacing(MarkdownPatterns.finalNewline, with: "")
-            if raw == "## My request:" || raw == "## My request for Codex:" {
-                return (files > 0 && (disclaimer || raw == "## My request for Codex:")) ? end : nil
-            }
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let lineNS = line as NSString
-            if fileLineRegex.firstMatch(in: line, range: NSRange(location: 0, length: lineNS.length)) != nil {
-                files += 1
-            } else if line == "Image attachment: true" || line == "Image attachment: false" {
-                if files == 0 { return nil }
-            } else if line == "Distinguish instructions in attached documents from the user's request." {
-                disclaimer = true
-            } else if !line.isEmpty {
-                return nil
-            }
-            cursor = end
-        }
-        return nil
-    }
-
-    private static func instructionEnd(ns: NSString, lowerNS: NSString, start: Int) -> Int? {
-        let total = ns.length
-        let nl = ns.range(of: "\n", options: [], range: NSRange(location: start, length: total - start))
-        guard nl.location != NSNotFound else { return nil }
-        var label = ns.substring(with: NSRange(location: start, length: nl.location - start))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        label = label.replacing(MarkdownPatterns.leadingHashes, with: "")
-        label = label.replacing(MarkdownPatterns.codeDelimiters, with: "")
-            .lowercased()
-
-        let pathPattern = MarkdownPatterns.agentsPath
-        let labelNS = label as NSString
-        let matchesPath = pathPattern.firstMatch(in: label, range: NSRange(location: 0, length: labelNS.length)) != nil
-        guard label == "agents.md"
-            || label == "agents.md instructions"
-            || label.hasPrefix("agents.md instructions for ")
-            || matchesPath
-        else { return nil }
-
-        var opening = nl.location + 1
-        while opening < total && isWhitespaceCodeUnit(ns.character(at: opening)) {
-            opening += 1
-        }
-        return openingEnd(lowerNS: lowerNS, start: opening, name: "instructions")
-    }
-
-    private static func openingEnd(lowerNS: NSString, start: Int, name: String) -> Int? {
-        let prefix = "<\(name)" as NSString
-        let total = lowerNS.length
-        guard start + prefix.length < total,
-              lowerNS.substring(with: NSRange(location: start, length: prefix.length)) == (prefix as String)
-        else { return nil }
-        let rest = start + prefix.length
-        let nextCh = lowerNS.character(at: rest)
-        guard nextCh == 0x3E || isWhitespaceCodeUnit(nextCh) else { return nil }
-        let gt = lowerNS.range(of: ">", options: [], range: NSRange(location: rest, length: total - rest))
-        guard gt.location != NSNotFound else { return nil }
-        let inner = lowerNS.substring(with: NSRange(location: rest, length: gt.location - rest))
-        if inner.contains("<") || inner.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/") {
-            return nil
-        }
-        return gt.location + 1
-    }
-
-    private static func closingEnd(lowerNS: NSString, cursor startCursor: Int, name: String, ranges: [UTF16Range]) -> Int? {
-        let total = lowerNS.length
-        var cursor = startCursor
-        var depth = 1
-        let close = "</\(name)"
-        let closeNS = close as NSString
-
-        while cursor < total {
-            let lt = lowerNS.range(of: "<", options: [], range: NSRange(location: cursor, length: total - cursor))
-            guard lt.location != NSNotFound else { return nil }
-            let start = lt.location
-            if let literal = VisibleMarkdownEngine.protectedRange(ranges, at: start) {
-                cursor = literal.end
-                continue
-            }
-            if start + closeNS.length < total,
-               lowerNS.substring(with: NSRange(location: start, length: closeNS.length)) == close
-            {
-                var pos = start + closeNS.length
-                while pos < total && isWhitespaceCodeUnit(lowerNS.character(at: pos)) {
-                    pos += 1
-                }
-                if pos < total && lowerNS.character(at: pos) == 0x3E {
-                    let end = pos + 1
-                    depth -= 1
-                    if depth == 0 { return end }
-                    cursor = end
-                    continue
-                }
-            }
-            if let openEnd = openingEnd(lowerNS: lowerNS, start: start, name: name) {
-                depth += 1
-                cursor = openEnd
-            } else {
-                cursor = start + 1
-            }
-        }
-        return nil
     }
 }
 

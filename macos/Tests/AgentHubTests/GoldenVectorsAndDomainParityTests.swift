@@ -42,20 +42,28 @@ final class GoldenVectorsAndDomainParityTests: XCTestCase {
 
     // MARK: - 3. Shared Golden Vector #2: user_context.json
 
+    /// The service does the projection; `expected` is what it sends. The reader has to show that as it
+    /// is: context in its own row, and tag-like text the service left in the request untouched.
     func testSharedGoldenVectorsUserContext() throws {
         struct VectorFile: Decodable {
             struct CaseItem: Decodable {
+                struct Projection: Decodable {
+                    let text: String
+                    let contextBlocks: [UserContextBlock]
+                }
                 let name: String
-                let input: String
-                let expected: UserMessageProjection
+                let expected: Projection
             }
             let cases: [CaseItem]
         }
         let url = repoRoot.appendingPathComponent("contracts/parity-vectors/user_context.json")
         let vectors = try JSONDecoder().decode(VectorFile.self, from: Data(contentsOf: url))
         for c in vectors.cases {
-            let actual = UserContextEngine.projectUserMessage(c.input)
-            XCTAssertEqual(actual, c.expected, "userContext case: \(c.name)")
+            // The service omits an empty list.
+            let sent = c.expected.contextBlocks.isEmpty ? nil : c.expected.contextBlocks
+            let (projection, segments) = UserContextEngine.projectAndSegmentUserMessage(c.expected.text, contextBlocks: sent)
+            XCTAssertEqual(projection.contextBlocks, c.expected.contextBlocks, "userContext case: \(c.name)")
+            XCTAssertEqual(segments, [.text(id: "text:0", text: c.expected.text)], "userContext case: \(c.name)")
         }
     }
 
