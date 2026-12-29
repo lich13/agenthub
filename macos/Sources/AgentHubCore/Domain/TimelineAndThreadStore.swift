@@ -728,7 +728,7 @@ final class PagedEventHistoryStore<Event: Equatable & Sendable>: ObservableObjec
         if let totalEvents {
             current.totalEvents = max(totalEvents, current.events.count)
         }
-        // Stop pagination if cursor does not advance or page is empty (AGENTS.md:130)
+        // Stop pagination if cursor does not advance or page is empty.
         if olderEvents.isEmpty || beforeCursor == nil || beforeCursor == expectedCursor {
             current.beforeCursor = nil
             current.hasMore = false

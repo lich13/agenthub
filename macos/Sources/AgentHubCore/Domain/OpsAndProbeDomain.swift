@@ -617,17 +617,6 @@ struct ProbeDisclosureRules: Equatable, Sendable {
         openSections.contains(section)
     }
 
-    mutating func reset(machineScope: String) {
-        self.machineScope = machineScope
-        self.openSections = Self.defaultExpandedSections
-        self.activeIssueTokens = [:]
-    }
-
-    mutating func resetIfMachineChanged(_ nextScope: String) {
-        guard machineScope != nextScope else { return }
-        reset(machineScope: nextScope)
-    }
-
     mutating func setExpanded(_ section: ProbeDisclosureSection, _ expanded: Bool) {
         if expanded {
             openSections.insert(section)
@@ -642,7 +631,9 @@ struct ProbeDisclosureRules: Equatable, Sendable {
         section: ProbeDisclosureSection,
         tokens: Set<String>
     ) -> Bool {
-        resetIfMachineChanged(nextScope)
+        if machineScope != nextScope {
+            self = ProbeDisclosureRules(machineScope: nextScope)
+        }
         let cleaned = Set(
             tokens
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -747,15 +738,6 @@ struct ProbeSettingsSyncState: Equatable, Sendable {
         self.draftRevision = revision
     }
 
-    mutating func reset(revision: UInt64) {
-        settingsFence &+= 1
-        settingsView = nil
-        settingsError = nil
-        loadedDraft = nil
-        draft = nil
-        draftRevision = revision
-    }
-
     func beginSettingsRead() -> UInt64 {
         settingsFence
     }
@@ -847,11 +829,6 @@ struct ProbeIntegrationStatusState: Equatable, Sendable {
     private(set) var statuses: [String: ClaudeHooksStatus] = [:]
     private(set) var errors: [String: String] = [:]
     private var writeGenerations: [String: UInt64] = [:]
-
-    mutating func reset() {
-        statuses = [:]
-        errors = [:]
-    }
 
     func beginRead() -> ReadFence {
         writeGenerations

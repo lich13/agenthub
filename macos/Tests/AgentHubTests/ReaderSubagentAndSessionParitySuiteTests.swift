@@ -348,7 +348,7 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 35_000_000)
             XCTAssertTrue(win.firstResponder === triggerButton, "Closing <960pt subagent drawer must restore focus to summary trigger button")
 
-            // Claude flat subagent summary bar renders "本会话子智能体" (DESIGN.md:103); Codex renders "子智能体" (SubagentSummary.tsx:76)
+            // Claude flat subagent summary bar renders "本会话子智能体"; Codex renders "子智能体"
             XCTAssertEqual(SubagentSummaryBarView.summaryHeaderTitle(provider: .claudeCode), "本会话子智能体")
             XCTAssertEqual(SubagentSummaryBarView.summaryHeaderTitle(provider: .codex), "子智能体")
             let claudeSummaryHost = NSHostingView(

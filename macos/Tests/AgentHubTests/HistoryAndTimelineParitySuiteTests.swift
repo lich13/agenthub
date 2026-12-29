@@ -183,7 +183,7 @@ final class HistoryAndTimelineParitySuiteTests: XCTestCase {
             XCTAssertEqual(sAppended.events.last?.id, "e12")
             XCTAssertEqual(sAppended.events.first(where: { $0.id == "e11" })?.text, "11-updated")
 
-            // Non-advancing cursor halts pagination (AGENTS.md:130)
+            // Non-advancing cursor halts pagination
             _ = store.applyHeadPoll(
                 key: "k2",
                 headEvents: [ClaudeHistoryEvent(id: "x5", kind: "user_message", text: "5")],
