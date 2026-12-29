@@ -1296,6 +1296,53 @@ fn session_exists_or_claimed_by_other_root(
     Ok(false)
 }
 
+/// Has the app delete a conversation, and tells whether it had it loaded. One
+/// it did not load, or no longer knows, leaves files and index rows to us,
+/// which are safe to remove only while nobody has the conversation open.
+fn delete_through_app(
+    store: &AntigravityPaths,
+    rpc: &LiveRpc,
+    extra_rpcs: &[LiveRpc],
+    all_live: Option<&Value>,
+    id: &str,
+) -> Result<bool> {
+    let delete = |rpc: &LiveRpc| {
+        connect_rpc_post(
+            rpc.port,
+            &rpc.token,
+            "DeleteCascadeTrajectory",
+            &json!({ "cascadeId": id }),
+        )
+    };
+    let is_not_found = |err: &anyhow::Error| {
+        err.downcast_ref::<ConnectRpcHttpError>()
+            .is_some_and(ConnectRpcHttpError::is_not_found)
+    };
+    let ensure_closed = || match probe_presence_locked_shared(store, id) {
+        Ok(false) => Ok(()),
+        Ok(true) => bail!("会话当前已被锁定，已停止删除"),
+        Err(err) => bail!("无法探测 Antigravity 会话锁：{err}"),
+    };
+    if all_live.is_some_and(|live| live["trajectorySummaries"].get(id).is_some()) {
+        return delete(rpc).map(|_| true);
+    }
+    ensure_closed()?;
+    match delete(rpc) {
+        Err(err) if !is_not_found(&err) => return Err(err),
+        _ => {}
+    }
+    for extra in extra_rpcs {
+        match delete(extra) {
+            Err(err) if !super::endpoint::port_closed(&err) && !is_not_found(&err) => {
+                return Err(err)
+            }
+            _ => {}
+        }
+    }
+    ensure_closed()?;
+    Ok(false)
+}
+
 fn delete_ordered_ids_in_store(
     paths: &AntigravityPaths,
     store: &AntigravityPaths,
@@ -1333,174 +1380,25 @@ fn delete_ordered_ids_in_store(
     let mut unhydrated_db_cleanup_ids = Vec::new();
     for (idx, id) in ordered_ids.iter().enumerate() {
         if let Some(rpc) = live_rpc {
-            let in_live = all_live
-                .and_then(|v| v["trajectorySummaries"].get(id))
-                .is_some();
-            if !in_live {
-                match probe_presence_locked_shared(store, id) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        outcome
-                            .residuals
-                            .push(format!("{id}: 会话当前已被锁定，已停止删除"));
-                        record_remaining_antigravity_residuals(
-                            store,
-                            &ordered_ids[idx..],
-                            &mut outcome,
-                        );
-                        break;
-                    }
-                    Err(lock_err) => {
-                        outcome
-                            .residuals
-                            .push(format!("{id}: 无法探测 Antigravity 会话锁：{lock_err}"));
-                        record_remaining_antigravity_residuals(
-                            store,
-                            &ordered_ids[idx..],
-                            &mut outcome,
-                        );
-                        break;
-                    }
-                }
-            }
-            match connect_rpc_post(
-                rpc.port,
-                &rpc.token,
-                "DeleteCascadeTrajectory",
-                &json!({ "cascadeId": id }),
-            ) {
-                Ok(_) => {
-                    if !in_live {
-                        let mut secondary_err = None;
-                        for extra in extra_live_rpcs {
-                            if let Err(err) = connect_rpc_post(
-                                extra.port,
-                                &extra.token,
-                                "DeleteCascadeTrajectory",
-                                &json!({ "cascadeId": id }),
-                            ) {
-                                let benign = super::endpoint::port_closed(&err)
-                                    || err
-                                        .downcast_ref::<ConnectRpcHttpError>()
-                                        .is_some_and(ConnectRpcHttpError::is_not_found);
-                                if !benign {
-                                    secondary_err = Some(err);
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(err) = secondary_err {
-                            outcome.residuals.push(format!("{id}: {err}"));
-                            record_remaining_antigravity_residuals(
-                                store,
-                                &ordered_ids[idx..],
-                                &mut outcome,
-                            );
-                            break;
-                        }
-                        match probe_presence_locked_shared(store, id) {
-                            Ok(false) => unhydrated_db_cleanup_ids.push(id.clone()),
-                            Ok(true) => {
-                                outcome
-                                    .residuals
-                                    .push(format!("{id}: 会话当前已被锁定，已停止删除"));
-                                record_remaining_antigravity_residuals(
-                                    store,
-                                    &ordered_ids[idx..],
-                                    &mut outcome,
-                                );
-                                break;
-                            }
-                            Err(lock_err) => {
-                                outcome
-                                    .residuals
-                                    .push(format!("{id}: 无法探测 Antigravity 会话锁：{lock_err}"));
-                                record_remaining_antigravity_residuals(
-                                    store,
-                                    &ordered_ids[idx..],
-                                    &mut outcome,
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
+            match delete_through_app(store, rpc, extra_live_rpcs, all_live, id) {
+                Ok(true) => {}
+                Ok(false) => unhydrated_db_cleanup_ids.push(id.clone()),
                 Err(err) => {
-                    let is_not_found = err
-                        .downcast_ref::<ConnectRpcHttpError>()
-                        .is_some_and(ConnectRpcHttpError::is_not_found);
-                    if !in_live && is_not_found {
-                        let mut secondary_err = None;
-                        for extra in extra_live_rpcs {
-                            if let Err(extra_err) = connect_rpc_post(
-                                extra.port,
-                                &extra.token,
-                                "DeleteCascadeTrajectory",
-                                &json!({ "cascadeId": id }),
-                            ) {
-                                let benign = super::endpoint::port_closed(&extra_err)
-                                    || extra_err
-                                        .downcast_ref::<ConnectRpcHttpError>()
-                                        .is_some_and(ConnectRpcHttpError::is_not_found);
-                                if !benign {
-                                    secondary_err = Some(extra_err);
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(extra_err) = secondary_err {
-                            outcome.residuals.push(format!("{id}: {extra_err}"));
-                            record_remaining_antigravity_residuals(
-                                store,
-                                &ordered_ids[idx..],
-                                &mut outcome,
-                            );
-                            break;
-                        }
-                        match probe_presence_locked_shared(store, id) {
-                            Ok(false) => unhydrated_db_cleanup_ids.push(id.clone()),
-                            Ok(true) => {
-                                outcome.residuals.push(format!("{id}: {err}"));
-                                record_remaining_antigravity_residuals(
-                                    store,
-                                    &ordered_ids[idx..],
-                                    &mut outcome,
-                                );
-                                break;
-                            }
-                            Err(lock_err) => {
-                                outcome.residuals.push(format!(
-                                    "{id}: 无法探测 Antigravity 会话锁：{lock_err} ({err})"
-                                ));
-                                record_remaining_antigravity_residuals(
-                                    store,
-                                    &ordered_ids[idx..],
-                                    &mut outcome,
-                                );
-                                break;
-                            }
-                        }
-                    } else {
-                        outcome.residuals.push(format!("{id}: {err}"));
-                        record_remaining_antigravity_residuals(
-                            store,
-                            &ordered_ids[idx..],
-                            &mut outcome,
-                        );
-                        break;
-                    }
+                    outcome.residuals.push(format!("{id}: {err}"));
+                    record_remaining_antigravity_residuals(
+                        store,
+                        &ordered_ids[idx..],
+                        &mut outcome,
+                    );
+                    break;
                 }
             }
         }
 
-        let mut disk_failed = false;
-        for path in owned_disk_paths(store, id) {
-            if !outcome.remove_strict(&path) {
-                disk_failed = true;
-                break;
-            }
-        }
-        if disk_failed {
+        if !owned_disk_paths(store, id)
+            .iter()
+            .all(|path| outcome.remove_strict(path))
+        {
             record_remaining_antigravity_residuals(store, &ordered_ids[idx..], &mut outcome);
             break;
         }
