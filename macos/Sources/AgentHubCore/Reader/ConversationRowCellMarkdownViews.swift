@@ -79,6 +79,34 @@ final class TableGridDocumentView: FlippedDocumentView {
     }
 }
 
+/// Card for quotes that hold code, tables or other quotes; prose-only quotes are drawn by the text view.
+@MainActor
+private final class QuoteContainerView: NSView {
+    init(palette: DesignPalette) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = palette.surface.nsColor.cgColor
+        layer?.cornerRadius = 10
+        layer?.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+        let bar = NSView()
+        bar.wantsLayer = true
+        bar.layer?.backgroundColor = palette.accent.nsColor.cgColor
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bar.topAnchor.constraint(equalTo: topAnchor),
+            bar.bottomAnchor.constraint(equalTo: bottomAnchor),
+            bar.widthAnchor.constraint(equalToConstant: 3),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
 @MainActor
 private final class CodeBlockContainerView: NSView {
     let copyButton: IconFeedbackActionButton
@@ -143,8 +171,6 @@ extension ConversationRowCellView {
         into targetStack: NSStackView? = nil,
         alreadyCleaned: Bool = false
     ) {
-        let destStack = targetStack ?? containerStack
-        let palette = coordinator.palette
         let segs = GfmLayoutCache.shared.getOrRender(
             markdown: markdown,
             foldInstructions: foldInstructions,
@@ -154,11 +180,21 @@ extension ConversationRowCellView {
             alreadyCleaned: alreadyCleaned
         )
 
+        buildSegmentViews(segs, ownerId: ownerId, width: width, coordinator: coordinator, into: targetStack ?? containerStack)
+    }
+
+    private func buildSegmentViews(
+        _ segs: [GfmRenderedSegment],
+        ownerId: String,
+        width: CGFloat,
+        coordinator: ConversationTableCoordinator,
+        into destStack: NSStackView
+    ) {
+        let palette = coordinator.palette
         for seg in segs {
             switch seg {
             case let .prose(attr):
-                let tv = makeProseTextView(attr: attr, width: width, coordinator: coordinator)
-                destStack.addArrangedSubview(tv)
+                destStack.addArrangedSubview(makeProseTextView(attr: attr, width: width, coordinator: coordinator))
 
             case let .codeBlock(lang, code):
                 destStack.addArrangedSubview(makeCodeBlockView(lang: lang, code: code, width: width, coordinator: coordinator))
@@ -192,6 +228,25 @@ extension ConversationRowCellView {
                         coordinator: coordinator
                     )
                 )
+
+            case let .container(indent, quoted, segments):
+                let layout = GfmRenderedSegment.containerLayout(indent: indent, quoted: quoted, width: width)
+                let box = quoted ? QuoteContainerView(palette: palette) : NSView()
+                box.translatesAutoresizingMaskIntoConstraints = false
+                let inner = NSStackView()
+                inner.orientation = .vertical
+                inner.alignment = .leading
+                inner.spacing = 8
+                inner.translatesAutoresizingMaskIntoConstraints = false
+                box.addSubview(inner)
+                buildSegmentViews(segments, ownerId: ownerId, width: layout.contentWidth, coordinator: coordinator, into: inner)
+                NSLayoutConstraint.activate([
+                    box.widthAnchor.constraint(equalToConstant: width),
+                    inner.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: layout.leading),
+                    inner.topAnchor.constraint(equalTo: box.topAnchor, constant: layout.verticalPadding),
+                    inner.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -layout.verticalPadding),
+                ])
+                destStack.addArrangedSubview(box)
             }
         }
     }

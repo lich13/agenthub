@@ -845,36 +845,15 @@ final class ConversationRowCellView: NSTableCellView {
         headerRow.addArrangedSubview(saveBtn)
         innerStack.addArrangedSubview(headerRow)
 
-        let segs = GfmLayoutCache.shared.getOrRender(
+        buildMarkdownViews(
+            ownerId: "",
             markdown: cleanedPlan,
             foldInstructions: false,
-            scheme: coordinator.scheme,
-            workspace: coordinator.workspace,
-            transport: coordinator.store.transport,
+            width: innerWidth,
+            coordinator: coordinator,
+            into: innerStack,
             alreadyCleaned: true
         )
-        for seg in segs {
-            switch seg {
-            case let .prose(attr):
-                innerStack.addArrangedSubview(makeProseTextView(attr: attr, width: innerWidth, coordinator: coordinator))
-            case let .codeBlock(lang, code):
-                innerStack.addArrangedSubview(makeCodeBlockView(lang: lang, code: code, width: innerWidth, coordinator: coordinator))
-            case let .table(_, headers, rows):
-                innerStack.addArrangedSubview(makeTableView(headers: headers, rows: rows, width: innerWidth, palette: palette, coordinator: coordinator))
-            case .thematicBreak:
-                let rule = NSView()
-                rule.wantsLayer = true
-                rule.layer?.backgroundColor = palette.borderSubtle.nsColor.cgColor
-                rule.translatesAutoresizingMaskIntoConstraints = false
-                NSLayoutConstraint.activate([
-                    rule.widthAnchor.constraint(equalToConstant: innerWidth),
-                    rule.heightAnchor.constraint(equalToConstant: 1),
-                ])
-                innerStack.addArrangedSubview(rule)
-            case .instructionsFold:
-                break
-            }
-        }
 
         planCard.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([

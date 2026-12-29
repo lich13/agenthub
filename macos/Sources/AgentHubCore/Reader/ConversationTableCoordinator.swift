@@ -2139,6 +2139,22 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             transport: store.transport,
             alreadyCleaned: alreadyCleaned
         )
+        return measureSegmentsHeight(
+            segs,
+            ownerId: ownerId,
+            width: width,
+            interItemSpacing: interItemSpacing,
+            allowInstructionsFold: allowInstructionsFold
+        )
+    }
+
+    private func measureSegmentsHeight(
+        _ segs: [GfmRenderedSegment],
+        ownerId: String,
+        width: CGFloat,
+        interItemSpacing: CGFloat,
+        allowInstructionsFold: Bool
+    ) -> CGFloat {
         var total: CGFloat = 0
         var renderedCount = 0
         for seg in segs {
@@ -2176,6 +2192,15 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
                 } else {
                     itemHeight = 38
                 }
+            case let .container(indent, quoted, segments):
+                let layout = GfmRenderedSegment.containerLayout(indent: indent, quoted: quoted, width: width)
+                itemHeight = layout.verticalPadding * 2 + measureSegmentsHeight(
+                    segments,
+                    ownerId: ownerId,
+                    width: layout.contentWidth,
+                    interItemSpacing: 8,
+                    allowInstructionsFold: allowInstructionsFold
+                )
             }
             if renderedCount > 0 {
                 total += interItemSpacing
