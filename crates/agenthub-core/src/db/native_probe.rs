@@ -29,6 +29,8 @@ pub struct NativeStaged {
     pub oldest_unhooked_ms: Option<i64>,
 }
 
+const IDLE_SCAN_HEARTBEAT_SECONDS: i64 = 300;
+
 fn identity_record(delivery: &NativeDelivery, identity: &str) -> Result<String> {
     let mut record = serde_json::to_value(delivery)?;
     record["title"] = json!("");
@@ -190,8 +192,13 @@ impl PanelDb {
             prior.map_or(0, |(_, ts, _)| ts)
         };
         if full_scan {
-            tx.execute("INSERT INTO native_probe_providers(provider,enabled,activated_ms,scanned_at,stream_count,error_count) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(provider) DO UPDATE SET enabled=excluded.enabled,activated_ms=excluded.activated_ms,scanned_at=excluded.scanned_at,stream_count=excluded.stream_count,error_count=excluded.error_count WHERE enabled!=excluded.enabled OR activated_ms!=excluded.activated_ms OR stream_count!=excluded.stream_count OR error_count!=excluded.error_count OR (excluded.enabled AND scanned_at!=excluded.scanned_at)",
-            params![provider.as_str(), enabled, activated_ms, Self::now(), scan.streams.len(), scan.errors])?;
+            // An unchanged result only refreshes its time now and then: every
+            // write here is an fsync on each poll of an idle machine.
+            tx.execute("INSERT INTO native_probe_providers(provider,enabled,activated_ms,scanned_at,stream_count,error_count) VALUES(?1,?2,?3,?4,?5,?6)
+                ON CONFLICT(provider) DO UPDATE SET enabled=excluded.enabled,activated_ms=excluded.activated_ms,scanned_at=excluded.scanned_at,stream_count=excluded.stream_count,error_count=excluded.error_count
+                WHERE enabled!=excluded.enabled OR activated_ms!=excluded.activated_ms OR stream_count!=excluded.stream_count OR error_count!=excluded.error_count
+                OR (excluded.enabled AND abs(excluded.scanned_at-scanned_at)>=?7)",
+            params![provider.as_str(), enabled, activated_ms, Self::now(), scan.streams.len(), scan.errors, IDLE_SCAN_HEARTBEAT_SECONDS])?;
         } else {
             tx.execute("INSERT INTO native_probe_providers(provider,enabled,activated_ms,scanned_at,stream_count,error_count) VALUES(?1,?2,?3,0,0,0)
                 ON CONFLICT(provider) DO UPDATE SET enabled=excluded.enabled,activated_ms=excluded.activated_ms
@@ -880,7 +887,10 @@ impl PanelDb {
         self.set_setting("probe_event_retention_last_run", "ok")?;
         let busy = {
             let conn = self.conn.lock().expect("db mutex");
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum(256); PRAGMA optimize;");
+            // One step frees one page, so the statement has to run to its end.
+            // Databases without incremental auto-vacuum have nothing to return.
+            let _ = conn.pragma(None, "incremental_vacuum", 256, |_| Ok(()));
+            let _ = conn.execute_batch("PRAGMA optimize;");
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                 r.get::<_, i64>(0)
             })
@@ -1754,6 +1764,86 @@ mod tests {
         db.sync_notification_channels_from_config(&|| Ok(config.clone()))
             .unwrap();
         assert!(db.due_notification_deliveries(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unchanged_scans_only_refresh_their_time_every_five_minutes() {
+        let db = PanelDb::open_with_secret_box(
+            ":memory:",
+            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        let config = config();
+        let mut scan = scan("fixture-idle", 1, jiff::Timestamp::now().as_millisecond());
+        let stage = |scan: &NativeScan| {
+            db.stage_native_notifications_from_config(
+                NativeProvider::Grok,
+                scan,
+                &|| Ok(config.clone()),
+                false,
+                true,
+            )
+            .unwrap()
+        };
+        let age = |seconds: i64| {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE native_probe_providers SET scanned_at=unixepoch()-?1",
+                    [seconds],
+                )
+                .unwrap();
+        };
+        let changes = || {
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        stage(&scan);
+        age(200);
+        let before = changes();
+        stage(&scan);
+        assert_eq!(changes(), before);
+        // New statistics are visible at once.
+        scan.errors = 1;
+        stage(&scan);
+        assert_eq!(changes(), before + 1);
+        age(300);
+        let before = changes();
+        stage(&scan);
+        assert_eq!(changes(), before + 1);
+        stage(&scan);
+        assert_eq!(changes(), before + 1);
+    }
+
+    #[test]
+    fn hourly_maintenance_returns_a_batch_of_free_pages() {
+        let path =
+            std::env::temp_dir().join(format!("agenthub-vacuum-{}.sqlite", uuid::Uuid::new_v4()));
+        let db = PanelDb::open_with_secret_box(
+            &path,
+            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        db.set_setting("filler", &"x".repeat(4 << 20)).unwrap();
+        db.set_setting("filler", "").unwrap();
+        let free_pages = || {
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = free_pages();
+        assert!(before > 512);
+        db.maintain_notification_history_if_due(7).unwrap();
+        // Maintenance frees and reuses a few pages of its own.
+        assert!((before - 256 - 8..=before - 256 + 8).contains(&free_pages()));
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
