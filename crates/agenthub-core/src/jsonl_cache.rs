@@ -32,16 +32,6 @@ pub struct HistoryChange {
     pub reset: bool,
 }
 
-pub(crate) fn open_regular(path: &Path) -> Result<File> {
-    let before = FileStamp::read_regular_nofollow(path, "会话必须是普通文件")?;
-    let file = open_regular_nofollow(path)?;
-    ensure!(
-        FileStamp::from_open_file(&file) == Some(before),
-        "会话文件身份已变化，请重试"
-    );
-    Ok(file)
-}
-
 pub(crate) fn file_anchor(file: &mut File, offset: u64) -> std::io::Result<[u8; 32]> {
     let mut digest = Sha256::new();
     let mut bytes = vec![0; offset.min(4096) as usize];

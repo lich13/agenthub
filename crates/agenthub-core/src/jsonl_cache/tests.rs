@@ -1169,7 +1169,7 @@ fn compressed_tail_and_regular_file_rules_match_jsonl() {
         let link = fixture.root.join("link.jsonl.zst");
         std::os::unix::fs::symlink(path, &link).unwrap();
         assert!(compressed_read(&JsonlCache::new(CACHE_BYTES), &link, &count, true, 0).is_err());
-        assert!(super::open_regular(&link).is_err());
+        assert!(super::open_regular_nofollow(&link).is_err());
     }
 }
 

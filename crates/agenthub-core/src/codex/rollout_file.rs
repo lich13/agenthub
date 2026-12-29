@@ -46,8 +46,9 @@ pub(crate) fn compressed_path(path: &Path) -> PathBuf {
 }
 
 /// Decode the native representation in memory without writing a second history.
+/// Codex may be appending; the open descriptor alone decides which file is read.
 pub(crate) fn open_reader(path: &Path) -> anyhow::Result<Box<dyn std::io::Read>> {
-    let file = crate::jsonl_cache::open_regular(path)?;
+    let file = crate::file_stamp::open_regular_nofollow(path)?;
     if is_compressed(path) {
         Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
     } else {
@@ -95,5 +96,25 @@ mod tests {
             Path::new(&name)
         );
         assert!(RolloutName::parse(Path::new(&name.replace("2026-01-01", "invalid"))).is_none());
+    }
+
+    #[test]
+    fn a_rollout_opens_while_codex_appends() {
+        use std::{fs, io::Write, sync::atomic};
+        let path = std::env::temp_dir().join(format!("agenthub-append-{}", uuid::Uuid::new_v4()));
+        fs::write(&path, "").unwrap();
+        let done = atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                while !done.load(atomic::Ordering::Relaxed) {
+                    file.write_all(b"\n").unwrap();
+                }
+            });
+            let opened = (0..5_000).all(|_| open_reader(&path).is_ok());
+            done.store(true, atomic::Ordering::Relaxed);
+            assert!(opened);
+        });
+        fs::remove_file(path).unwrap();
     }
 }
