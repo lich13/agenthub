@@ -334,6 +334,21 @@ fn reenable_and_restart_do_not_replay_pending_or_evicted_requests() {
 }
 
 #[test]
+fn unchanged_transcripts_are_read_once_and_their_deadlines_still_pass() {
+    let f = Fixture::new("fixture");
+    let deadline = jiff::Timestamp::now().as_millisecond() + 3_600_000;
+    f.replica(json!([{"id":"form","kind":"send-message","timestampMs":1500,"message":{"type":"user-form","formRequest":{"title":"fixture reply"},"phoneCallQuestion":{"deadlineAtMs":deadline}}}]));
+    assert_eq!(scan_events(&f)[0].body, "fixture reply");
+    let first = read_replica(&f.paths, &f.scope, "bot-a").unwrap().unwrap();
+    let again = read_replica(&f.paths, &f.scope, "bot-a").unwrap().unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    let (_, interaction) = &again.interactions[0];
+    assert!(interaction.waits_at(deadline - 1) && !interaction.waits_at(deadline));
+    f.replica(json!([]));
+    assert!(scan_events(&f).is_empty());
+}
+
+#[test]
 fn cached_ordinary_card_does_not_become_roster_reply_request() {
     let f = Fixture::new("fixture");
     f.rows(json!([{"id":"bot-a","lastActivityAt":2000,"awaitingUserResponse":{"id":"widget"}}]));
