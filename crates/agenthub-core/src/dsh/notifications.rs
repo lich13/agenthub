@@ -1,7 +1,7 @@
 //! Read-only v4 event folding. Compressed logs append independent Zstandard frames.
 use super::*;
 use crate::native_probe::{
-    self, NativeProvider, NativeScan, NativeStreamSnapshot, NativeTurnEvent,
+    self, BackgroundWork, NativeProvider, NativeScan, NativeStreamSnapshot, NativeTurnEvent,
 };
 use std::{
     collections::VecDeque,
@@ -43,6 +43,12 @@ struct State {
     timed: bool,
     pending: BTreeMap<String, (NativeTurnEvent, bool, bool)>,
     events: VecDeque<NativeTurnEvent>,
+    /// This session's own shell commands that have not settled.
+    commands: BTreeSet<String>,
+    /// When the last of them settled.
+    settled_ms: Option<i64>,
+    /// Position of the last turn start or message a person sent.
+    resumed: u64,
 }
 
 fn text(value: &Value) -> String {
@@ -138,12 +144,18 @@ impl State {
                 let turn = turn.context("missing DSH turn")?;
                 ensure!(self.open_turn.is_none(), "overlapping DSH turns");
                 self.open_turn = Some(turn);
+                self.resumed = seq + 1;
                 self.last_text.clear();
                 self.events.retain(|e| e.kind != "failure");
             }
             "user/message" => {
                 self.events.retain(|e| e.kind != "failure");
-                if data["source"]["kind"] == "user-question-reply" {
+                let source = data["source"]["kind"].as_str();
+                // DSH adds context, skills and job results as user messages too.
+                if matches!(source, None | Some("user" | "user-question-reply")) {
+                    self.resumed = seq + 1;
+                }
+                if source == Some("user-question-reply") {
                     if let Some(id) = data["source"]["callId"].as_str() {
                         self.pending.remove(&format!("question:{id}"));
                     }
@@ -238,6 +250,29 @@ impl State {
                     .context("missing DSH approval identity")?;
                 self.pending.remove(&format!("approval:{id}"));
             }
+            // Subagents and other tools register jobs as well; only a shell
+            // command of this session is work its completion waits for.
+            "job/registered" => {
+                let own = self
+                    .header
+                    .as_ref()
+                    .is_some_and(|header| header["id"] == data["owner"]);
+                if own && data["kind"] == "bash" {
+                    if let Some(id) = data["jobId"].as_str() {
+                        self.commands.insert(id.to_owned());
+                    }
+                }
+            }
+            "job/settled" => {
+                if data["jobId"]
+                    .as_str()
+                    .is_some_and(|id| self.commands.remove(id))
+                {
+                    self.settled_ms = native_probe::timestamp(&data["finishedAt"])
+                        .or_else(|| native_probe::timestamp(&row["time"]))
+                        .max(self.settled_ms);
+                }
+            }
             "turn/end" => {
                 let turn = turn
                     .filter(|value| Some(*value) == self.open_turn)
@@ -248,11 +283,10 @@ impl State {
                     .as_str()
                     .context("missing DSH turn outcome")?;
                 let event = match reason {
-                    "completed" => Some(make(
-                        "completion",
-                        format!("turn:{turn}"),
-                        self.last_text.clone(),
-                    )?),
+                    "completed" => Some(NativeTurnEvent {
+                        background: !self.commands.is_empty(),
+                        ..make("completion", format!("turn:{turn}"), self.last_text.clone())?
+                    }),
                     "error" | "max-tokens" => Some(make(
                         "failure",
                         format!("turn:{turn}"),
@@ -291,8 +325,6 @@ impl State {
             | "hook/invoked"
             | "hook/result"
             | "image/offload"
-            | "job/registered"
-            | "job/settled"
             | "llm/retry"
             | "model/selection"
             | "permission/preset"
@@ -362,15 +394,18 @@ impl State {
 }
 
 fn read(path: &Path, id: &str, key: &str) -> Result<Option<NativeStreamSnapshot>> {
-    read_with_limit(path, id, key, FILE_LIMIT)
+    with_state(path, FILE_LIMIT, |state, identity| {
+        state.snapshot(id, key, identity)
+    })
 }
 
-fn read_with_limit(
+/// Folds the log up to its last complete record and hands the result, with
+/// the identity of the file, to `use_state`.
+fn with_state<T>(
     path: &Path,
-    id: &str,
-    key: &str,
     file_limit: u64,
-) -> Result<Option<NativeStreamSnapshot>> {
+    use_state: impl FnOnce(&State, &str) -> Result<T>,
+) -> Result<T> {
     let before = file_stamp(path)?;
     ensure!(
         before.len <= file_limit,
@@ -381,7 +416,7 @@ fn read_with_limit(
     let old = match old {
         Some(mut old) if old.stamp == before && old.identity == identity => {
             old.last_accessed = std::time::Instant::now();
-            let result = old.state.snapshot(id, key, &identity);
+            let result = use_state(&old.state, &identity);
             CACHE.insert(old, |c| c.path == path, |c| c.bytes as u64);
             return result;
         }
@@ -455,7 +490,7 @@ fn read_with_limit(
     );
     current.stamp = after;
     current.last_accessed = std::time::Instant::now();
-    let result = current.state.snapshot(id, key, &identity)?;
+    let result = use_state(&current.state, &identity);
     current.bytes = 512
         + current.path.as_os_str().len()
         + current.identity.len()
@@ -473,9 +508,15 @@ fn read_with_limit(
             .state
             .header
             .as_ref()
-            .map_or(0, |h| h.to_string().len());
+            .map_or(0, |h| h.to_string().len())
+        + current
+            .state
+            .commands
+            .iter()
+            .map(|id| id.len() + 64)
+            .sum::<usize>();
     CACHE.insert(current, |c| c.path == path, |c| c.bytes as u64);
-    Ok(result)
+    result
 }
 fn consume_lines(state: &mut State, bytes: &[u8]) -> Result<()> {
     for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
@@ -555,16 +596,7 @@ pub(super) fn scan_directories(
             continue;
         }
         let key = format!("{}/{id}", dir.project);
-        let paths = [
-            dir.path.join("session.v4.jsonl"),
-            dir.path.join("session.v4.jsonl.zstd"),
-        ];
-        let existing = paths.iter().filter(|p| p.exists()).collect::<Vec<_>>();
-        if existing.len() != 1 {
-            scan.errors += 1;
-            continue;
-        }
-        match read(existing[0], id, &key) {
+        match session_log(&dir.path).and_then(|log| read(&log, id, &key)) {
             Ok(Some(stream)) => scan.streams.push(stream),
             Ok(None) => {}
             Err(_) => scan.errors += 1,
@@ -574,13 +606,80 @@ pub(super) fn scan_directories(
     scan
 }
 
+fn session_log(directory: &Path) -> Result<PathBuf> {
+    let mut logs = ["session.v4.jsonl", "session.v4.jsonl.zstd"]
+        .map(|name| directory.join(name))
+        .into_iter()
+        .filter(|path| path.exists());
+    match (logs.next(), logs.next()) {
+        (Some(log), None) => Ok(log),
+        _ => anyhow::bail!("missing or ambiguous DSH event log"),
+    }
+}
+
 /// The background work the turn behind a held completion left running.
 pub(crate) fn background_work(
-    _session_key: &str,
-    _id: &str,
-    _event: &crate::native_probe::NativeTurnEvent,
-) -> anyhow::Result<crate::native_probe::BackgroundWork> {
-    Ok(crate::native_probe::BackgroundWork::Unknown)
+    session_key: &str,
+    id: &str,
+    event: &NativeTurnEvent,
+) -> Result<BackgroundWork> {
+    background_work_in(&DshPaths::default_for_user()?, session_key, id, event)
+}
+
+fn background_work_in(
+    paths: &DshPaths,
+    session_key: &str,
+    id: &str,
+    event: &NativeTurnEvent,
+) -> Result<BackgroundWork> {
+    valid_id(id)?;
+    let project = session_key
+        .strip_suffix(id)
+        .and_then(|key| key.strip_suffix('/'))
+        .filter(|project| !matches!(*project, "" | "." | "..") && !project.contains('/'))
+        .context("invalid DSH session key")?;
+    let project = paths.home.join("sessions").join(project);
+    let session = project.join(id);
+    ensure!(
+        directory(&project)? && directory(&session)?,
+        "DSH session is gone"
+    );
+    let work = with_state(&session_log(&session)?, FILE_LIMIT, |state, _| {
+        ensure!(
+            state
+                .header
+                .as_ref()
+                .is_some_and(|header| header["id"] == id)
+                && event.position <= state.next_seq,
+            "DSH session was replaced"
+        );
+        Ok(if state.resumed > event.position {
+            BackgroundWork::Superseded
+        } else if state.commands.is_empty() {
+            BackgroundWork::Finished {
+                at_ms: state.settled_ms.unwrap_or(event.timestamp_ms),
+            }
+        } else {
+            BackgroundWork::Running
+        })
+    })?;
+    if work != BackgroundWork::Running {
+        return Ok(work);
+    }
+    // Commands die with the DSH process, which need not record their end.
+    // The process holds this lock for as long as it can write the session;
+    // DSH never removes the file, so its absence proves nothing.
+    let lock = session.join("session.lock");
+    if fs::symlink_metadata(&lock).is_err() {
+        return Ok(BackgroundWork::Unknown);
+    }
+    Ok(
+        match crate::file_stamp::probe_advisory_lock(&lock, libc::LOCK_EX) {
+            Ok(true) => BackgroundWork::Running,
+            Ok(false) => BackgroundWork::Exited,
+            Err(_) => BackgroundWork::Unknown,
+        },
+    )
 }
 
 #[cfg(test)]
