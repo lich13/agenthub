@@ -146,7 +146,7 @@ final class ConversationRowCellView: NSTableCellView {
             highlighted: highlighted,
             scheme: coordinator.scheme,
             workspace: coordinator.workspace,
-            disclosureRev: coordinator.disclosureStore.revision,
+            disclosureRev: coordinator.disclosureRevision,
             scrollerStyle: ConversationTableCoordinator.effectiveScrollerStyle,
             loadedAttachmentState: coordinator.loadedAttachmentState(for: item)
         )
@@ -457,15 +457,10 @@ final class ConversationRowCellView: NSTableCellView {
                     ).size().width) + 26
                     let targetInnerW = min(availBubbleTextW, max(computedAnsW, qSingleWidth))
 
-                    let qHeaderBox = ActionRowContainerView()
-                    qHeaderBox.hoverFill = palette.hover.nsColor
-                    qHeaderBox.focusRingColor = palette.accent.nsColor
-                    qHeaderBox.accessibilityExpandedState = qOpen
-                    qHeaderBox.setAccessibilityLabel(trimmedQ)
-                    qHeaderBox.translatesAutoresizingMaskIntoConstraints = false
-                    qHeaderBox.onTap = { [weak coordinator] in
-                        coordinator?.toggleDisclosurePreservingAnchor(stateKey: qKey, aliases: qAliases, currentlyOpen: qOpen)
-                    }
+                    let qHeaderBox = ReaderActionRowView(
+                        label: trimmedQ, palette: palette, hoverFill: palette.hover.nsColor, cornerRadius: 6
+                    )
+                    qHeaderBox.toggles(qKey, aliases: qAliases, open: qOpen, in: coordinator)
                     let qHeaderStack = NSStackView()
                     qHeaderStack.orientation = .horizontal
                     qHeaderStack.alignment = .centerY
@@ -575,15 +570,8 @@ final class ConversationRowCellView: NSTableCellView {
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
 
-        let header = ActionRowContainerView()
-        header.hoverFill = palette.hover.nsColor
-        header.focusRingColor = palette.accent.nsColor
-        header.accessibilityExpandedState = open
-        header.setAccessibilityLabel("上下文")
-        header.translatesAutoresizingMaskIntoConstraints = false
-        header.onTap = { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: stateKey, aliases: aliases, currentlyOpen: open)
-        }
+        let header = ReaderActionRowView(label: "上下文", palette: palette, hoverFill: palette.hover.nsColor, cornerRadius: 6)
+        header.toggles(stateKey, aliases: aliases, open: open, in: coordinator)
         let hStack = NSStackView()
         hStack.orientation = .horizontal
         hStack.alignment = .centerY
@@ -1091,14 +1079,11 @@ final class ConversationRowCellView: NSTableCellView {
         wrapper.translatesAutoresizingMaskIntoConstraints = false
         wrapper.widthAnchor.constraint(equalToConstant: width).isActive = true
 
-        let rowBox = HoverSummaryRowView(
-            open: false,
-            isEnabled: available,
+        let rowBox = ReaderActionRowView(
+            label: sub.name,
+            palette: palette,
             hoverFill: palette.hover.nsColor.withAlphaComponent(0.5),
-            openFill: .clear,
-            focusRingColor: palette.accent.nsColor,
-            accessibilityExpanded: false,
-            accessibilityLabelText: sub.name
+            isEnabled: available
         )
         rowBox.clipsToBounds = false
         rowBox.toolTip = reason

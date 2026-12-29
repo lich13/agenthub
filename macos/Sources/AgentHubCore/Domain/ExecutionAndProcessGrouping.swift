@@ -1356,11 +1356,14 @@ enum ClaudeProcessGroupingEngine {
     }
 }
 
-// MARK: - Pure In-Memory FIFO 2000-Key Activity Disclosure Store (Cleared on Relaunch)
+// MARK: - In-Memory Activity Disclosure Store (Cleared on Relaunch)
 
+/// Explicit open/closed choices by session scope and activity identity. Each scope has its own bounded
+/// set and revision, so one session can neither push out nor invalidate another session's choices.
 @MainActor
-final class ActivityDisclosureStore: ObservableObject {
-    static let maxEntries = 2000
+final class ActivityDisclosureStore {
+    static let maxEntriesPerScope = 2000
+    static let maxScopes = 100
     static let shared = ActivityDisclosureStore()
 
     private struct Entry {
@@ -1368,11 +1371,21 @@ final class ActivityDisclosureStore: ObservableObject {
         var seq: UInt64
     }
 
-    private var values = BoundedLRUCache<String, Entry>(maxEntries: maxEntries)
+    @MainActor
+    private final class ScopeState {
+        var values = BoundedLRUCache<String, Entry>(maxEntries: maxEntriesPerScope)
+        var revision: UInt64 = 0
+    }
+
+    private var scopes = BoundedLRUCache<String, ScopeState>(maxEntries: maxScopes)
     private var nextSeq: UInt64 = 0
-    @Published private(set) var revision: UInt64 = 0
 
     init() {}
+
+    /// Changes whenever a choice in `scope` changes; never repeats, even after the scope was evicted.
+    func revision(scope: String) -> UInt64 {
+        scopes.peek(scope)?.revision ?? 0
+    }
 
     func isOpen(
         scope: String,
@@ -1380,11 +1393,12 @@ final class ActivityDisclosureStore: ObservableObject {
         aliases: [String] = [],
         initiallyOpen: Bool
     ) -> Bool {
+        guard let values = scopes.peek(scope)?.values else { return initiallyOpen }
         var latest: Entry?
         var minSeq: UInt64 = .max
         var hasOpen = false
         for candidate in [stateKey] + aliases where !candidate.isEmpty {
-            guard let entry = values.peek("\(scope)::\(candidate)") else { continue }
+            guard let entry = values.peek(candidate) else { continue }
             if entry.open { hasOpen = true }
             if entry.seq < minSeq { minSeq = entry.seq }
             if let current = latest {
@@ -1409,19 +1423,12 @@ final class ActivityDisclosureStore: ObservableObject {
         isOpen: Bool
     ) {
         nextSeq &+= 1
+        let state = scopes.value(forKey: scope) ?? ScopeState()
         let entry = Entry(open: isOpen, seq: nextSeq)
         for candidate in ProcessGroupingEngine.uniqueStrings([stateKey] + aliases) {
-            let fullKey = "\(scope)::\(candidate)"
-            values.setValue(entry, forKey: fullKey)
+            state.values.setValue(entry, forKey: candidate)
         }
-        revision &+= 1
-    }
-
-    var count: Int { values.count }
-
-    func clearAll() {
-        values.removeAll()
-        nextSeq = 0
-        revision &+= 1
+        state.revision = nextSeq
+        scopes.setValue(state, forKey: scope)
     }
 }

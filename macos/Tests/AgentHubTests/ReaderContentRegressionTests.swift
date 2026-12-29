@@ -253,6 +253,62 @@ final class ReaderContentRegressionTests: XCTestCase {
         XCTAssertTrue(condition(), "Timed out")
     }
 
+    // MARK: - Keyboard focus
+
+    func testTogglingADisclosureKeepsKeyboardFocusOnItsHeader() throws {
+        let coordinator = ConversationTableCoordinator(store: makeStore(), disclosureStore: ActivityDisclosureStore())
+        coordinator.sessionScopeKey = "local::codex::focus"
+        let (scroll, table) = makeTable(coordinator)
+        let window = UnconstrainedOffscreenWindow(
+            contentRect: scroll.frame, styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.contentView = scroll
+        defer { window.contentView = nil }
+        let rows = (0 ..< 3).map { index in
+            ConversationRowItem(
+                id: "think-\(index)", timelineId: "think-\(index)",
+                kind: .thinking(title: "思考", text: "Line one\n\nLine two", running: false)
+            )
+        }
+        coordinator.updateRowsPreservingAnchor(rows)
+        func header() -> ReaderActionRowView? {
+            descendants(of: table, as: ReaderActionRowView.self).first { $0.disclosureKey == "think-1" }
+        }
+        let closed = try XCTUnwrap(header())
+        window.makeFirstResponder(closed)
+        let closedHeight = table.rect(ofRow: 1).height
+        for expanded in [true, false] {
+            let focused = try XCTUnwrap(window.firstResponder as? ReaderActionRowView)
+            focused.keyDown(with: try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49
+            )))
+            XCTAssertEqual(table.rect(ofRow: 1).height > closedHeight, expanded)
+            let current = try XCTUnwrap(window.firstResponder as? ReaderActionRowView, "Focus must stay on the header")
+            XCTAssertTrue(current === header())
+            XCTAssertEqual(current.isAccessibilityExpanded(), expanded)
+        }
+    }
+
+    private func makeTable(_ coordinator: ConversationTableCoordinator) -> (scroll: NSScrollView, table: NSTableView) {
+        let frame = NSRect(x: 0, y: 0, width: 840, height: 600)
+        let scroll = NSScrollView(frame: frame)
+        let table = NSTableView(frame: frame)
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("MainCol"))
+        column.width = frame.width
+        table.addTableColumn(column)
+        table.headerView = nil
+        table.rowSizeStyle = .custom
+        table.intercellSpacing = .zero
+        scroll.documentView = table
+        coordinator.scrollView = scroll
+        coordinator.tableView = table
+        coordinator.column = column
+        table.dataSource = coordinator
+        table.delegate = coordinator
+        return (scroll, table)
+    }
+
     // MARK: - Image attachments
 
     func testThumbnailsAreDownsampledCachedAndDroppedWithTheSession() async throws {

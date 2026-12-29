@@ -3,44 +3,39 @@ import SwiftUI
 
 // MARK: - AppKit NSTableView Coordinator with Deterministic 0.0pt Scroll Anchor Lock
 
+/// Row that acts as a button: a disclosure header, or a link to a subagent.
 @MainActor
-final class HoverSummaryRowView: NSView {
-    var isEnabled: Bool {
-        didSet { window?.invalidateCursorRects(for: self) }
-    }
+final class ReaderActionRowView: NSView {
     var onTap: (() -> Void)?
-    var focusRingColor: NSColor
-    var accessibilityExpandedState: Bool?
-    private let open: Bool
+    /// Finds this header again after toggling has rebuilt its row.
+    private(set) var disclosureKey: String?
+    private let isEnabled: Bool
+    private let restFill: NSColor
     private let hoverFill: NSColor
-    private let openFill: NSColor
+    private let focusRingColor: NSColor
+    private var isExpanded = false
     private var tracking: NSTrackingArea?
 
     init(
-        open: Bool,
-        isEnabled: Bool,
+        label: String,
+        palette: DesignPalette,
         hoverFill: NSColor,
-        openFill: NSColor,
-        focusRingColor: NSColor = .keyboardFocusIndicatorColor,
-        accessibilityExpanded: Bool? = nil,
-        accessibilityLabelText: String? = nil
+        restFill: NSColor = .clear,
+        cornerRadius: CGFloat = 8,
+        isEnabled: Bool = true
     ) {
-        self.open = open
         self.isEnabled = isEnabled
+        self.restFill = restFill
         self.hoverFill = hoverFill
-        self.openFill = openFill
-        self.focusRingColor = focusRingColor
-        self.accessibilityExpandedState = accessibilityExpanded ?? open
+        self.focusRingColor = palette.accent.nsColor
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.backgroundColor = (open ? openFill : NSColor.clear).cgColor
+        layer?.cornerRadius = cornerRadius
+        layer?.backgroundColor = restFill.cgColor
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        if let accessibilityLabelText {
-            setAccessibilityLabel(accessibilityLabelText)
-        }
+        setAccessibilityLabel(label)
     }
 
     @available(*, unavailable)
@@ -48,11 +43,24 @@ final class HoverSummaryRowView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func toggles(
+        _ stateKey: String,
+        aliases: [String] = [],
+        open: Bool,
+        in coordinator: ConversationTableCoordinator
+    ) {
+        disclosureKey = stateKey
+        isExpanded = open
+        onTap = { [weak coordinator] in
+            coordinator?.toggleDisclosurePreservingAnchor(stateKey: stateKey, aliases: aliases, currentlyOpen: open)
+        }
+    }
+
     override var acceptsFirstResponder: Bool { isEnabled }
     override var canBecomeKeyView: Bool { isEnabled }
 
     override func isAccessibilityExpanded() -> Bool {
-        accessibilityExpandedState ?? open
+        isExpanded
     }
 
     override func accessibilityPerformPress() -> Bool {
@@ -70,19 +78,21 @@ final class HoverSummaryRowView: NSView {
 
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
-        if ok { syncFocusRing(focused: true) }
+        // A click keeps the keyboard position but, as elsewhere on macOS, draws no ring.
+        if ok, NSApp?.currentEvent?.type != .leftMouseDown {
+            layer?.borderWidth = 1.5
+            layer?.borderColor = focusRingColor.cgColor
+        }
         return ok
     }
 
     override func resignFirstResponder() -> Bool {
         let ok = super.resignFirstResponder()
-        if ok { syncFocusRing(focused: false) }
+        if ok {
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+        }
         return ok
-    }
-
-    private func syncFocusRing(focused: Bool) {
-        layer?.borderWidth = focused ? 1.5 : 0
-        layer?.borderColor = focused ? focusRingColor.cgColor : nil
     }
 
     override func updateTrackingAreas() {
@@ -100,7 +110,7 @@ final class HoverSummaryRowView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        layer?.backgroundColor = (open ? openFill : NSColor.clear).cgColor
+        layer?.backgroundColor = restFill.cgColor
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -109,21 +119,17 @@ final class HoverSummaryRowView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = (open ? openFill : NSColor.clear).cgColor
+        layer?.backgroundColor = restFill.cgColor
     }
 
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
-        layer?.backgroundColor = (open ? openFill : NSColor.clear).cgColor
+        layer?.backgroundColor = restFill.cgColor
         onTap?()
     }
 
     override func keyDown(with event: NSEvent) {
-        guard isEnabled else {
-            super.keyDown(with: event)
-            return
-        }
-        if event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49 {
+        if isEnabled, [36, 76, 49].contains(event.keyCode) { // Return / Enter / Space
             onTap?()
             return
         }
@@ -299,120 +305,6 @@ final class IconFeedbackActionButton: NSButton {
         case nil: (idleIcon, idleColor)
         }
         image = LucideVectorCatalog.nsImage(for: icon, size: iconSize, color: color)
-    }
-}
-
-@MainActor
-final class ActionRowContainerView: NSView {
-    var isEnabled: Bool = true {
-        didSet {
-            if !isEnabled {
-                layer?.backgroundColor = NSColor.clear.cgColor
-            }
-            window?.invalidateCursorRects(for: self)
-        }
-    }
-    var hoverFill: NSColor?
-    var focusRingColor: NSColor = .keyboardFocusIndicatorColor
-    var accessibilityExpandedState: Bool?
-    var onTap: (() -> Void)?
-    private var tracking: NSTrackingArea?
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.cornerRadius = 6
-        layer?.backgroundColor = NSColor.clear.cgColor
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override var acceptsFirstResponder: Bool { isEnabled }
-    override var canBecomeKeyView: Bool { isEnabled }
-
-    override func isAccessibilityExpanded() -> Bool {
-        accessibilityExpandedState ?? false
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        guard isEnabled else { return false }
-        onTap?()
-        return true
-    }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        if isEnabled {
-            addCursorRect(bounds, cursor: .pointingHand)
-        }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        tracking = area
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        layer?.backgroundColor = NSColor.clear.cgColor
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        guard isEnabled, let hoverFill else { return }
-        layer?.backgroundColor = hoverFill.cgColor
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.clear.cgColor
-    }
-
-    override func becomeFirstResponder() -> Bool {
-        let ok = super.becomeFirstResponder()
-        if ok {
-            layer?.borderWidth = 1.5
-            layer?.borderColor = focusRingColor.cgColor
-        }
-        return ok
-    }
-
-    override func resignFirstResponder() -> Bool {
-        let ok = super.resignFirstResponder()
-        if ok {
-            layer?.borderWidth = 0
-            layer?.borderColor = nil
-        }
-        return ok
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
-        layer?.backgroundColor = NSColor.clear.cgColor
-        onTap?()
-    }
-
-    override func keyDown(with event: NSEvent) {
-        guard isEnabled else {
-            super.keyDown(with: event)
-            return
-        }
-        if event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49 {
-            onTap?()
-            return
-        }
-        super.keyDown(with: event)
     }
 }
 

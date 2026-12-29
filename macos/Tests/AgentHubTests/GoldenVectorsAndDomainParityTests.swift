@@ -125,12 +125,15 @@ final class GoldenVectorsAndDomainParityTests: XCTestCase {
         let uncompacted = ConversationViewModel.compactConversationBlocks(blocks, showAllHistory: true)
         XCTAssertEqual(uncompacted.count, 70)
 
-        // ActivityDisclosureStore 2000-key FIFO cap
+        // Disclosure choices are capped per session; one session never pushes out another's.
         let disc = ActivityDisclosureStore()
+        disc.setOpen(scope: "other", stateKey: "kept", isOpen: true)
+        let otherRevision = disc.revision(scope: "other")
         for i in 0 ..< 2005 {
             disc.setOpen(scope: "s", stateKey: "k-\(i)", isOpen: true)
         }
-        XCTAssertEqual(disc.count, 2000)
+        XCTAssertTrue(disc.isOpen(scope: "other", stateKey: "kept", initiallyOpen: false))
+        XCTAssertEqual(disc.revision(scope: "other"), otherRevision, "Another session's rows stay valid")
         XCTAssertFalse(disc.isOpen(scope: "s", stateKey: "k-0", initiallyOpen: false), "Oldest key k-0 should be evicted")
         XCTAssertTrue(disc.isOpen(scope: "s", stateKey: "k-2004", initiallyOpen: false))
 

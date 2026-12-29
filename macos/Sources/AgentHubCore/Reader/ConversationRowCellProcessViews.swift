@@ -47,10 +47,10 @@ extension ConversationRowCellView {
             open: isOpen,
             expandsChevronToTrailing: false,
             width: width,
-            palette: palette
-        ) { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: group.id, aliases: aliases, currentlyOpen: isOpen)
-        }
+            stateKey: group.id,
+            aliases: aliases,
+            coordinator: coordinator
+        )
         destStack.addArrangedSubview(summaryRow)
 
         // Lazy child creation: do NOT build inner views when collapsed!
@@ -89,10 +89,10 @@ extension ConversationRowCellView {
             open: isOpen,
             expandsChevronToTrailing: false,
             width: width,
-            palette: palette
-        ) { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: proc.stateKey, aliases: proc.stateAliases, currentlyOpen: isOpen)
-        }
+            stateKey: proc.stateKey,
+            aliases: proc.stateAliases,
+            coordinator: coordinator
+        )
         containerStack.addArrangedSubview(summaryRow)
 
         guard isOpen else { return }
@@ -186,10 +186,10 @@ extension ConversationRowCellView {
             open: isOpen,
             expandsChevronToTrailing: false,
             width: width,
-            palette: palette
-        ) { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: proc.stateKey, aliases: aliases, currentlyOpen: isOpen)
-        }
+            stateKey: proc.stateKey,
+            aliases: aliases,
+            coordinator: coordinator
+        )
         containerStack.addArrangedSubview(summaryRow)
 
         guard isOpen else { return }
@@ -228,10 +228,10 @@ extension ConversationRowCellView {
             open: isOpen,
             expandsChevronToTrailing: true,
             width: width,
-            palette: palette
-        ) { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: meta.id, aliases: aliases, currentlyOpen: isOpen)
-        }
+            stateKey: meta.id,
+            aliases: aliases,
+            coordinator: coordinator
+        )
         destStack.addArrangedSubview(summaryRow)
 
         guard isOpen else { return }
@@ -336,10 +336,10 @@ extension ConversationRowCellView {
             open: open,
             expandsChevronToTrailing: false,
             width: width,
-            palette: palette
-        ) { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: id, aliases: aliases, currentlyOpen: open)
-        }
+            stateKey: id,
+            aliases: aliases,
+            coordinator: coordinator
+        )
         containerStack.addArrangedSubview(summaryRow)
         guard open else { return }
         let thoughtView = makeThoughtProseView(markdown: text, width: max(120, width - 22), palette: palette, coordinator: coordinator)
@@ -383,18 +383,10 @@ extension ConversationRowCellView {
         itemCol.translatesAutoresizingMaskIntoConstraints = false
         itemCol.widthAnchor.constraint(equalToConstant: width).isActive = true
 
-        let header = HoverSummaryRowView(
-            open: false,
-            isEnabled: true,
-            hoverFill: palette.hover.nsColor.withAlphaComponent(0.55),
-            openFill: .clear,
-            focusRingColor: palette.accent.nsColor,
-            accessibilityExpanded: open,
-            accessibilityLabelText: "思考内容"
+        let header = ReaderActionRowView(
+            label: "思考内容", palette: palette, hoverFill: palette.hover.nsColor.withAlphaComponent(0.55)
         )
-        header.onTap = { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: stateKey, aliases: aliases, currentlyOpen: open)
-        }
+        header.toggles(stateKey, aliases: aliases, open: open, in: coordinator)
         let hStack = NSStackView()
         hStack.orientation = .horizontal
         hStack.alignment = .centerY
@@ -509,20 +501,19 @@ extension ConversationRowCellView {
         open: Bool,
         expandsChevronToTrailing: Bool,
         width: CGFloat,
-        palette: DesignPalette,
-        action: @escaping () -> Void
+        stateKey: String,
+        aliases: [String],
+        coordinator: ConversationTableCoordinator
     ) -> NSView {
-        let row = HoverSummaryRowView(
-            open: open,
-            isEnabled: true,
+        let palette = coordinator.palette
+        let row = ReaderActionRowView(
+            label: title,
+            palette: palette,
             hoverFill: palette.surface.nsColor,
-            openFill: palette.surface.nsColor,
-            focusRingColor: palette.accent.nsColor,
-            accessibilityExpanded: open,
-            accessibilityLabelText: title
+            restFill: open ? palette.surface.nsColor : .clear
         )
         row.clipsToBounds = false
-        row.onTap = action
+        row.toggles(stateKey, aliases: aliases, open: open, in: coordinator)
 
         if let gutterIcon, !nestedInRail {
             let iconView = NSImageView(
@@ -727,18 +718,10 @@ extension ConversationRowCellView {
             itemCol.translatesAutoresizingMaskIntoConstraints = false
             itemCol.widthAnchor.constraint(equalToConstant: innerW).isActive = true
 
-            let header = HoverSummaryRowView(
-                open: false,
-                isEnabled: true,
-                hoverFill: palette.hover.nsColor.withAlphaComponent(0.55),
-                openFill: .clear,
-                focusRingColor: palette.accent.nsColor,
-                accessibilityExpanded: cmdOpen,
-                accessibilityLabelText: cmd.title
+            let header = ReaderActionRowView(
+                label: cmd.title, palette: palette, hoverFill: palette.hover.nsColor.withAlphaComponent(0.55)
             )
-            header.onTap = { [weak coordinator] in
-                coordinator?.toggleDisclosurePreservingAnchor(stateKey: cmd.id, aliases: cmd.sourceIds, currentlyOpen: cmdOpen)
-            }
+            header.toggles(cmd.id, aliases: cmd.sourceIds, open: cmdOpen, in: coordinator)
             let hStack = NSStackView()
             hStack.orientation = .horizontal
             hStack.alignment = .centerY

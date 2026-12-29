@@ -269,15 +269,8 @@ extension ConversationRowCellView {
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
 
-        let header = ActionRowContainerView()
-        header.hoverFill = palette.hover.nsColor
-        header.focusRingColor = palette.accent.nsColor
-        header.accessibilityExpandedState = open
-        header.setAccessibilityLabel(title)
-        header.translatesAutoresizingMaskIntoConstraints = false
-        header.onTap = { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: scopedKey, currentlyOpen: open)
-        }
+        let header = ReaderActionRowView(label: title, palette: palette, hoverFill: palette.hover.nsColor, cornerRadius: 6)
+        header.toggles(scopedKey, open: open, in: coordinator)
         let hStack = NSStackView()
         hStack.orientation = .horizontal
         hStack.alignment = .centerY

@@ -57,12 +57,17 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
     }
 
     private var cachedRowHeights: [CGFloat?] = []
-    private var heightCacheWidthKey: Int = 0
-    private var heightCacheDisclosureRev: UInt64 = 0
-    private var heightCacheScheme: ColorSchemeKind = .light
-    private var heightCacheWorkspace: WorkspaceId = .codex
-    private var heightCacheScopeKey: String = ""
-    private var heightCacheScrollerStyle: NSScroller.Style = ConversationTableCoordinator.effectiveScrollerStyle
+    private var heightCacheContext: HeightCacheContext?
+
+    /// Everything besides a row's own content that its height depends on.
+    private struct HeightCacheContext: Equatable {
+        let widthKey: Int
+        let disclosureRevision: UInt64
+        let scheme: ColorSchemeKind
+        let workspace: WorkspaceId
+        let scopeKey: String
+        let scrollerStyle: NSScroller.Style
+    }
 
     static let maxCachedCells = 48
     private var cellCache = BoundedLRUCache<String, ConversationRowCellView>(maxEntries: maxCachedCells)
@@ -163,6 +168,8 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             self.failedOverflowIndices = failedOverflowIndices
         }
     }
+
+    var disclosureRevision: UInt64 { disclosureStore.revision(scope: sessionScopeKey) }
 
     func attachmentKey(messageId: String, attachmentId: String) -> String {
         "\(sessionScopeKey):\(messageId):\(attachmentId)"
@@ -288,16 +295,38 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
         return nil
     }
 
-    private func isHeightCacheValid(forWidthKey widthKey: Int, disclosureRevision: UInt64) -> Bool {
-        let dimensionsMatch: Bool = widthKey > 0
-            && widthKey == heightCacheWidthKey
-            && disclosureRevision == heightCacheDisclosureRev
-            && cachedRowHeights.count == rows.count
-        let contextMatch: Bool = scheme == heightCacheScheme
-            && workspace == heightCacheWorkspace
-            && sessionScopeKey == heightCacheScopeKey
-            && Self.effectiveScrollerStyle == heightCacheScrollerStyle
-        return dimensionsMatch && contextMatch
+    private func currentHeightCacheContext() -> HeightCacheContext {
+        let totalWidth = max(320, scrollView?.bounds.width ?? tableView?.bounds.width ?? 0)
+        return HeightCacheContext(
+            widthKey: Int((contentColumnWidth(for: totalWidth) * 2).rounded()),
+            disclosureRevision: disclosureRevision,
+            scheme: scheme,
+            workspace: workspace,
+            scopeKey: sessionScopeKey,
+            scrollerStyle: Self.effectiveScrollerStyle
+        )
+    }
+
+    private func isHeightCacheValid() -> Bool {
+        heightCacheContext == currentHeightCacheContext() && cachedRowHeights.count == rows.count
+    }
+
+    private func resetHeightCache() {
+        cachedRowHeights = Array(repeating: nil, count: rows.count)
+        heightCacheContext = currentHeightCacheContext()
+    }
+
+    /// After a disclosure change: forgets `affected` heights, or all of them when `onlyAffected` cannot be trusted.
+    private func invalidateHeights(_ affected: IndexSet, onlyAffected: Bool) -> IndexSet {
+        guard onlyAffected else {
+            resetHeightCache()
+            return IndexSet(integersIn: 0 ..< rows.count)
+        }
+        for index in affected {
+            cachedRowHeights[index] = nil
+        }
+        heightCacheContext = currentHeightCacheContext()
+        return affected
     }
 
     private struct HeightCacheUpdatePlan {
@@ -306,12 +335,8 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
         let modifiedPrefixIndexes: IndexSet
     }
 
-    private func rebuildRowIndexesAndCarryHeightCache(nextRows: [ConversationRowItem], currentWidthKey: Int) -> HeightCacheUpdatePlan {
-        let currentScrollerStyle = Self.effectiveScrollerStyle
-        let canCarry = isHeightCacheValid(
-            forWidthKey: currentWidthKey,
-            disclosureRevision: disclosureStore.revision
-        )
+    private func rebuildRowIndexesAndCarryHeightCache(nextRows: [ConversationRowItem]) -> HeightCacheUpdatePlan {
+        let canCarry = isHeightCacheValid()
 
         var previousById: [String: (item: ConversationRowItem, height: CGFloat)] = [:]
         if canCarry {
@@ -376,12 +401,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
         }
 
         cachedRowHeights = nextHeights
-        heightCacheWidthKey = currentWidthKey
-        heightCacheDisclosureRev = disclosureStore.revision
-        heightCacheScheme = scheme
-        heightCacheWorkspace = workspace
-        heightCacheScopeKey = sessionScopeKey
-        heightCacheScrollerStyle = currentScrollerStyle
+        heightCacheContext = currentHeightCacheContext()
         userAnchorRowIndices = nextUserIndices
         hasAnyUserImageAttachments = anyImages
         return HeightCacheUpdatePlan(
@@ -439,11 +459,9 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
         preferAutoFollowBottom: Bool = false,
         forceScrollToBottom: Bool = false
     ) {
-        let totalW = max(320, scrollView?.bounds.width ?? tableView?.bounds.width ?? 0)
-        let widthKey = totalW > 0 ? Int((contentColumnWidth(for: totalW) * 2).rounded()) : 0
         let oldCount = rows.count
         let scopeReset = forceScrollToBottom || sessionScopeKey != cellCacheScopeKey
-        let updatePlan = rebuildRowIndexesAndCarryHeightCache(nextRows: nextRows, currentWidthKey: widthKey)
+        let updatePlan = rebuildRowIndexesAndCarryHeightCache(nextRows: nextRows)
         let changedHeightIndexes = updatePlan.changedHeightIndexes
 
         guard let tableView, let clipView = scrollView?.contentView else {
@@ -471,7 +489,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             && tableView.numberOfRows == oldCount
 
         isRestoringScroll = true
-        NSAnimationContext.runAnimationGroup { context in
+        preservingDisclosureFocus { NSAnimationContext.runAnimationGroup { context in
             context.duration = 0
             context.allowsImplicitAnimation = false
             self.rows = nextRows
@@ -527,7 +545,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
                 }
             }
             self.lastClipOriginY = clipView.bounds.origin.y
-        }
+        } }
         isRestoringScroll = false
         refreshViewportAttachmentsAndTimeline()
     }
@@ -550,6 +568,25 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
         }
         isRestoringScroll = false
         refreshViewportAttachmentsAndTimeline()
+    }
+
+    /// Rebuilding a row destroys the header that has keyboard focus; hand focus to its replacement.
+    private func preservingDisclosureFocus(_ update: () -> Void) {
+        guard let tableView, let window = tableView.window,
+              let focused = window.firstResponder as? ReaderActionRowView,
+              let key = focused.disclosureKey, focused.isDescendant(of: tableView)
+        else { return update() }
+        update()
+        guard focused.window == nil || window.firstResponder !== focused else { return }
+        func header(in view: NSView) -> ReaderActionRowView? {
+            if let row = view as? ReaderActionRowView, row.disclosureKey == key { return row }
+            return view.subviews.lazy.compactMap(header).first
+        }
+        var replacement: ReaderActionRowView?
+        tableView.enumerateAvailableRowViews { rowView, _ in
+            if replacement == nil { replacement = header(in: rowView) }
+        }
+        if let replacement { window.makeFirstResponder(replacement) }
     }
 
     private static func executionGroupReferencesDisclosure(_ group: ExecutionGroup, targetKeys: Set<String>) -> Bool {
@@ -662,15 +699,10 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             affected = IndexSet(integersIn: 0 ..< rows.count)
         }
 
-        let totalW = max(320, scrollView?.bounds.width ?? tableView?.bounds.width ?? 0)
-        let widthKey = totalW > 0 ? Int((contentColumnWidth(for: totalW) * 2).rounded()) : 0
-        let canPartiallyInvalidate = isHeightCacheValid(
-            forWidthKey: widthKey,
-            disclosureRevision: disclosureStore.revision
-        )
+        let canPartiallyInvalidate = isHeightCacheValid()
 
         isRestoringScroll = true
-        NSAnimationContext.runAnimationGroup { context in
+        preservingDisclosureFocus { NSAnimationContext.runAnimationGroup { context in
             context.duration = 0
             context.allowsImplicitAnimation = false
             self.disclosureStore.setOpen(
@@ -679,23 +711,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
                 aliases: aliases,
                 isOpen: !currentlyOpen
             )
-            let reloadIndexes: IndexSet
-            if canPartiallyInvalidate {
-                for idx in affected {
-                    self.cachedRowHeights[idx] = nil
-                }
-                self.heightCacheDisclosureRev = self.disclosureStore.revision
-                reloadIndexes = affected
-            } else {
-                self.cachedRowHeights = Array<CGFloat?>(repeating: nil, count: self.rows.count)
-                self.heightCacheWidthKey = widthKey
-                self.heightCacheDisclosureRev = self.disclosureStore.revision
-                self.heightCacheScheme = self.scheme
-                self.heightCacheWorkspace = self.workspace
-                self.heightCacheScopeKey = self.sessionScopeKey
-                self.heightCacheScrollerStyle = Self.effectiveScrollerStyle
-                reloadIndexes = IndexSet(integersIn: 0 ..< self.rows.count)
-            }
+            let reloadIndexes = self.invalidateHeights(affected, onlyAffected: canPartiallyInvalidate)
             if let tableView = self.tableView {
                 if !reloadIndexes.isEmpty {
                     tableView.reloadData(forRowIndexes: reloadIndexes, columnIndexes: IndexSet(integer: 0))
@@ -715,7 +731,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
                     self.lastClipOriginY = restoredY
                 }
             }
-        }
+        } }
         isRestoringScroll = false
     }
 
@@ -749,13 +765,8 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
         guard let rowIdx = rows.firstIndex(where: { $0.matches(positionKey: positionKey) }) else {
             return false
         }
-        // Auto-open disclosure if jumping to a folded group, thinking row, or instruction/context fold (DESIGN.md:43, 140)
-        let totalW = max(320, scrollView?.bounds.width ?? tableView.bounds.width)
-        let widthKey = Int((contentColumnWidth(for: totalW) * 2).rounded())
-        let canPartiallyInvalidate = isHeightCacheValid(
-            forWidthKey: widthKey,
-            disclosureRevision: disclosureStore.revision
-        )
+        // Auto-open disclosure if jumping to a folded group, thinking row, or instruction/context fold
+        let canPartiallyInvalidate = isHeightCacheValid()
         let targetRow = rows[rowIdx]
         var didMutateDisclosure = false
         switch targetRow.kind {
@@ -857,21 +868,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             break
         }
         if didMutateDisclosure {
-            let reloadIndexes: IndexSet
-            if canPartiallyInvalidate {
-                cachedRowHeights[rowIdx] = nil
-                heightCacheDisclosureRev = disclosureStore.revision
-                reloadIndexes = IndexSet(integer: rowIdx)
-            } else {
-                cachedRowHeights = Array<CGFloat?>(repeating: nil, count: rows.count)
-                heightCacheWidthKey = widthKey
-                heightCacheDisclosureRev = disclosureStore.revision
-                heightCacheScheme = scheme
-                heightCacheWorkspace = workspace
-                heightCacheScopeKey = sessionScopeKey
-                heightCacheScrollerStyle = Self.effectiveScrollerStyle
-                reloadIndexes = IndexSet(integersIn: 0 ..< rows.count)
-            }
+            let reloadIndexes = invalidateHeights(IndexSet(integer: rowIdx), onlyAffected: canPartiallyInvalidate)
             tableView.reloadData(forRowIndexes: reloadIndexes, columnIndexes: IndexSet(integer: 0))
             tableView.noteHeightOfRows(withIndexesChanged: reloadIndexes)
             tableView.tile()
@@ -1025,8 +1022,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
 
     @objc func preferredScrollerStyleDidChange(_ notification: Notification) {
         guard !isRestoringScroll, let tableView else { return }
-        cachedRowHeights = Array<CGFloat?>(repeating: nil, count: rows.count)
-        heightCacheScrollerStyle = Self.effectiveScrollerStyle
+        resetHeightCache()
         evictOffscreenCaches()
         let anchor = captureScrollAnchor()
         isRestoringScroll = true
@@ -1144,32 +1140,12 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard row >= 0, row < rows.count else { return 44 }
-        let colWidth = contentColumnWidth(for: max(320, scrollView?.bounds.width ?? tableView.bounds.width))
-        let widthKey = Int((colWidth * 2).rounded())
-        let discRev = disclosureStore.revision
-
-        let currentScrollerStyle = Self.effectiveScrollerStyle
-        if widthKey != heightCacheWidthKey
-            || discRev != heightCacheDisclosureRev
-            || scheme != heightCacheScheme
-            || workspace != heightCacheWorkspace
-            || sessionScopeKey != heightCacheScopeKey
-            || currentScrollerStyle != heightCacheScrollerStyle
-            || cachedRowHeights.count != rows.count
-        {
-            cachedRowHeights = Array<CGFloat?>(repeating: nil, count: rows.count)
-            heightCacheWidthKey = widthKey
-            heightCacheDisclosureRev = discRev
-            heightCacheScheme = scheme
-            heightCacheWorkspace = workspace
-            heightCacheScopeKey = sessionScopeKey
-            heightCacheScrollerStyle = currentScrollerStyle
-        }
-
+        if !isHeightCacheValid() { resetHeightCache() }
         if let cached = cachedRowHeights[row] {
             return cached
         }
-        let computed = max(32, ceil(measureRowHeight(rows[row], width: colWidth)))
+        let width = contentColumnWidth(for: max(320, scrollView?.bounds.width ?? tableView.bounds.width))
+        let computed = max(32, ceil(measureRowHeight(rows[row], width: width)))
         cachedRowHeights[row] = computed
         return computed
     }

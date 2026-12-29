@@ -714,9 +714,6 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
             store.setOpen(scope: "codex:1", stateKey: "alias-cmd", isOpen: true)
             XCTAssertTrue(store.isOpen(scope: "codex:1", stateKey: "grp-1", aliases: ["alias-cmd"], initiallyOpen: false))
 
-            store.clearAll()
-            XCTAssertFalse(store.isOpen(scope: "codex:1", stateKey: "grp-1", aliases: ["alias-cmd"], initiallyOpen: false))
-
             let emptyOutHeight = ConversationTableCoordinator.measureMonospaceBoxHeight(text: "暂无输出", width: 500)
             XCTAssertGreaterThanOrEqual(emptyOutHeight, 48)
         }
