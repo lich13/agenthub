@@ -212,7 +212,7 @@ fn idle_question_cache_rebuild_preserves_answers() {
     )
     .unwrap();
     let before = rollout_async_questions(&path).unwrap();
-    evict_idle_question_cache(std::time::Duration::ZERO);
+    crate::codex::evict_idle_detail_cache(std::time::Duration::ZERO);
     let after = rollout_async_questions(&path).unwrap();
     assert_eq!(before.len(), after.len());
     assert_eq!(before[0].content_hash, after[0].content_hash);

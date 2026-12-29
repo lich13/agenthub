@@ -6,7 +6,7 @@ pub use activity::*;
 use message_builder::{compact_chat_history, MessageBlockBuilder, PendingToolCall};
 pub use pagination::*;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -893,7 +893,6 @@ fn update_turn_state(value: &Value, scan: &mut RolloutScan) {
     let turn_id = event_turn_id(value);
     if matches!(event_type, "task_started" | "turn_started" | "turn/started") {
         scan.active_turn_id = turn_id.clone();
-        scan.running = true;
     }
     if is_turn_terminal_event(event_type) && (turn_id.is_none() || scan.active_turn_id == turn_id) {
         scan.active_turn_id = None;

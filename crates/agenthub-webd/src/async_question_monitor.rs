@@ -217,6 +217,8 @@ pub(crate) async fn run_with_threads_and_fresh_loader(
                 match codex::rollout_pending_async_questions_since(&path, since) {
                     Ok(pending) if !pending.is_empty() => found.push((idx, pending)),
                     Ok(_) => {}
+                    // Waiting never repairs a malformed record, so its markers must not outlive it.
+                    Err(err) if err.is::<codex::CorruptRollout>() => {}
                     Err(err) => {
                         let is_not_found = err
                             .downcast_ref::<std::io::Error>()

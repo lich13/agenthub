@@ -64,21 +64,37 @@ pub(super) struct ScanState {
     active_tasks: Vec<Option<String>>,
     pending_tool_turns: HashMap<String, Option<String>>,
     turn_context: Option<String>,
+    /// The latest lifecycle record ended a turn.
+    terminal: bool,
+    /// A finished record did not parse. Unlike an unfinished tail, waiting cannot repair it.
+    corrupt: bool,
 }
 impl ScanState {
-    pub(super) fn push(&mut self, mut value: Value) {
+    fn push_line(&mut self, line: &[u8], line_number: usize) {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        match serde_json::from_slice(line) {
+            Ok(value) => self.push(value, line_number),
+            Err(_) => self.corrupt = true,
+        }
+    }
+
+    fn push(&mut self, mut value: Value, line_number: usize) {
         let Self {
-            mut scan,
-            mut pending_action,
-            mut async_questions,
-            mut current_plan_marker,
-            mut last_task_status,
-            mut active_tasks,
-            mut pending_tool_turns,
-            mut turn_context,
-        } = std::mem::take(self);
-        normalize_canonical_turn(&mut value, &mut turn_context);
-        async_questions.push(&value, 0);
+            scan,
+            pending_action,
+            async_questions,
+            current_plan_marker,
+            last_task_status,
+            active_tasks,
+            pending_tool_turns,
+            turn_context,
+            terminal,
+            corrupt: _,
+        } = self;
+        normalize_canonical_turn(&mut value, turn_context);
+        async_questions.push(&value, line_number);
         let metadata = value
             .get("session_meta")
             .and_then(|v| v.get("payload"))
@@ -97,13 +113,13 @@ impl ScanState {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .or(scan.cwd);
+                .or_else(|| scan.cwd.take());
             scan.model = payload
                 .get("model")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .or(scan.model);
+                .or_else(|| scan.model.take());
             if scan.title.is_none() {
                 scan.title = rollout_metadata_title(payload);
             }
@@ -130,13 +146,18 @@ impl ScanState {
         if !event_type.is_empty() {
             scan.last_event_kind = Some(event_type.to_string());
         }
-        update_turn_state(&value, &mut scan);
+        update_turn_state(&value, scan);
+        let started = matches!(event_type, "task_started" | "turn_started" | "turn/started");
+        if started {
+            *terminal = false;
+        } else if event_type == "task_complete" || is_turn_terminal_event(event_type) {
+            *terminal = true;
+        }
         if is_turn_terminal_event(event_type) {
             let completed_turn_id = event_turn_id(&value);
             if let Some(turn_id) = &completed_turn_id {
-                if retire_active_turn_boundary(&mut active_tasks, &mut pending_tool_turns, turn_id)
-                {
-                    scan.active_turn_id = latest_active_task_turn(&active_tasks);
+                if retire_active_turn_boundary(active_tasks, pending_tool_turns, turn_id) {
+                    scan.active_turn_id = latest_active_task_turn(active_tasks);
                 }
             } else {
                 active_tasks.clear();
@@ -147,7 +168,7 @@ impl ScanState {
                 scan.recoverable = false;
             }
         }
-        if matches!(event_type, "task_started" | "turn_started" | "turn/started") {
+        if started {
             if event_type == "task_started" {
                 scan.recoverable = false;
             }
@@ -162,7 +183,6 @@ impl ScanState {
             } else if event_type == "task_started" {
                 active_tasks.push(None);
             }
-            scan.running = true;
         }
         if event_type == "item_completed"
             && value
@@ -171,23 +191,20 @@ impl ScanState {
                 .and_then(Value::as_str)
                 == Some("Plan")
         {
-            current_plan_marker = Some((event_turn_id(&value), event_item_id(&value)));
+            *current_plan_marker = Some((event_turn_id(&value), event_item_id(&value)));
         }
         if event_type == "task_complete" {
             let completed_turn_id = event_turn_id(&value);
             if let Some(turn_id) = completed_turn_id.as_deref() {
-                if retire_active_turn_boundary(&mut active_tasks, &mut pending_tool_turns, turn_id)
-                {
-                    scan.active_turn_id = latest_active_task_turn(&active_tasks);
+                if retire_active_turn_boundary(active_tasks, pending_tool_turns, turn_id) {
+                    scan.active_turn_id = latest_active_task_turn(active_tasks);
                 }
-            } else {
-                if let Some(index) = active_tasks.iter().rposition(Option::is_none) {
-                    active_tasks.remove(index);
-                    scan.active_turn_id = latest_active_task_turn(&active_tasks);
-                }
+            } else if let Some(index) = active_tasks.iter().rposition(Option::is_none) {
+                active_tasks.remove(index);
+                scan.active_turn_id = latest_active_task_turn(active_tasks);
             }
             let payload = value.get("payload").unwrap_or(&value);
-            last_task_status = value
+            *last_task_status = value
                 .get("status")
                 .and_then(Value::as_str)
                 .or_else(|| payload.get("status").and_then(Value::as_str))
@@ -209,13 +226,12 @@ impl ScanState {
                 && last_agent_message.is_some()
                 && scan.active_turn_id.is_none()
             {
-                clear_anonymous_pending_tools(&mut pending_tool_turns);
+                clear_anonymous_pending_tools(pending_tool_turns);
             }
             if last_agent_null {
-                if let Some((turn_id, item_id)) =
-                    plan_marker_for_event(&current_plan_marker, &value)
+                if let Some((turn_id, item_id)) = plan_marker_for_event(current_plan_marker, &value)
                 {
-                    pending_action = Some(PendingAction::Plan { turn_id, item_id });
+                    *pending_action = Some(PendingAction::Plan { turn_id, item_id });
                 }
             }
             if last_agent_message.is_some() {
@@ -227,14 +243,14 @@ impl ScanState {
             {
                 scan.recoverable = true;
             }
-            current_plan_marker = None;
+            *current_plan_marker = None;
         }
         if is_request_user_input(&value)
             && !super::super::user_input::question_tool(&value)
                 .is_some_and(super::super::is_async_question_tool)
         {
             if let Some(elicitation) = parse_pending_elicitation(&value) {
-                pending_action = Some(PendingAction::Elicitation {
+                *pending_action = Some(PendingAction::Elicitation {
                     turn_id: elicitation.turn_id.clone(),
                     item_id: elicitation.item_id.clone(),
                     call_id: event_call_id(&value),
@@ -242,13 +258,9 @@ impl ScanState {
                 });
             }
         }
-        let _ = update_pending_tool_calls(
-            &value,
-            &mut pending_tool_turns,
-            scan.active_turn_id.as_deref(),
-        );
+        update_pending_tool_calls(&value, pending_tool_turns, scan.active_turn_id.as_deref());
         if clears_pending_action(&value, pending_action.as_ref()) {
-            pending_action = None;
+            *pending_action = None;
         }
         if let Some(message) = parse_message_event(&value) {
             scan.message_count += 1;
@@ -259,9 +271,9 @@ impl ScanState {
             }
             if !text.is_empty() {
                 if text.contains("<proposed_plan>") {
-                    let (turn_id, item_id) = plan_marker_for_event(&current_plan_marker, &value)
+                    let (turn_id, item_id) = plan_marker_for_event(current_plan_marker, &value)
                         .unwrap_or_else(|| (event_turn_id(&value), event_item_id(&value)));
-                    pending_action = Some(PendingAction::Plan { turn_id, item_id });
+                    *pending_action = Some(PendingAction::Plan { turn_id, item_id });
                     scan.latest_message = Some(
                         extract_proposed_plan_text(&text)
                             .map(|plan| trim_text(&plan, 500))
@@ -273,44 +285,29 @@ impl ScanState {
                 }
             }
         }
-
-        *self = Self {
-            scan,
-            pending_action,
-            async_questions,
-            current_plan_marker,
-            last_task_status,
-            active_tasks,
-            pending_tool_turns,
-            turn_context,
-        };
     }
-    pub(super) fn summary(&self) -> RolloutScan {
+
+    fn summary(&self) -> RolloutScan {
         let mut scan = self.scan.clone();
-        let pending_action = self.pending_action.clone();
-        let async_questions = &self.async_questions;
-        let pending_tool_turns = &self.pending_tool_turns;
-        let active_tasks = &self.active_tasks;
-        let last_task_status = &self.last_task_status;
-        if let Some(pending) = pending_action {
+        if let Some(pending) = &self.pending_action {
             scan.reply_needed = true;
             scan.recoverable = false;
             if let PendingAction::Elicitation { elicitation, .. } = pending {
-                scan.pending_elicitation = Some(elicitation);
+                scan.pending_elicitation = Some(elicitation.clone());
             }
         }
-        if let Some(call) = async_questions.pending().next() {
+        if let Some(call) = self.async_questions.pending().next() {
             scan.reply_needed = true;
             scan.pending_elicitation = call.pending();
         }
         if scan.active_turn_id.is_none() {
-            scan.active_turn_id = pending_tool_turns.values().find_map(Clone::clone);
+            scan.active_turn_id = self.pending_tool_turns.values().find_map(Clone::clone);
         }
         scan.running = scan.active_turn_id.is_some()
-            || !active_tasks.is_empty()
-            || !pending_tool_turns.is_empty()
+            || !self.active_tasks.is_empty()
+            || !self.pending_tool_turns.is_empty()
             || matches!(
-                last_task_status.as_deref(),
+                self.last_task_status.as_deref(),
                 Some("running" | "in_progress" | "inProgress")
             );
         scan
@@ -324,26 +321,57 @@ pub(crate) fn evict_idle_scan_cache(max_idle: std::time::Duration) {
     SCAN_CACHE.evict_idle(max_idle);
 }
 
-pub(crate) fn scan_rollout(path: &Path, max_messages: usize) -> Result<RolloutScan> {
-    scan_rollout_with_cache(&SCAN_CACHE, path, max_messages)
+/// The rollout holds a finished record that is not JSON, so nothing that needs every
+/// record can be confirmed from it.
+#[derive(Debug)]
+pub struct CorruptRollout;
+
+impl std::fmt::Display for CorruptRollout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("线程记录损坏或尚未写入完整")
+    }
 }
 
-fn scan_rollout_with_cache(
+impl std::error::Error for CorruptRollout {}
+
+pub(crate) fn scan_rollout(path: &Path) -> Result<RolloutScan> {
+    with_scan(&SCAN_CACHE, path, |state, _| state.summary())
+}
+
+/// Projects a scan in which every record counts: a missing one may hold the answer.
+fn with_complete_scan<R>(path: &Path, project: impl FnOnce(&ScanState) -> R) -> Result<R> {
+    // The outcome leaves as a value because a failing reader discards its snapshot,
+    // and an unchanged file must not be parsed again on every poll.
+    with_scan(&SCAN_CACHE, path, |state, partial| {
+        if state.corrupt {
+            return Err(CorruptRollout.into());
+        }
+        ensure!(!partial, "线程记录尚未写入完整");
+        Ok(project(state))
+    })?
+}
+
+pub(in crate::codex) fn read_async_questions<R>(
+    path: &Path,
+    project: impl FnOnce(&super::super::user_input::AsyncQuestionTracker) -> R,
+) -> Result<R> {
+    with_complete_scan(path, |state| project(&state.async_questions))
+}
+
+fn with_scan<R>(
     cache: &crate::jsonl_cache::JsonlCache<ScanState>,
     path: &Path,
-    _max_messages: usize,
-) -> Result<RolloutScan> {
+    project: impl FnOnce(&ScanState, bool) -> R,
+) -> Result<R> {
     crate::codex::rollout_file::read_cached(
         cache,
         path,
         true,
-        |state, line, _, _| {
-            if let Ok(value) = serde_json::from_slice::<Value>(line) {
-                state.push(value);
-            }
+        |state, line, line_number, _| {
+            state.push_line(line, line_number);
             Ok(())
         },
-        |state, _| Ok(state.summary()),
+        |state, info| Ok(project(state, info.partial)),
         |state| {
             let opt_cap = |s: &Option<String>| s.as_ref().map_or(0, String::capacity) as u64;
             let pending_action_bytes = match &state.pending_action {
@@ -1026,38 +1054,15 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool
 
 /// Archive/restore retain explicit native terminal evidence.
 pub(crate) fn rollout_has_confirmed_inactive_state(path: &Path) -> Result<bool> {
-    let scan = scan_rollout(path, 1)?;
+    let scan = scan_rollout(path)?;
     if scan.running || scan.active_turn_id.is_some() || scan.reply_needed {
         return Ok(false);
     }
-    let mut reader = std::io::BufReader::new(crate::codex::rollout_file::open_reader(path)?);
-    let mut line = String::new();
-    let mut terminal = false;
-    let mut turn_context = None;
-    loop {
-        line.clear();
-        if std::io::BufRead::read_line(&mut reader, &mut line)? == 0 {
-            break;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let mut value: Value = serde_json::from_str(&line).context("线程记录损坏或尚未写入完整")?;
-        normalize_canonical_turn(&mut value, &mut turn_context);
-        let kind = rollout_event_type(&value);
-        if is_turn_terminal_event(kind) || kind == "task_complete" {
-            terminal = true;
-        }
-        if matches!(kind, "task_started" | "turn_started" | "turn/started") {
-            terminal = false;
-        }
-    }
-    Ok(terminal)
+    with_complete_scan(path, |state| state.terminal)
 }
 
 pub(crate) fn rollout_has_running_signal(path: &Path) -> Result<bool> {
-    let scan = scan_rollout(path, 80)?;
-    Ok(scan.running)
+    Ok(scan_rollout(path)?.running)
 }
 
 #[cfg(test)]
@@ -1113,7 +1118,7 @@ mod streaming_tests {
         )
         .unwrap();
         for path in [&plain, &compressed] {
-            assert!(scan_rollout(path, 80).unwrap().running);
+            assert!(scan_rollout(path).unwrap().running);
             assert!(SCAN_CACHE.cached_weight(path) > 0);
         }
         crate::codex::evict_idle_detail_cache(std::time::Duration::ZERO);
@@ -1121,6 +1126,36 @@ mod streaming_tests {
             assert_eq!(SCAN_CACHE.cached_weight(path), 0);
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_malformed_record_keeps_failing_from_the_cached_scan() {
+        let path = std::env::temp_dir().join(format!(
+            "agenthub-scan-malformed-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"session_meta\",\"payload\":{\"id\":\"t1\"}}\n",
+                "{\"type\":\"event_msg\",\n",
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"turn-1\"}}\n"
+            ),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(crate::codex::rollout_async_questions(&path).is_err());
+            assert!(
+                SCAN_CACHE.cached_weight(&path) > 0,
+                "an unchanged malformed rollout must not be read again on every poll"
+            );
+        }
+        assert!(rollout_has_confirmed_inactive_state(&path).is_err());
+        assert_eq!(
+            scan_rollout(&path).unwrap().session_id.as_deref(),
+            Some("t1")
+        );
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1258,7 +1293,7 @@ mod streaming_tests {
         make_question_rollout(&second, "b", 12);
         make_question_rollout(&oversize, "huge", 40);
 
-        let first_scan = scan_rollout_with_cache(&cache, &first, 80).unwrap();
+        let first_scan = with_scan(&cache, &first, |state, _| state.summary()).unwrap();
         assert!(first_scan.reply_needed);
         let first_weight = cache.cached_weight(&first);
         assert!(
@@ -1266,7 +1301,7 @@ mod streaming_tests {
             "nested AsyncQuestionTracker heap must be counted in SCAN_CACHE weight, got {first_weight}"
         );
 
-        let second_scan = scan_rollout_with_cache(&cache, &second, 80).unwrap();
+        let second_scan = with_scan(&cache, &second, |state, _| state.summary()).unwrap();
         assert!(second_scan.reply_needed);
         assert_eq!(
             cache.cached_weight(&first),
@@ -1275,7 +1310,7 @@ mod streaming_tests {
         );
         assert!(cache.cached_weight(&second) > 16 * 1024);
 
-        let huge_scan = scan_rollout_with_cache(&cache, &oversize, 80).unwrap();
+        let huge_scan = with_scan(&cache, &oversize, |state, _| state.summary()).unwrap();
         assert!(huge_scan.reply_needed);
         assert_eq!(
             cache.cached_weight(&oversize),

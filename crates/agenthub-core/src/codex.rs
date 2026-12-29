@@ -43,7 +43,7 @@ pub use rollout_events::{
     is_macos_network_volume_path, rollout_completion_last_agent_message,
     rollout_completion_last_agent_message_selection, rollout_hook_stop_message_selection,
     rollout_pending_feedback, rollout_request_user_input_state, thread_detail_page_from_summary,
-    AssistantFeedback, RolloutMessageSelection, RolloutRequestUserInputState,
+    AssistantFeedback, CorruptRollout, RolloutMessageSelection, RolloutRequestUserInputState,
 };
 #[cfg(test)]
 use rollout_events::{
@@ -66,7 +66,6 @@ pub(crate) fn evict_idle_detail_cache(max_idle: std::time::Duration) {
     rollout_events::evict_idle_detail_cache(max_idle);
     rollout_events::evict_idle_scan_cache(max_idle);
     session_index::evict_idle_index_cache(max_idle);
-    user_input::evict_idle_question_cache(max_idle);
     subagents::evict_idle(max_idle);
 }
 
@@ -401,7 +400,7 @@ fn enrich_thread_from_rollout_inner(
     let Some(path) = &row.rollout_path else {
         return Ok((false, false));
     };
-    let scan = scan_rollout(path, 80)?;
+    let scan = scan_rollout(path)?;
     let storage_valid = !scan.identity_conflict && scan.session_id.as_deref() == Some(&row.id);
     if compute_storage_immediately {
         if let Some(paths) = paths {

@@ -355,6 +355,36 @@ async fn save_enable_then_immediate_question_survives_first_poll_and_stale_sourc
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn a_malformed_transcript_releases_markers_while_an_unfinished_tail_keeps_them() {
+    let fixture = Fixture::new(StatusCode::OK).await;
+    fixture.question("call-a");
+    run(&fixture.config, &fixture.db).await.unwrap();
+    let markers = || {
+        fixture
+            .db
+            .get_setting("probe_active_unresolved_markers:async_question")
+            .unwrap()
+            .unwrap()
+    };
+    let key = delivery_key(&fixture.event("call-a")).unwrap();
+    let append = |bytes: &[u8]| {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(fixture.path())
+            .unwrap()
+            .write_all(bytes)
+            .unwrap()
+    };
+    append(b"{\"type\":");
+    run(&fixture.config, &fixture.db).await.unwrap();
+    assert!(markers().contains(&key));
+    append(b"\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"turn-a\"}}\n");
+    run(&fixture.config, &fixture.db).await.unwrap();
+    assert_eq!(markers(), "[]");
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn parent_dir_permission_denial_preserves_markers_and_unreadable_bark_row_does_not_block_monitor(

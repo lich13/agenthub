@@ -1313,7 +1313,7 @@ fn rollout_latest_assistant_message_reads_last_visible_assistant_message() {
     .unwrap();
 
     assert_eq!(
-        scan_rollout(&path, 1).unwrap().latest_message.as_deref(),
+        scan_rollout(&path).unwrap().latest_message.as_deref(),
         Some("final answer")
     );
     let _ = fs::remove_file(path);
@@ -3111,7 +3111,7 @@ fn scan_rollout_external_example_task_fixture_when_provided() {
     let Ok(path) = env::var("XIANBAO_ROLLOUT_FIXTURE") else {
         return;
     };
-    let scan = scan_rollout(Path::new(&path), 80).unwrap();
+    let scan = scan_rollout(Path::new(&path)).unwrap();
 
     assert!(
         scan.running,
@@ -3128,7 +3128,7 @@ fn scan_rollout_external_ld_fixture_when_provided() {
     let Ok(path) = env::var("LD_ROLLOUT_FIXTURE") else {
         return;
     };
-    let scan = scan_rollout(Path::new(&path), 80).unwrap();
+    let scan = scan_rollout(Path::new(&path)).unwrap();
 
     assert!(
         !scan.running,
@@ -3443,7 +3443,7 @@ fn scan_fixture(events: &[serde_json::Value]) -> super::RolloutScan {
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(&path, text).unwrap();
-    let scan = scan_rollout(&path, 80).unwrap();
+    let scan = scan_rollout(&path).unwrap();
     let _ = fs::remove_file(path);
     scan
 }
