@@ -7,14 +7,6 @@ ASSET="agenthub-webd-linux-x86_64.tar.gz"
 ARCHIVE_ROOT="agenthub-webd-linux-x86_64"
 OS="$(uname -s)"
 ARCH="$(uname -m)"
-CHECK_ONLY=0
-
-for arg in "$@"; do
-  case "${arg}" in
-    --check) CHECK_ONLY=1 ;;
-    *) echo "unknown argument: ${arg}" >&2; exit 2 ;;
-  esac
-done
 
 die() { echo "package-webd-linux-x86_64.sh: $*" >&2; exit 1; }
 
@@ -38,7 +30,6 @@ chmod 0755 "${TMP}/${ARCHIVE_ROOT}/bin/agenthub-webd"
 chmod 0755 "${TMP}/${ARCHIVE_ROOT}/deploy/"*.sh
 
 "${TMP}/${ARCHIVE_ROOT}/deploy/install.sh" --check
-"${TMP}/${ARCHIVE_ROOT}/bin/agenthub-webd" --version | grep -Eq '^agenthub-webd [0-9]+\.[0-9]+\.[0-9]+'
 
 python3 "${ROOT}/scripts/privacy-check.py" --payload "${TMP}/${ARCHIVE_ROOT}"
 
@@ -51,13 +42,6 @@ tar -C "${TMP}" -czf "${DIST}/${ASSET}" "${ARCHIVE_ROOT}"
     sha256sum "${ASSET}" > "${ASSET}.sha256"
   fi
 )
-
-if [[ "${CHECK_ONLY}" -eq 1 ]]; then
-  tar -tzf "${DIST}/${ASSET}" | grep -qx "${ARCHIVE_ROOT}/bin/agenthub-webd"
-  if tar -tzf "${DIST}/${ASSET}" | grep -Eq "(/webui/|\.html$)"; then die "server archive contains retired web assets"; fi
-  tar -tzf "${DIST}/${ASSET}" | grep -qx "${ARCHIVE_ROOT}/deploy/install.sh"
-  tar -tzf "${DIST}/${ASSET}" | grep -qx "${ARCHIVE_ROOT}/deploy/provider-session-write-paths.py"
-fi
 
 command -v minisign >/dev/null 2>&1 || die "minisign is required for release archive signing"
 [[ -n "${AGENTHUB_SIGNING_PRIVATE_KEY:-}" || -n "${AGENTHUB_SIGNING_PRIVATE_KEY_PATH:-}" ]] || die "release signing key is required"

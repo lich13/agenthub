@@ -174,8 +174,6 @@ export function check({ update = false } = {}) {
   assertCatalog(fixture, registry, actual);
   if (update) {
     fixture.swift = actual;
-    delete fixture.typescript;
-    delete fixture.typescriptFiles;
     writeFileSync(fixturePath, JSON.stringify(fixture, null, 2) + "\n");
   }
   assert.deepEqual(actual, fixture.swift, "actual Swift DTO, optionality, enum, or RPC call shape drift; follow Shared changes");

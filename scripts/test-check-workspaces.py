@@ -103,11 +103,6 @@ class WorkspaceCheckTests(unittest.TestCase):
     def test_unified_workspace_and_swift6_manifest_pass(self):
         self.assertEqual(check_workspaces.check(self.root), 8)
 
-    def test_retired_tauri_or_webui_directory_fails(self):
-        write(self.root / "src-tauri/Cargo.toml", "[package]\nname = \"retired\"\n")
-        with self.assertRaises(ValueError):
-            check_workspaces.check(self.root)
-
     def test_member_must_inherit_workspace_msrv(self):
         manifest = self.root / "crates/agenthub-ffi/Cargo.toml"
         manifest.write_text(

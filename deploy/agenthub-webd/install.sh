@@ -77,7 +77,7 @@ check_layout() {
   [[ -f "${root}/deploy/systemd.service" ]] || die "archive missing deploy/systemd.service"
   [[ -f "${root}/deploy/systemd@.service" ]] || die "archive missing deploy/systemd@.service"
   [[ -f "${root}/deploy/provider-session-write-paths.py" ]] || die "archive missing deploy/provider-session-write-paths.py"
-  "${root}/bin/${BIN_NAME}" --version | grep -Eq '^agenthub-webd [0-9]+\.[0-9]+\.[0-9]+'
+  [[ "$("${root}/bin/${BIN_NAME}" --version)" =~ ^agenthub-webd\ [0-9]+\.[0-9]+\.[0-9]+ ]] || die "archive binary reports no version"
   echo "agenthub-webd archive layout ok"
 }
 
