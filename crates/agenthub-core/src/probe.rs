@@ -1824,18 +1824,20 @@ mod tests {
         assert!(!recoverable.bark_body.contains("线程标题："));
     }
 
+    fn build_event(input: ProbeEventInput) -> ProbeBuiltEvent {
+        ProbeRuntime::build_event_for(
+            &Config::current_defaults().unwrap(),
+            PlatformPaths::linux_server().kind,
+            input,
+        )
+    }
+
     #[test]
     fn build_event_formats_completion_bark_message_from_structural_event() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let completion = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::notify_completion(Some("thread-a"), Some("turn-a")),
-        );
+        let completion = build_event(ProbeEventInput::notify_completion(
+            Some("thread-a"),
+            Some("turn-a"),
+        ));
 
         assert_eq!(completion.kind, "completion");
         assert_eq!(completion.event_type, "completion");
@@ -1851,14 +1853,7 @@ mod tests {
 
     #[test]
     fn build_event_bark_text_matches_codex_sentinel_lite_formats() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let completion = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
+        let completion = build_event(
             ProbeEventInput::notify_completion_with_context(
                 Some("thread-complete"),
                 Some("turn-complete"),
@@ -1872,9 +1867,7 @@ mod tests {
         assert_eq!(completion.bark_title, "线程正常完成：完成线程");
         assert_eq!(completion.bark_body, "最终反馈。");
 
-        let reply = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
+        let reply = build_event(
             ProbeEventInput::hook_stop_with_context(
                 Some("thread-reply"),
                 Some("turn-reply"),
@@ -1891,9 +1884,7 @@ mod tests {
         assert!(!reply.bark_body.contains("<proposed_plan>"));
         assert!(!reply.bark_body.contains("</proposed_plan>"));
 
-        let recoverable = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
+        let recoverable = build_event(
             ProbeEventInput::hook_stop_with_context(
                 Some("thread-error"),
                 Some("turn-error"),
@@ -1913,47 +1904,30 @@ mod tests {
 
     #[test]
     fn event_dedupe_key_changes_when_body_hash_changes() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let first = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-dedupe"),
-                Some("turn-dedupe"),
-                Some("thread-dedupe"),
-                None,
-                Some("第一版完成反馈"),
-                "hook-stop",
-            ),
-        );
-        let second = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-dedupe"),
-                Some("turn-dedupe"),
-                Some("thread-dedupe"),
-                None,
-                Some("第二版完成反馈"),
-                "hook-stop",
-            ),
-        );
-        let duplicate = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-dedupe"),
-                Some("turn-dedupe"),
-                Some("thread-dedupe"),
-                None,
-                Some("第一版完成反馈"),
-                "hook-stop",
-            ),
-        );
+        let first = build_event(ProbeEventInput::hook_stop_with_context(
+            Some("thread-dedupe"),
+            Some("turn-dedupe"),
+            Some("thread-dedupe"),
+            None,
+            Some("第一版完成反馈"),
+            "hook-stop",
+        ));
+        let second = build_event(ProbeEventInput::hook_stop_with_context(
+            Some("thread-dedupe"),
+            Some("turn-dedupe"),
+            Some("thread-dedupe"),
+            None,
+            Some("第二版完成反馈"),
+            "hook-stop",
+        ));
+        let duplicate = build_event(ProbeEventInput::hook_stop_with_context(
+            Some("thread-dedupe"),
+            Some("turn-dedupe"),
+            Some("thread-dedupe"),
+            None,
+            Some("第一版完成反馈"),
+            "hook-stop",
+        ));
 
         assert_ne!(first.payload["body_sha256"], second.payload["body_sha256"]);
         assert_ne!(first.dedupe_key, second.dedupe_key);
@@ -1969,23 +1943,14 @@ mod tests {
 
     #[test]
     fn hook_stop_with_final_feedback_is_classified_as_completion() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-real"),
-                Some("turn-real"),
-                Some("thread-real"),
-                Some("/tmp/rollout-real.jsonl"),
-                Some("ok"),
-                "hook-stop",
-            ),
-        );
+        let event = build_event(ProbeEventInput::hook_stop_with_context(
+            Some("thread-real"),
+            Some("turn-real"),
+            Some("thread-real"),
+            Some("/tmp/rollout-real.jsonl"),
+            Some("ok"),
+            "hook-stop",
+        ));
 
         assert_eq!(event.kind, "completion");
         assert_eq!(event.event_type, "completion");
@@ -1995,6 +1960,7 @@ mod tests {
             event.payload["last_assistant_message"]["classification"],
             "completion"
         );
+        assert_eq!(event.payload["raw_kind"], "hook-stop");
         assert_eq!(event.payload["body_summary"], "ok");
         assert_eq!(event.bark_title, "线程正常完成：未命名线程");
         assert!(!event.bark_body.contains("最后反馈："));
@@ -2007,14 +1973,8 @@ mod tests {
 
     #[test]
     fn hook_stop_reply_that_only_mentions_a_question_is_a_completion() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
         let build = |body: &str, source: Option<&str>| {
-            ProbeRuntime::build_event_for(
-                &runtime.config,
-                runtime.paths.kind,
+            build_event(
                 ProbeEventInput::hook_stop_with_context(
                     Some("thread-mention"),
                     Some("turn-mention"),
@@ -2029,6 +1989,7 @@ mod tests {
         for body in [
             "已修复 request_user_input 的超时处理。",
             "界面现在显示“等待用户选择”和“等待用户回复”两种状态。",
+            "AgentHub Probe v0.1.68 smoke completion finished normally.",
         ] {
             let event = build(body, Some("last_assistant_message"));
             assert_eq!(event.kind, "completion", "{body}");
@@ -2040,59 +2001,24 @@ mod tests {
     }
 
     #[test]
-    fn hook_stop_with_plan_feedback_is_classified_as_reply_needed() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-plan"),
-                Some("turn-plan"),
-                Some("thread-plan"),
-                Some("/tmp/rollout-plan.jsonl"),
-                Some("<proposed_plan>\n# 修复计划\n- 等待确认\n</proposed_plan>"),
-                "hook-stop",
-            ),
-        );
-
-        assert_eq!(event.kind, "reply-needed");
-        assert_eq!(event.event_type, "reply_needed");
-        assert_eq!(
-            event.payload["last_assistant_message"]["classification"],
-            "reply_needed"
-        );
-        assert_eq!(event.bark_body, "# 修复计划\n- 等待确认");
-        assert!(!event.bark_body.contains("thread-plan"));
-    }
-
-    #[test]
     fn reply_needed_plan_bark_body_uses_extracted_plan_without_xml_tags() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-plan"),
-                Some("turn-plan"),
-                Some("thread-plan"),
-                Some("/tmp/rollout-plan.jsonl"),
-                Some("<proposed_plan>\n# 修复计划\n- 等待确认\n</proposed_plan>"),
-                "hook-stop",
-            ),
-        );
+        let event = build_event(ProbeEventInput::hook_stop_with_context(
+            Some("thread-plan"),
+            Some("turn-plan"),
+            Some("thread-plan"),
+            Some("/tmp/rollout-plan.jsonl"),
+            Some("<proposed_plan>\n# 修复计划\n- 等待确认\n</proposed_plan>"),
+            "hook-stop",
+        ));
 
         assert_eq!(event.kind, "reply-needed");
         assert_eq!(event.bark_body, "# 修复计划\n- 等待确认");
         assert!(!event.bark_body.contains("thread-plan"));
         assert!(!event.bark_body.contains("状态说明："));
+        assert_eq!(
+            event.payload["last_assistant_message"]["classification"],
+            "reply_needed"
+        );
         assert!(!event.bark_body.contains("待回复内容："));
         assert!(!event.bark_body.contains("<proposed_plan>"));
         assert!(!event.bark_body.contains("</proposed_plan>"));
@@ -2113,10 +2039,6 @@ mod tests {
 
     #[test]
     fn reply_needed_plan_event_keeps_bark_body_safe_and_persists_only_body_metadata() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
         let body = "\
 线程 ID：thread-secret\n\
 状态说明：等待用户确认。\n\
@@ -2127,9 +2049,7 @@ mod tests {
 Authorization: Bearer secret-token\n\
 </proposed_plan>";
 
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
+        let event = build_event(
             ProbeEventInput::hook_stop_with_context(
                 Some("thread-secret"),
                 Some("turn-secret"),
@@ -2162,10 +2082,6 @@ Authorization: Bearer secret-token\n\
 
     #[test]
     fn bark_body_and_summary_redact_common_api_key_lines() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
         let body = "\
 最终反馈：\n\
 部署完成。\n\
@@ -2174,18 +2090,14 @@ PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\n\
 Authorization: Bearer secret-token\n\
 末尾可见。";
 
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::notify_completion_with_context(
-                Some("thread-secret"),
-                Some("turn-secret"),
-                None,
-                None,
-                Some(body),
-                Some("task_complete.last_agent_message"),
-            ),
-        );
+        let event = build_event(ProbeEventInput::notify_completion_with_context(
+            Some("thread-secret"),
+            Some("turn-secret"),
+            None,
+            None,
+            Some(body),
+            Some("task_complete.last_agent_message"),
+        ));
 
         assert_eq!(event.bark_body, "部署完成。\n末尾可见。");
         assert_eq!(event.payload["body_summary"], "部署完成。\n末尾可见。");
@@ -2197,10 +2109,6 @@ Authorization: Bearer secret-token\n\
 
     #[test]
     fn request_user_input_bark_body_keeps_only_question_options_and_safe_text() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
         let body = "\
 等待用户选择：需要用户确认。\n\
 \n\
@@ -2217,9 +2125,7 @@ Call ID：call-question\n\
 URL: https://example.com/secret-token\n\
 Authorization: Bearer secret-token";
 
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
+        let event = build_event(
             ProbeEventInput::hook_stop_with_context(
                 Some("thread-question"),
                 Some("turn-question"),
@@ -2242,10 +2148,6 @@ Authorization: Bearer secret-token";
 
     #[test]
     fn completion_bark_body_keeps_only_final_reply_text_and_safe_metadata() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
         let body = "\
 线程 ID：thread-complete\n\
 thread_id: thread-complete\n\
@@ -2256,9 +2158,7 @@ thread_id: thread-complete\n\
 URL: https://example.com/path\n\
 Authorization: Bearer secret-token";
 
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
+        let event = build_event(
             ProbeEventInput::notify_completion_with_context(
                 Some("thread-complete"),
                 Some("turn-complete"),
@@ -2279,23 +2179,15 @@ Authorization: Bearer secret-token";
 
     #[test]
     fn bark_body_drops_memory_citation_metadata_but_keeps_literal_code() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
         let body = "完成。\n\n<oai-mem-citation>\n<rollout_ids>\nprivate-id\n</rollout_ids>\n</oai-mem-citation>\n\n```xml\n<oai-mem-citation>literal</oai-mem-citation>\n```";
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::notify_completion_with_context(
-                Some("thread-memory-citation"),
-                Some("turn-memory-citation"),
-                None,
-                None,
-                Some(body),
-                Some("task_complete.last_agent_message"),
-            ),
-        );
+        let event = build_event(ProbeEventInput::notify_completion_with_context(
+            Some("thread-memory-citation"),
+            Some("turn-memory-citation"),
+            None,
+            None,
+            Some(body),
+            Some("task_complete.last_agent_message"),
+        ));
         assert_eq!(
             event.bark_body,
             "完成。\n\n```xml\n<oai-mem-citation>literal</oai-mem-citation>\n```"
@@ -2305,10 +2197,6 @@ Authorization: Bearer secret-token";
 
     #[test]
     fn passive_old_plan_payload_keeps_only_safe_body_metadata() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
         let old_plan = "\
 等待用户回复：Plan 已完成，正在等待确认后继续。\n\
 \n\
@@ -2319,9 +2207,7 @@ Plan 摘要:\n\
 - 不应回填\n\
 Authorization: Bearer secret-token";
 
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
+        let event = build_event(
             ProbeEventInput::hook_stop_with_context(
                 Some("thread-old-plan"),
                 Some("turn-old-plan"),
@@ -2356,14 +2242,7 @@ Authorization: Bearer secret-token";
 
     #[test]
     fn passive_scan_status_events_use_six_hour_ttl_and_scan_metadata() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let passive = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
+        let passive = build_event(
             ProbeEventInput::hook_stop_with_context(
                 Some("thread-passive"),
                 Some("turn-passive"),
@@ -2381,18 +2260,14 @@ Authorization: Bearer secret-token";
         assert_eq!(passive.payload["scan_source"], "passive-scan");
         assert_eq!(passive.payload["dedupe_ttl_seconds"], 6 * 60 * 60);
 
-        let hook = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-hook"),
-                Some("turn-hook"),
-                Some("thread-hook"),
-                None,
-                Some("等待用户选择"),
-                "reply-needed",
-            ),
-        );
+        let hook = build_event(ProbeEventInput::hook_stop_with_context(
+            Some("thread-hook"),
+            Some("turn-hook"),
+            Some("thread-hook"),
+            None,
+            Some("等待用户选择"),
+            "reply-needed",
+        ));
 
         assert_eq!(hook.ttl_seconds, PROBE_EVENT_TTL_SECONDS);
         assert_eq!(hook.payload["dedupe_ttl_seconds"], PROBE_EVENT_TTL_SECONDS);
@@ -2401,17 +2276,11 @@ Authorization: Bearer secret-token";
 
     #[test]
     fn passive_scan_plan_dedupe_ignores_generated_time_but_tracks_plan_text() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
         let body_at_t1 = "等待用户回复：Plan 已完成，正在等待确认后继续。\n\nthread_id: thread-plan\ntime: ignored\nturn_id: turn-plan\n时间: 2026-06-16 21:03:40 北京时间\n状态说明: 这一轮已经写出 Plan 并等待用户确认，所以这是待回复，不是异常停止或普通完成。\n\nPlan 摘要:\n# 修复计划\n- 等待确认";
         let body_at_t2 = body_at_t1.replace("21:03:40", "21:05:42");
         let changed_plan = body_at_t1.replace("- 等待确认", "- 等待确认\n- 增加验证");
         let build = |body: &str| {
-            ProbeRuntime::build_event_for(
-                &runtime.config,
-                runtime.paths.kind,
+            build_event(
                 ProbeEventInput::hook_stop_with_context(
                     Some("thread-plan"),
                     Some("turn-plan"),
@@ -2439,23 +2308,14 @@ Authorization: Bearer secret-token";
 
     #[test]
     fn hook_stop_with_terminal_error_is_classified_as_recoverable() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-error"),
-                Some("turn-error"),
-                Some("thread-error"),
-                None,
-                Some("stream disconnected before completion: Transport error"),
-                "hook-stop",
-            ),
-        );
+        let event = build_event(ProbeEventInput::hook_stop_with_context(
+            Some("thread-error"),
+            Some("turn-error"),
+            Some("thread-error"),
+            None,
+            Some("stream disconnected before completion: Transport error"),
+            "hook-stop",
+        ));
 
         assert_eq!(event.kind, "recoverable");
         assert_eq!(event.event_type, "recoverable");
@@ -2471,79 +2331,15 @@ Authorization: Bearer secret-token";
     }
 
     #[test]
-    fn hook_stop_with_normal_final_feedback_is_classified_as_completion() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-normal"),
-                Some("turn-normal"),
-                Some("thread-normal"),
-                None,
-                Some("一切已经处理完毕。"),
-                "hook-stop",
-            ),
-        );
-
-        assert_eq!(event.kind, "completion");
-        assert_eq!(event.event_type, "completion");
-        assert_eq!(event.payload["raw_kind"], "hook-stop");
-        assert!(!event.bark_body.contains("最后反馈："));
-        assert!(event.bark_body.contains("一切已经处理完毕"));
-    }
-
-    #[test]
-    fn hook_stop_with_product_named_final_feedback_is_classified_as_completion() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-product-named"),
-                Some("turn-product-named"),
-                Some("thread-product-named"),
-                None,
-                Some("AgentHub Probe v0.1.68 smoke completion finished normally."),
-                "hook-stop",
-            ),
-        );
-
-        assert_eq!(event.kind, "completion");
-        assert_eq!(event.event_type, "completion");
-        assert_eq!(
-            event.payload["last_assistant_message"]["classification"],
-            "completion"
-        );
-    }
-
-    #[test]
     fn hook_stop_ignores_machine_control_payloads() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-control"),
-                Some("turn-control"),
-                Some("thread-control"),
-                None,
-                Some(r#"{"suggestions":[{"title":"x","prompt":"y"}]}"#),
-                "hook-stop",
-            ),
-        );
+        let event = build_event(ProbeEventInput::hook_stop_with_context(
+            Some("thread-control"),
+            Some("turn-control"),
+            Some("thread-control"),
+            None,
+            Some(r#"{"suggestions":[{"title":"x","prompt":"y"}]}"#),
+            "hook-stop",
+        ));
 
         assert_eq!(event.kind, "hook-stop");
         assert_eq!(event.event_type, "hook_stop");
@@ -2551,12 +2347,7 @@ Authorization: Bearer secret-token";
 
     #[test]
     fn hook_stop_does_not_treat_sentinel_system_message_as_completion_or_abnormal() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let event = ProbeRuntime::build_event_for(&runtime.config, runtime.paths.kind, ProbeEventInput::hook_stop_with_context(
+        let event = build_event(ProbeEventInput::hook_stop_with_context(
             Some("thread-system"),
             Some("turn-system"),
             Some("thread-system"),
@@ -2571,23 +2362,14 @@ Authorization: Bearer secret-token";
 
     #[test]
     fn hook_stop_does_not_treat_probe_system_message_as_completion_or_abnormal() {
-        let runtime = ProbeRuntime::new(
-            Config::current_defaults().unwrap(),
-            PlatformPaths::linux_server(),
-        );
-
-        let event = ProbeRuntime::build_event_for(
-            &runtime.config,
-            runtime.paths.kind,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-probe-system"),
-                Some("turn-probe-system"),
-                Some("thread-probe-system"),
-                None,
-                Some("AgentHub Probe 检测到「Rate limited」，只记录并推送异常信息，不自动恢复。"),
-                "hook-stop",
-            ),
-        );
+        let event = build_event(ProbeEventInput::hook_stop_with_context(
+            Some("thread-probe-system"),
+            Some("turn-probe-system"),
+            Some("thread-probe-system"),
+            None,
+            Some("AgentHub Probe 检测到「Rate limited」，只记录并推送异常信息，不自动恢复。"),
+            "hook-stop",
+        ));
 
         assert_eq!(event.kind, "hook-stop");
         assert_eq!(event.event_type, "hook_stop");
