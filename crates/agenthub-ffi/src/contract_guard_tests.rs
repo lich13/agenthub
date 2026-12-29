@@ -14,45 +14,29 @@ fn contract_actions() -> Vec<serde_json::Value> {
 
 #[test]
 fn ffi_dispatch_handler_matches_contract_registry() {
-    let registered_ffi_paths: BTreeSet<String> = commands::dispatch::REGISTERED_COMMAND_ENTRIES
-        .iter()
-        .map(|(_, handler)| (*handler).to_owned())
-        .collect();
-    let registered_action_ids: BTreeSet<String> = commands::dispatch::REGISTERED_COMMAND_ENTRIES
-        .iter()
-        .map(|(action_id, _)| (*action_id).to_owned())
-        .collect();
+    use agenthub_core::services::dispatch::SHARED_COMMANDS;
+    use commands::dispatch::DESKTOP_COMMANDS;
 
-    let expected_ffi_paths: BTreeSet<String> = contract_actions()
-        .into_iter()
-        .filter_map(|action| {
-            action
-                .get("ffiHandler")
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned)
-        })
-        .collect();
+    let handled = [DESKTOP_COMMANDS, SHARED_COMMANDS].concat();
+    let unique = handled.iter().copied().collect::<BTreeSet<_>>();
+    assert_eq!(
+        unique.len(),
+        handled.len(),
+        "a command must have one handler"
+    );
+    assert_eq!(unique.len(), 70);
 
-    let expected_action_ids: BTreeSet<String> = contract_actions()
-        .into_iter()
+    let actions = contract_actions();
+    let expected = actions
+        .iter()
         .filter(|action| {
-            action
-                .get("ffiHandler")
-                .and_then(serde_json::Value::as_str)
+            action["ffiHandler"]
+                .as_str()
                 .is_some_and(|value| !value.is_empty())
         })
-        .filter_map(|action| {
-            action
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-        })
-        .collect();
-
-    assert_eq!(registered_ffi_paths.len(), 70);
-    assert_eq!(registered_ffi_paths, expected_ffi_paths);
-    assert_eq!(registered_action_ids, expected_action_ids);
+        .filter_map(|action| action["id"].as_str())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(unique, expected);
 }
 
 #[test]

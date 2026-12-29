@@ -198,7 +198,7 @@ fn probe_settings_update_use_cases_group_adapter_ready_plans_in_core() {
     assert_eq!(snapshot["snapshot_status"], "cached");
 
     let use_cases = agenthub_core::services::use_cases::AgentHubUseCases::new(&linux);
-    assert!(use_cases.system().capabilities().systemd);
+    assert!(use_cases.capabilities().capabilities.systemd);
     assert!(use_cases
         .settings()
         .err()
@@ -215,9 +215,8 @@ fn probe_settings_update_use_cases_group_adapter_ready_plans_in_core() {
     db.append_job_output("job-a", "auth failed").unwrap();
     db.finish_job("job-a", "failed", Some(1), Some("401 Unauthorized"))
         .unwrap();
-    let failed = use_cases
-        .jobs()
-        .detail_from_db(&db, "job-a", Some(true))
+    let request = serde_json::from_value(serde_json::json!({"id": " job-a "})).unwrap();
+    let failed = agenthub_core::services::use_cases::job_detail(&db, &request)
         .unwrap()
         .unwrap();
     assert!(failed.failure_analysis.is_some());

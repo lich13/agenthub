@@ -4,7 +4,6 @@ use super::{
         sandboxed_test_config, write_executable_fixture, AsyncEnvGuard, TestHttpResponse,
         TestHttpRouter,
     },
-    update_service, UpdateAction,
 };
 use agenthub_core::codex::CodexPaths;
 use agenthub_core::{
@@ -180,7 +179,7 @@ async fn request_rpc_status(
     rpc_dispatch(state, command.into(), args)
         .await
         .map(|_| ())
-        .map_err(|error| error.message)
+        .map_err(|error| error.to_string())
 }
 
 #[tokio::test]
@@ -455,49 +454,6 @@ async fn panel_update_starts_fixed_panel_jobs() {
         assert_eq!(job.kind, kind, "{command}");
         assert_eq!(job.title, title, "{command}");
     }
-}
-
-#[test]
-fn linux_update_adapter_builds_process_job_specs_outside_core_service() {
-    let platform = PlatformPaths::linux_server();
-
-    let precheck = update_service::linux_update_job_spec(update_service::update_job_plan(
-        &platform,
-        UpdateAction::Check,
-    ));
-    assert_eq!(precheck.kind, "agenthub_update_check");
-    assert_eq!(
-        precheck.command,
-        "/usr/local/bin/agenthub-webd-update --precheck"
-    );
-    assert_eq!(
-        precheck.process_command().unwrap(),
-        ProcessCommand::new("/usr/local/bin/agenthub-webd-update", ["--precheck"])
-    );
-
-    let install = update_service::linux_update_job_spec(update_service::update_job_plan(
-        &platform,
-        UpdateAction::Install,
-    ));
-    assert_eq!(install.kind, "agenthub_update_install");
-    assert_eq!(
-        install.command,
-        "/usr/local/bin/agenthub-webd-update --repo lich13/agenthub --version latest"
-    );
-    assert_eq!(
-        install.process_command().unwrap(),
-        ProcessCommand::new(
-            "/usr/local/bin/agenthub-webd-update",
-            ["--repo", "lich13/agenthub", "--version", "latest"]
-        )
-    );
-
-    let prune = update_service::linux_update_job_spec(update_service::update_job_plan(
-        &platform,
-        UpdateAction::Prune,
-    ));
-    assert_eq!(prune.kind, "agenthub_update_prune");
-    assert!(prune.command.contains("release update backups"));
 }
 
 #[tokio::test]

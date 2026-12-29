@@ -1,4 +1,3 @@
-use super::{api_error, ok, ApiResponse};
 use crate::{
     linux_adapter,
     state::{AppState, CachedProbeStatus},
@@ -7,44 +6,40 @@ use agenthub_core::{
     config::Config,
     probe::{redact_probe_event_for_output, ProbeRuntime},
     services::{
-        probe::{self as probe_service},
+        dispatch::{encode, Reply},
+        probe::{self as probe_service, ProbeStatusRequest},
         settings as settings_service,
         use_cases::{AgentHubUseCases, LimitU32Request},
     },
 };
 use serde_json::{json, Value};
 
-pub(crate) use probe_service::ProbeStatusRequest as ProbeStatusQuery;
-
-pub(crate) async fn get_probe_status(state: AppState, query: ProbeStatusQuery) -> ApiResponse {
-    ok(probe_status_cached_value(state, query.refresh.unwrap_or(false)).await)
+pub(super) async fn status(state: &AppState, query: ProbeStatusRequest) -> Reply {
+    encode(&probe_status_cached_value(state.clone(), query.refresh.unwrap_or(false)).await)
 }
 
-pub(crate) async fn get_probe_settings(state: AppState) -> ApiResponse {
-    ok(probe_settings_value(&state)?)
+pub(super) async fn settings(state: &AppState) -> Reply {
+    settings_reply(state, &state.refresh_config()?)
 }
 
-pub(crate) async fn patch_probe_settings(
-    state: AppState,
+pub(super) async fn save_settings(
+    state: &AppState,
     request: settings_service::ProbeSettingsSaveRequest,
-) -> ApiResponse {
-    let config_path = state.config_path().to_path_buf();
-    if !config_path.exists() {
-        return Err(api_error(format!(
-            "config file not found: {}",
-            config_path.display()
-        )));
-    }
-    let config = state.config();
-    let plan = AgentHubUseCases::with_config(&config, state.platform())
-        .settings()
-        .and_then(|settings| settings.save_probe_settings(request))?;
-    let response_config =
-        linux_adapter::apply_probe_settings_save_plan(&state, &config_path, plan)?;
-    ok(probe_settings_value_for_config(&state, &response_config)?)
+) -> Reply {
+    let config_path = state.config_path();
+    anyhow::ensure!(
+        config_path.exists(),
+        "config file not found: {}",
+        config_path.display()
+    );
+    let plan = AgentHubUseCases::with_config(&state.config(), state.platform())
+        .settings()?
+        .save_probe_settings(request)?;
+    let config = linux_adapter::apply_probe_settings_save_plan(state, config_path, plan)?;
+    settings_reply(state, &config)
 }
 
-pub(crate) async fn get_probe_events(state: AppState, query: LimitU32Request) -> ApiResponse {
+pub(super) async fn events(state: &AppState, query: LimitU32Request) -> Reply {
     let limit = query
         .limit
         .unwrap_or(state.config().probe.recent_limit as u32)
@@ -55,20 +50,16 @@ pub(crate) async fn get_probe_events(state: AppState, query: LimitU32Request) ->
         .into_iter()
         .map(redact_probe_event_for_output)
         .collect::<Vec<_>>();
-    ok(json!({
+    encode(&json!({
         "events": events,
         "limit": limit,
     }))
 }
 
-pub(crate) async fn start_probe_action(
-    state: AppState,
-    action: probe_service::ProbeAction,
-) -> ApiResponse {
-    let config_path = state.config_path().to_path_buf();
+pub(super) async fn start_action(state: &AppState, action: probe_service::ProbeAction) -> Reply {
     let plan = probe_service::plan_probe_action(action)?;
-    let id = linux_adapter::start_probe_action_plan(&state, plan, &config_path)?;
-    ok(json!({"job_id": id}))
+    let id = linux_adapter::start_probe_action_plan(state, plan, state.config_path())?;
+    encode(&json!({"job_id": id}))
 }
 
 fn probe_runtime(state: &AppState) -> anyhow::Result<ProbeRuntime> {
@@ -177,19 +168,16 @@ pub(crate) fn spawn_probe_status_refresh(state: AppState) {
     });
 }
 
-fn probe_settings_value(state: &AppState) -> anyhow::Result<Value> {
-    probe_settings_value_for_config(state, &state.refresh_config()?)
-}
-
-fn probe_settings_value_for_config(state: &AppState, config: &Config) -> anyhow::Result<Value> {
+fn settings_reply(state: &AppState, config: &Config) -> Reply {
     let secret_state = settings_service::ProbeSecretState::from_secret_bytes(
         state
             .db
             .get_secret_setting_bytes(settings_service::PROBE_BARK_DEVICE_KEY_SETTING)?
             .as_deref(),
     );
-    let plan = AgentHubUseCases::with_config(config, state.platform())
-        .settings()?
-        .probe_settings_view(secret_state)?;
-    serde_json::to_value(plan).map_err(anyhow::Error::from)
+    encode(
+        &AgentHubUseCases::with_config(config, state.platform())
+            .settings()?
+            .probe_settings_view(secret_state)?,
+    )
 }

@@ -5967,6 +5967,61 @@
         ]
       }
     },
+    "crates/agenthub-core/src/services/dispatch.rs": {
+      "NoArgs": {
+        "fields": [],
+        "kind": "struct",
+        "serde": [
+          "serde (deny_unknown_fields)"
+        ]
+      },
+      "OptionalPageWindow": {
+        "fields": [
+          {
+            "name": "options",
+            "serde": [],
+            "type": "Option < PageWindowOptions >"
+          }
+        ],
+        "kind": "struct",
+        "serde": []
+      },
+      "OptionalWrappedRequest": {
+        "fields": [
+          {
+            "name": "request",
+            "serde": [],
+            "type": "Option < T >"
+          }
+        ],
+        "kind": "struct",
+        "serde": []
+      },
+      "SettingsPatch": {
+        "fields": [
+          {
+            "name": "settings",
+            "serde": [],
+            "type": "ProbeSettingsSaveRequest"
+          }
+        ],
+        "kind": "struct",
+        "serde": []
+      },
+      "WrappedRequest": {
+        "fields": [
+          {
+            "name": "request",
+            "serde": [],
+            "type": "T"
+          }
+        ],
+        "kind": "struct",
+        "serde": [
+          "serde (deny_unknown_fields)"
+        ]
+      }
+    },
     "crates/agenthub-core/src/services/jobs.rs": {
       "ActionResponse": {
         "fields": [
@@ -8482,130 +8537,6 @@
         "kind": "struct",
         "serde": [
           "serde (rename_all = \"camelCase\")"
-        ]
-      }
-    },
-    "crates/agenthub-ffi/src/commands/dispatch.rs": {
-      "GrokDetailArgs": {
-        "fields": [
-          {
-            "name": "id",
-            "serde": [],
-            "type": "String"
-          },
-          {
-            "name": "limit",
-            "serde": [],
-            "type": "Option < usize >"
-          },
-          {
-            "name": "before",
-            "serde": [],
-            "type": "Option < String >"
-          }
-        ],
-        "kind": "struct",
-        "serde": [
-          "serde (rename_all = \"camelCase\")"
-        ]
-      },
-      "IdOnlyArgs": {
-        "fields": [
-          {
-            "name": "id",
-            "serde": [],
-            "type": "String"
-          }
-        ],
-        "kind": "struct",
-        "serde": [
-          "serde (rename_all = \"camelCase\")"
-        ]
-      },
-      "NoArgs": {
-        "fields": [],
-        "kind": "struct",
-        "serde": [
-          "serde (deny_unknown_fields)"
-        ]
-      },
-      "OptionalWrappedRequest": {
-        "fields": [
-          {
-            "name": "request",
-            "serde": [],
-            "type": "Option < T >"
-          }
-        ],
-        "kind": "struct",
-        "serde": []
-      },
-      "ProbeSettingsSaveArgs": {
-        "fields": [
-          {
-            "name": "settings",
-            "serde": [],
-            "type": "ProbeSettingsSaveRequest"
-          }
-        ],
-        "kind": "struct",
-        "serde": []
-      },
-      "SessionKeyOnlyArgs": {
-        "fields": [
-          {
-            "name": "session_key",
-            "serde": [],
-            "type": "String"
-          }
-        ],
-        "kind": "struct",
-        "serde": [
-          "serde (rename_all = \"camelCase\")"
-        ]
-      },
-      "ThreadDetailArgs": {
-        "fields": [
-          {
-            "name": "id",
-            "serde": [],
-            "type": "String"
-          },
-          {
-            "name": "options",
-            "serde": [],
-            "type": "Option < PageWindowOptions >"
-          }
-        ],
-        "kind": "struct",
-        "serde": [
-          "serde (rename_all = \"camelCase\")"
-        ]
-      },
-      "ThreadIdArgs": {
-        "fields": [
-          {
-            "name": "thread_id",
-            "serde": [],
-            "type": "String"
-          }
-        ],
-        "kind": "struct",
-        "serde": [
-          "serde (rename_all = \"camelCase\")"
-        ]
-      },
-      "WrappedRequest": {
-        "fields": [
-          {
-            "name": "request",
-            "serde": [],
-            "type": "T"
-          }
-        ],
-        "kind": "struct",
-        "serde": [
-          "serde (deny_unknown_fields)"
         ]
       }
     },

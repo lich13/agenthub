@@ -137,7 +137,7 @@ pub(crate) async fn dispatch_raw(state: AppState, request: Request) -> OutboundR
         Err(error) => OutboundResponse {
             id: request.id,
             result: None,
-            error: Some(agenthub_core::security::redact_output(&error.message)),
+            error: Some(agenthub_core::security::redact_output(&error.to_string())),
         },
     }
 }
