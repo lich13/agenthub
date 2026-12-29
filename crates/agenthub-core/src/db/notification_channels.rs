@@ -2,9 +2,9 @@
 use super::PanelDb;
 use crate::config::Config;
 use crate::native_probe::BACKGROUND_HOLD_CAP_MS;
+use aes_gcm::aead::{rand_core::RngCore, OsRng};
 use anyhow::Result;
 use jiff::Timestamp;
-use rand::Rng;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -46,7 +46,8 @@ const LEASE_MS: i64 = 30_000;
 
 pub fn notification_retry_delay_ms(attempt: usize) -> i64 {
     let base = if attempt <= 1 { 15_000 } else { 60_000 };
-    rand::thread_rng().gen_range(base * 80 / 100..=base * 120 / 100)
+    let spread = base * 40 / 100 + 1;
+    base * 80 / 100 + i64::from(OsRng.next_u32()) % spread
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -608,71 +609,34 @@ impl PanelDb {
             let batch_limit = (1_000 - scanned).min(cap.max(64));
             let rows = {
                 let conn = self.conn.lock().expect("db mutex");
-                let map_row = |r: &rusqlite::Row<'_>| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Vec<u8>>(2)?,
-                        r.get::<_, Vec<u8>>(3)?,
-                    ))
-                };
-                match (&cursor, wrapped.then_some(start_cursor.as_ref()).flatten()) {
-                    (Some((last_ms, last_key)), Some((stop_ms, stop_key))) => {
-                        let mut stmt = conn.prepare_cached(
-                            "SELECT created_ms,event_key,ciphertext,nonce FROM probe_notification_deliveries
-                             WHERE channel='bark' AND queue_version=1 AND status='pending'
-                               AND next_ms<=?1 AND chunk_attempts<3 AND ciphertext IS NOT NULL
-                               AND (created_ms>?2 OR (created_ms=?2 AND event_key>?3))
-                               AND (created_ms<?4 OR (created_ms=?4 AND event_key<=?5))
-                             ORDER BY created_ms,event_key LIMIT ?6",
-                        )?;
-                        let fetched = stmt
-                            .query_map(
-                                params![now, last_ms, last_key, stop_ms, stop_key, batch_limit],
-                                map_row,
-                            )?
-                            .collect::<rusqlite::Result<Vec<_>>>()?;
-                        fetched
-                    }
-                    (Some((last_ms, last_key)), None) => {
-                        let mut stmt = conn.prepare_cached(
-                            "SELECT created_ms,event_key,ciphertext,nonce FROM probe_notification_deliveries
-                             WHERE channel='bark' AND queue_version=1 AND status='pending'
-                               AND next_ms<=?1 AND chunk_attempts<3 AND ciphertext IS NOT NULL
-                               AND (created_ms>?2 OR (created_ms=?2 AND event_key>?3))
-                             ORDER BY created_ms,event_key LIMIT ?4",
-                        )?;
-                        let fetched = stmt
-                            .query_map(params![now, last_ms, last_key, batch_limit], map_row)?
-                            .collect::<rusqlite::Result<Vec<_>>>()?;
-                        fetched
-                    }
-                    (None, Some((stop_ms, stop_key))) => {
-                        let mut stmt = conn.prepare_cached(
-                            "SELECT created_ms,event_key,ciphertext,nonce FROM probe_notification_deliveries
-                             WHERE channel='bark' AND queue_version=1 AND status='pending'
-                               AND next_ms<=?1 AND chunk_attempts<3 AND ciphertext IS NOT NULL
-                               AND (created_ms<?2 OR (created_ms=?2 AND event_key<=?3))
-                             ORDER BY created_ms,event_key LIMIT ?4",
-                        )?;
-                        let fetched = stmt
-                            .query_map(params![now, stop_ms, stop_key, batch_limit], map_row)?
-                            .collect::<rusqlite::Result<Vec<_>>>()?;
-                        fetched
-                    }
-                    (None, None) => {
-                        let mut stmt = conn.prepare_cached(
-                            "SELECT created_ms,event_key,ciphertext,nonce FROM probe_notification_deliveries
-                             WHERE channel='bark' AND queue_version=1 AND status='pending'
-                               AND next_ms<=?1 AND chunk_attempts<3 AND ciphertext IS NOT NULL
-                             ORDER BY created_ms,event_key LIMIT ?2",
-                        )?;
-                        let fetched = stmt
-                            .query_map(params![now, batch_limit], map_row)?
-                            .collect::<rusqlite::Result<Vec<_>>>()?;
-                        fetched
-                    }
-                }
+                let (after_ms, after_key) = cursor.as_ref().map(|(ms, key)| (*ms, key)).unzip();
+                let (stop_ms, stop_key) = start_cursor
+                    .as_ref()
+                    .filter(|_| wrapped)
+                    .map(|(ms, key)| (*ms, key))
+                    .unzip();
+                let mut stmt = conn.prepare_cached(
+                    "SELECT created_ms,event_key,ciphertext,nonce FROM probe_notification_deliveries
+                     WHERE channel='bark' AND queue_version=1 AND status='pending'
+                       AND next_ms<=?1 AND chunk_attempts<3 AND ciphertext IS NOT NULL
+                       AND (?2 IS NULL OR (created_ms,event_key)>(?2,?3))
+                       AND (?4 IS NULL OR (created_ms,event_key)<=(?4,?5))
+                     ORDER BY created_ms,event_key LIMIT ?6",
+                )?;
+                let fetched = stmt
+                    .query_map(
+                        params![now, after_ms, after_key, stop_ms, stop_key, batch_limit],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, Vec<u8>>(2)?,
+                                r.get::<_, Vec<u8>>(3)?,
+                            ))
+                        },
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                fetched
             };
             if rows.is_empty() {
                 if !wrapped {

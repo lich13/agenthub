@@ -56,40 +56,72 @@ fn bark_outcome_terminal_status(bark: &Value) -> &'static str {
     }
 }
 
-enum NativePayloadDecode {
-    Ok(Box<NativeDelivery>),
-    StructurallyCorrupt,
-    DecryptedCorruptJson,
-    DecryptFailed(anyhow::Error),
+/// Stored payloads sorted by whether they can still be delivered.
+struct StoredPayloads {
+    readable: Vec<NativeDelivery>,
+    unreadable: Vec<String>,
+    /// Set when no row could be decrypted. That points at the wrong secret key
+    /// rather than at damaged rows, so those rows are kept.
+    key_error: Option<anyhow::Error>,
 }
 
 impl PanelDb {
-    fn decode_native_payload_classified(
+    /// Rows are `event_key,ciphertext,nonce`; stops after `limit` readable ones.
+    fn read_native_payloads(
         &self,
-        key: &str,
-        ciphertext: rusqlite::types::ValueRef<'_>,
-        nonce: rusqlite::types::ValueRef<'_>,
-    ) -> NativePayloadDecode {
-        let (rusqlite::types::ValueRef::Blob(ciphertext), rusqlite::types::ValueRef::Blob(nonce)) =
-            (ciphertext, nonce)
-        else {
-            return NativePayloadDecode::StructurallyCorrupt;
-        };
-        if !crate::crypto::SecretBox::has_valid_nonce_format(nonce) {
-            return NativePayloadDecode::StructurallyCorrupt;
-        }
-        match self
-            .crypto
-            .decrypt(&["native_notification", key], ciphertext, nonce)
-        {
-            Ok(plaintext) => match serde_json::from_slice::<NativeDelivery>(&plaintext) {
-                Ok(delivery) if delivery.event_key == key => {
-                    NativePayloadDecode::Ok(Box::new(delivery))
+        rows: &mut rusqlite::Rows<'_>,
+        limit: usize,
+    ) -> Result<StoredPayloads> {
+        use rusqlite::types::ValueRef;
+        let mut readable = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut undecrypted = Vec::new();
+        let mut any_decrypted = false;
+        let mut key_error = None;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let (ciphertext, nonce) = match (row.get_ref(1)?, row.get_ref(2)?) {
+                (ValueRef::Blob(ciphertext), ValueRef::Blob(nonce))
+                    if crate::crypto::SecretBox::has_valid_nonce_format(nonce) =>
+                {
+                    (ciphertext, nonce)
                 }
-                Ok(_) | Err(_) => NativePayloadDecode::DecryptedCorruptJson,
-            },
-            Err(err) => NativePayloadDecode::DecryptFailed(err),
+                _ => {
+                    unreadable.push(key);
+                    continue;
+                }
+            };
+            match self
+                .crypto
+                .decrypt(&["native_notification", &key], ciphertext, nonce)
+            {
+                Ok(plaintext) => {
+                    any_decrypted = true;
+                    match serde_json::from_slice::<NativeDelivery>(&plaintext) {
+                        Ok(delivery) if delivery.event_key == key => {
+                            readable.push(delivery);
+                            if readable.len() >= limit {
+                                break;
+                            }
+                        }
+                        _ => unreadable.push(key),
+                    }
+                }
+                Err(err) => {
+                    key_error.get_or_insert(err);
+                    undecrypted.push(key);
+                }
+            }
         }
+        if any_decrypted {
+            unreadable.extend(undecrypted);
+            key_error = None;
+        }
+        Ok(StoredPayloads {
+            readable,
+            unreadable,
+            key_error,
+        })
     }
 
     /// Queue events and advance cursors together. First enable baselines every
@@ -210,36 +242,15 @@ impl PanelDb {
             tx.commit()?;
             return Ok(NativeStaged::default());
         }
-        // The message-level notification upgrade has one fixed cutoff. Later
-        // empty scans must not move it past a newly arrived message.
-        let grokbot_resume_cutoff_ms = if provider == NativeProvider::GrokBot {
-            let key = "grokbot_resume_cutoff_ms";
-            let existing: Option<String> = tx
-                .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            if let Some(value) = existing {
-                value.parse::<i64>()?
-            } else {
-                let cutoff = if baseline {
-                    activated_ms
-                } else {
-                    prior.map_or(0, |(_, _, scanned)| {
-                        scanned.saturating_add(1).saturating_mul(1000)
-                    })
-                };
-                tx.execute(
-                    "INSERT INTO settings(key,value,updated_at) VALUES(?1,?2,?3)",
-                    params![key, cutoff.to_string(), Self::now()],
-                )?;
-                cutoff
-            }
-        } else {
-            0
+        // Grok Bot messages and Antigravity CLI sessions joined notifications in
+        // an upgrade. Each has one fixed cutoff: later empty scans must not move
+        // it past a newly arrived message.
+        let cutoff_key = match provider {
+            NativeProvider::GrokBot => Some("grokbot_resume_cutoff_ms"),
+            NativeProvider::Antigravity => Some("antigravity_cli_resume_cutoff_ms"),
+            _ => None,
         };
-        let antigravity_cli_resume_cutoff_ms = if provider == NativeProvider::Antigravity {
-            let key = "antigravity_cli_resume_cutoff_ms";
+        let resume_cutoff_ms = if let Some(key) = cutoff_key {
             let existing: Option<String> = tx
                 .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
                     row.get(0)
@@ -248,12 +259,11 @@ impl PanelDb {
             if let Some(value) = existing {
                 value.parse::<i64>()?
             } else {
-                let cutoff = if baseline || prior.is_none_or(|(_, _, scanned)| scanned == 0) {
-                    activated_ms
-                } else {
-                    prior.map_or(0, |(_, _, scanned)| {
+                let cutoff = match prior {
+                    Some((_, _, scanned)) if !baseline && scanned != 0 => {
                         scanned.saturating_add(1).saturating_mul(1000)
-                    })
+                    }
+                    _ => activated_ms,
                 };
                 tx.execute(
                     "INSERT INTO settings(key,value,updated_at) VALUES(?1,?2,?3)",
@@ -333,16 +343,13 @@ impl PanelDb {
                         {
                             continue;
                         }
-                        let upgrade_historical_grokbot_completion = provider
-                            == NativeProvider::GrokBot
-                            && event.kind == "completion"
-                            && old.is_some()
-                            && event.timestamp_ms < grokbot_resume_cutoff_ms;
-                        let upgrade_historical_antigravity_cli = provider
-                            == NativeProvider::Antigravity
-                            && stream.identity.starts_with("cli:")
-                            && old.is_none()
-                            && event.timestamp_ms < antigravity_cli_resume_cutoff_ms;
+                        let predates_upgrade = event.timestamp_ms < resume_cutoff_ms
+                            && match provider {
+                                NativeProvider::GrokBot => {
+                                    event.kind == "completion" && old.is_some()
+                                }
+                                _ => stream.identity.starts_with("cli:") && old.is_none(),
+                            };
                         let event_key = match (
                             provider,
                             claim_instance.as_deref(),
@@ -379,8 +386,7 @@ impl PanelDb {
                         };
                         let status = if reset
                             || historical
-                            || upgrade_historical_grokbot_completion
-                            || upgrade_historical_antigravity_cli
+                            || predates_upgrade
                             || !provider.event_enabled(config, &event.kind)
                         {
                             "skipped"
@@ -604,66 +610,32 @@ impl PanelDb {
         provider: Option<NativeProvider>,
         thread_id: Option<&str>,
     ) -> Result<(Vec<NativeDelivery>, usize)> {
-        let target = limit.clamp(1, 100);
         let mut conn = self.conn.lock().expect("db mutex");
-        let mut decoded = Vec::new();
-        let mut unconditional_bad = Vec::new();
-        let mut decrypt_bad = Vec::new();
-        let mut any_decrypted = false;
-        let mut first_decrypt_err: Option<anyhow::Error> = None;
-        {
+        let payloads = {
             let mut stmt = conn.prepare_cached(
                 "SELECT event_key,ciphertext,nonce FROM native_probe_deliveries WHERE status='pending' AND (?1 IS NULL OR provider=?1) AND (?2 IS NULL OR (json_valid(event_json) AND json_extract(event_json,'$.thread_id')=?2)) ORDER BY created_at,event_key",
             )?;
             let mut rows = stmt.query(params![provider.map(NativeProvider::as_str), thread_id])?;
-            while let Some(row) = rows.next()? {
-                let key: String = row.get(0)?;
-                match self.decode_native_payload_classified(&key, row.get_ref(1)?, row.get_ref(2)?)
-                {
-                    NativePayloadDecode::Ok(delivery) => {
-                        any_decrypted = true;
-                        decoded.push(*delivery);
-                        if decoded.len() >= target {
-                            break;
-                        }
-                    }
-                    NativePayloadDecode::DecryptedCorruptJson => {
-                        any_decrypted = true;
-                        unconditional_bad.push(key);
-                    }
-                    NativePayloadDecode::StructurallyCorrupt => {
-                        unconditional_bad.push(key);
-                    }
-                    NativePayloadDecode::DecryptFailed(err) => {
-                        if first_decrypt_err.is_none() {
-                            first_decrypt_err = Some(err);
-                        }
-                        decrypt_bad.push(key);
-                    }
-                }
-            }
-        }
-        if any_decrypted {
-            unconditional_bad.extend(decrypt_bad);
-        }
+            self.read_native_payloads(&mut rows, limit.clamp(1, 100))?
+        };
         let mut retired = 0usize;
-        if !unconditional_bad.is_empty() {
+        if !payloads.unreadable.is_empty() {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = Self::now();
             {
                 let mut retire_stmt = tx.prepare_cached(
                     "UPDATE native_probe_deliveries SET status='failed',ciphertext=NULL,nonce=NULL,updated_at=?2 WHERE event_key=?1 AND status='pending'",
                 )?;
-                for key in &unconditional_bad {
+                for key in &payloads.unreadable {
                     retired += retire_stmt.execute(params![key, now])?;
                 }
             }
             tx.commit()?;
         }
-        if let Some(err) = first_decrypt_err.filter(|_| !any_decrypted) {
-            return Err(err);
+        match payloads.key_error {
+            Some(err) => Err(err),
+            None => Ok((payloads.readable, retired)),
         }
-        Ok((decoded, retired))
     }
     pub fn claim_native_delivery(&self, key: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("db mutex");
@@ -708,12 +680,7 @@ impl PanelDb {
     ) -> Result<usize> {
         let (deliveries, retired) = {
             let mut conn = self.conn.lock().expect("db mutex");
-            let mut good = Vec::new();
-            let mut unconditional_bad = Vec::new();
-            let mut decrypt_bad = Vec::new();
-            let mut any_decrypted = false;
-            let mut first_decrypt_err: Option<anyhow::Error> = None;
-            {
+            let payloads = {
                 let mut stmt = conn.prepare_cached(
                     "SELECT event_key,ciphertext,nonce FROM native_probe_deliveries WHERE status='delivering' AND updated_at < ?1 AND (?2 IS NULL OR provider=?2) AND (?3 IS NULL OR (json_valid(event_json) AND json_extract(event_json,'$.thread_id')=?3)) ORDER BY created_at,event_key",
                 )?;
@@ -722,38 +689,10 @@ impl PanelDb {
                     provider.map(NativeProvider::as_str),
                     thread_id
                 ])?;
-                while let Some(row) = rows.next()? {
-                    let key: String = row.get(0)?;
-                    match self.decode_native_payload_classified(
-                        &key,
-                        row.get_ref(1)?,
-                        row.get_ref(2)?,
-                    ) {
-                        NativePayloadDecode::Ok(delivery) => {
-                            any_decrypted = true;
-                            good.push(*delivery);
-                        }
-                        NativePayloadDecode::DecryptedCorruptJson => {
-                            any_decrypted = true;
-                            unconditional_bad.push(key);
-                        }
-                        NativePayloadDecode::StructurallyCorrupt => {
-                            unconditional_bad.push(key);
-                        }
-                        NativePayloadDecode::DecryptFailed(err) => {
-                            if first_decrypt_err.is_none() {
-                                first_decrypt_err = Some(err);
-                            }
-                            decrypt_bad.push(key);
-                        }
-                    }
-                }
-            }
-            if any_decrypted {
-                unconditional_bad.extend(decrypt_bad);
-            }
+                self.read_native_payloads(&mut rows, usize::MAX)?
+            };
             let mut retired = 0usize;
-            if !unconditional_bad.is_empty() {
+            if !payloads.unreadable.is_empty() {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let now = Self::now();
                 {
@@ -763,7 +702,7 @@ impl PanelDb {
                     let mut settle_stmt = tx.prepare_cached(
                         "UPDATE native_probe_deliveries SET status=?2,ciphertext=NULL,nonce=NULL,updated_at=?3 WHERE event_key=?1 AND status='delivering'",
                     )?;
-                    for key in &unconditional_bad {
+                    for key in &payloads.unreadable {
                         let saved: Option<String> = read_ledger
                             .query_row([format!("native:{key}")], |r| r.get(0))
                             .optional()?
@@ -778,10 +717,10 @@ impl PanelDb {
                 }
                 tx.commit()?;
             }
-            if let Some(err) = first_decrypt_err.filter(|_| !any_decrypted) {
+            if let Some(err) = payloads.key_error {
                 return Err(err);
             }
-            (good, retired)
+            (payloads.readable, retired)
         };
         for delivery in deliveries {
             // The channel ledger owns recovery. Never create a second delivery here.

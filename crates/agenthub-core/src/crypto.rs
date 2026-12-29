@@ -1,10 +1,9 @@
 use aes_gcm::{
-    aead::{Aead, KeyInit, OsRng, Payload},
+    aead::{rand_core::RngCore, Aead, KeyInit, OsRng, Payload},
     Aes256Gcm, Nonce,
 };
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose, Engine as _};
-use rand::RngCore;
 use zeroize::Zeroizing;
 
 const BOUND_NONCE: u8 = 2;
