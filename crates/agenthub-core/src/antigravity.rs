@@ -227,6 +227,19 @@ fn reports_all_tasks_stopped(message: &str) -> bool {
         .is_some_and(|rest| rest.starts_with("background tasks have been stopped"))
 }
 
+/// Sender and text of a message as the transcript wraps it for the model.
+fn transcript_message(content: &str) -> Option<(&str, &str)> {
+    let body = match content.strip_prefix("The following is a <SYSTEM_MESSAGE>") {
+        Some(wrapped) => wrapped.split_once("\n<SYSTEM_MESSAGE>\n")?.1,
+        None => content,
+    };
+    let (head, message) = body.strip_prefix("[Message] ")?.split_once("content=")?;
+    let sender = head
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("sender="))?;
+    Some((sender, message))
+}
+
 fn system_message_text(step: &Value) -> &str {
     step["systemMessage"]["agentMessage"]["content"]
         .as_str()
@@ -299,7 +312,7 @@ impl TranscriptCalls {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|call| inline_result(call).is_none().then(|| call.clone()))
+                    .map(|call| inline_result(call).is_none().then(|| open_call(call)))
                     .collect();
                 None
             }
@@ -339,6 +352,33 @@ pub(crate) fn transcript_call_name(call: &Value) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
+/// What is worth keeping of a call until its result arrives.
+fn open_call(call: &Value) -> Value {
+    match transcript_call_name(call) {
+        "run_command" | "manage_task" => call.clone(),
+        name => serde_json::json!({"id": call["id"], "name": name}),
+    }
+}
+
+/// A transcript call's arguments. Native rows encode every value as JSON text
+/// of its own.
+pub(crate) fn transcript_call_args(call: &Value) -> Value {
+    let mut args = call
+        .get("arguments")
+        .or_else(|| call.get("args"))
+        .map_or(Value::Null, parse_json_or_value);
+    for value in args
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|map| map.values_mut())
+    {
+        if let Some(decoded) = value.as_str().and_then(|s| serde_json::from_str(s).ok()) {
+            *value = decoded;
+        }
+    }
+    args
+}
+
 fn inline_result(call: &Value) -> Option<&Value> {
     call.get("output")
         .or_else(|| call.get("result"))
@@ -351,7 +391,7 @@ fn inline_result(call: &Value) -> Option<&Value> {
 pub(crate) struct SpawnedByCall(TranscriptCalls);
 
 impl SpawnedByCall {
-    pub(crate) fn from_row(&mut self, row: &Value) -> BTreeSet<String> {
+    pub(crate) fn named_by_row(&mut self, row: &Value) -> BTreeSet<String> {
         let mut spawned = BTreeSet::new();
         let spawns = |call: &Value| transcript_call_name(call) == "invoke_subagent";
         if row["type"] == "PLANNER_RESPONSE" {
@@ -472,7 +512,7 @@ fn step_is_foreign(id: &str, summary_trajectory_id: &str, step: &Value) -> bool 
             .is_some_and(|orig| !orig.is_empty() && orig != id)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TurnPendingWork {
     last_root_step_ms: Option<i64>,
     pending_tasks: BTreeMap<String, PendingTaskRecord>,
@@ -663,6 +703,48 @@ impl TurnPendingWork {
             .collect()
     }
 
+    pub(crate) fn has_tasks(&self) -> bool {
+        !self.pending_tasks.is_empty()
+    }
+
+    pub(crate) fn weight(&self) -> u64 {
+        self.pending_tasks.len() as u64 * 512
+    }
+
+    pub(crate) fn has_task(&self, task_id: &str) -> bool {
+        self.pending_tasks.contains_key(task_id)
+    }
+
+    /// Follows commands through a transcript, whose rows never change: a
+    /// command starts with its result still running and ends with a message.
+    pub(crate) fn note_transcript_row(&mut self, calls: &mut TranscriptCalls, row: &Value) {
+        let content = row["content"].as_str().unwrap_or("");
+        if row["type"] == "SYSTEM_MESSAGE" {
+            if let Some((sender, message)) = transcript_message(content) {
+                self.note_message(sender, message);
+            }
+        }
+        let Some(call) = calls.answered_by(row) else {
+            return;
+        };
+        let call = call.unwrap_or(Value::Null);
+        let name = transcript_call_name(&call);
+        if !matches!(name, "" | "run_command" | "manage_task") {
+            return;
+        }
+        let running = row["status"] == "RUNNING";
+        let task_id = running
+            .then(|| content.split_once("background task with task id: "))
+            .flatten()
+            .and_then(|(_, rest)| rest.split_whitespace().next());
+        self.note_task_step(&serde_json::json!({
+            "status": if running { "CORTEX_STEP_STATUS_RUNNING" } else { "CORTEX_STEP_STATUS_DONE" },
+            "taskDetails": {"id": task_id},
+            "generic": {"name": name, "arguments": transcript_call_args(&call)},
+            "metadata": {"createdAt": row["created_at"]},
+        }));
+    }
+
     fn note_message(&mut self, sender: &str, message: &str) {
         if reports_all_tasks_stopped(message) {
             self.pending_tasks.clear();
@@ -704,7 +786,11 @@ impl TurnPendingWork {
         };
         let moved_ms = native_probe::timestamp(&details["movedToBackgroundAt"]);
         let step_running = !settled(step);
-        if step_is_daemon_task(step, &args) || (moved_ms.is_none() && !step_running) {
+        if step_is_daemon_task(step, &args) {
+            self.pending_tasks.remove(task_id);
+            return;
+        }
+        if moved_ms.is_none() && !step_running {
             return;
         }
         let created_ms = native_probe::timestamp(&step["metadata"]["createdAt"])

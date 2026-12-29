@@ -441,6 +441,23 @@ fn language_servers(uid: u32) -> Option<Vec<(u32, Vec<String>)>> {
     Some(servers)
 }
 
+/// Every app server running for the account, whether or not it answers, or
+/// `None` when the process list is unavailable.
+pub fn running_server_ids() -> Option<BTreeSet<u32>> {
+    let uid = native_owner_uid();
+    let mut ids: BTreeSet<u32> = language_servers(uid)?
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect();
+    ids.extend(
+        read_daemon_hub_records(&candidate_daemon_dirs(), uid)
+            .iter()
+            .filter(|hub| hub_process_is_alive(hub))
+            .map(|hub| hub.pid),
+    );
+    Some(ids)
+}
+
 pub fn discover_host_endpoints() -> Vec<DiscoveredAntigravityEndpoint> {
     let uid = native_owner_uid();
     let hubs = read_daemon_hub_records(&candidate_daemon_dirs(), uid);

@@ -555,6 +555,36 @@ fn parse_wire_fields(bytes: &[u8]) -> Option<WireFieldIter<'_>> {
     Some(WireFieldIter { bytes, pos: 0 })
 }
 
+/// The last occurrence of a length-delimited field.
+pub(super) fn wire_field(bytes: &[u8], number: u64) -> Option<&[u8]> {
+    parse_wire_fields(bytes)?
+        .filter(|field| field.number == number && field.wire_type == 2)
+        .last()
+        .map(|field| field.payload)
+}
+
+pub(super) fn wire_text(bytes: &[u8], number: u64) -> Option<String> {
+    let text = std::str::from_utf8(wire_field(bytes, number)?).ok()?;
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+pub(super) fn wire_varint(bytes: &[u8], number: u64) -> Option<u64> {
+    parse_wire_fields(bytes)?
+        .filter(|field| field.number == number)
+        .filter_map(|field| decode_field_varint(&field))
+        .last()
+}
+
+pub(super) fn wire_timestamp(bytes: &[u8], number: u64) -> Option<jiff::Timestamp> {
+    decode_timestamp(wire_field(bytes, number)?)
+}
+
+fn decode_timestamp(time: &[u8]) -> Option<jiff::Timestamp> {
+    let secs = i64::try_from(wire_varint(time, 1)?).ok()?;
+    let nanos = i32::try_from(wire_varint(time, 2).unwrap_or(0)).ok()?;
+    jiff::Timestamp::new(secs, nanos).ok()
+}
+
 /// Reads `.exa.jetski_cortex_pb.ConversationAnnotations` (field 15 of `CascadeTrajectorySummary`):
 /// field 1 = `title` (string), field 4 = `archived` (bool), field 5 = `archival_status_timestamp`.
 #[cfg(test)]
@@ -998,31 +1028,10 @@ pub(crate) fn parse_raw_summary(raw: &[u8]) -> ParsedRawSummary {
                 }
             }
             (7, 2) => {
-                if let Some(ts_fields) = parse_wire_fields(field.payload) {
-                    let mut secs: i64 = 0;
-                    let mut nanos: i64 = 0;
-                    for tf in ts_fields {
-                        match tf.number {
-                            1 => {
-                                if let Some(v) = decode_field_varint(&tf) {
-                                    secs = v as i64;
-                                }
-                            }
-                            2 => {
-                                if let Some(v) = decode_field_varint(&tf) {
-                                    nanos = v as i64;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if secs > 86_400 {
-                        parsed.created_time_ms = Some(
-                            secs.saturating_mul(1000)
-                                .saturating_add(nanos.clamp(0, 999_999_999) / 1_000_000),
-                        );
-                    }
-                }
+                parsed.created_time_ms = decode_timestamp(field.payload)
+                    .map(|at| at.as_millisecond())
+                    .filter(|&ms| ms > 86_400_000)
+                    .or(parsed.created_time_ms);
             }
             (8, 2) => {
                 if let Some(ws) = parse_waiting_step(field.payload) {

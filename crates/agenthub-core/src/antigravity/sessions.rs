@@ -33,7 +33,8 @@ pub(crate) use endpoint::{
 };
 pub use endpoint::{
     discover_host_endpoints, evict_idle_endpoint_cache, get_cached_live_endpoints,
-    record_endpoint_failure, record_verified_live_endpoints, DiscoveredAntigravityEndpoint,
+    record_endpoint_failure, record_verified_live_endpoints, running_server_ids,
+    DiscoveredAntigravityEndpoint,
 };
 #[cfg(test)]
 pub(crate) use endpoint::{
@@ -50,6 +51,8 @@ use annotations::{
     invalidate_proto_cache, parse_raw_summary, patch_raw_summary_annotations,
     read_annotation_overlay, write_annotation_overlay, ParsedRawSummary,
 };
+mod background;
+pub use background::{offline_app_stream, offline_background_work, running_command_steps};
 mod cli_meta;
 pub(super) mod prompt;
 pub use cli_meta::scan_offline_store;
@@ -196,6 +199,12 @@ impl AntigravityPaths {
     pub(crate) fn cli_store_for_id(&self, id: &str) -> Option<Self> {
         let cli = self.cli_store()?;
         has_primary_session_storage(&cli, id).then_some(cli)
+    }
+
+    /// The store whose files hold the conversation, without asking the app.
+    pub fn offline_store_for_id(&self, id: &str) -> Self {
+        self.cli_store_for_id(id)
+            .unwrap_or_else(|| Self::offline(self.home.clone()))
     }
 
     pub(crate) fn store_for_id(&self, id: &str, live: Option<&Value>) -> Self {
@@ -634,7 +643,7 @@ fn transcript_spawned_subagents(paths: &AntigravityPaths, id: &str) -> Vec<Strin
         let mut calls = super::SpawnedByCall::default();
         read = reader.rewind().and_then(|()| {
             prompt::for_each_bounded_jsonl_row(&mut reader, |row| {
-                spawned.extend(calls.from_row(&row));
+                spawned.extend(calls.named_by_row(&row));
                 ControlFlow::Continue(())
             })
         });
@@ -691,8 +700,17 @@ fn inspect_conv_db_steps_status_uncached(db_path: &Path) -> Result<Option<&'stat
     if !cols.contains("idx") || !cols.contains("step_type") || !cols.contains("status") {
         return Ok(None);
     }
-    let mut stmt = conn
-        .prepare("SELECT step_type, COALESCE(status, 0) FROM steps ORDER BY idx DESC LIMIT 256")?;
+    // A command that moved to the background keeps its step running after the
+    // turn; the turn's state does not depend on it.
+    let status = if cols.contains("task_details") {
+        "CASE WHEN status = 2 AND task_details IS NOT NULL AND idx < (SELECT MAX(idx) FROM steps)
+         THEN 3 ELSE COALESCE(status, 0) END"
+    } else {
+        "COALESCE(status, 0)"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT step_type, {status} FROM steps ORDER BY idx DESC LIMIT 256"
+    ))?;
     let rows: Vec<(i64, i64)> = stmt
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -842,7 +860,7 @@ fn inspect_transcript_tail_status(
             }
             continue;
         }
-        pending_subagents.extend(calls.from_row(row).into_iter().filter(|cid| cid != id));
+        pending_subagents.extend(calls.named_by_row(row).into_iter().filter(|cid| cid != id));
         if rtype == "PLANNER_RESPONSE" {
             if let Some(calls) = row["tool_calls"].as_array() {
                 for call in calls {

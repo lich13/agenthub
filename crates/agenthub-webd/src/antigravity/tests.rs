@@ -1011,3 +1011,89 @@ fn offline_hook_reads_again_until_the_stopped_conversation_is_on_disk() {
         0
     )));
 }
+
+#[test]
+fn a_held_completion_is_released_only_once_every_server_is_known_to_be_gone() {
+    use agenthub_core::native_probe::{NativeProvider, NativeTurnEvent};
+    let home = std::env::temp_dir().join(format!("agenthub-app-exit-{}", uuid::Uuid::new_v4()));
+    let id = "a0000000-0000-4000-8000-000000000001";
+    let turn = "b0000000-0000-4000-8000-000000000001";
+    let database = home.join(format!("conversations/{id}.db"));
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let text = |tag: u8, value: &[u8]| [&[tag, value.len() as u8], value].concat();
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE trajectory_meta (trajectory_id TEXT);
+         INSERT INTO trajectory_meta VALUES ('fixture-trajectory');
+         CREATE TABLE trajectory_metadata_blob (id TEXT, data BLOB);
+         CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+         CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
+         INSERT INTO steps VALUES (0, 14, NULL), (1, 15, NULL);",
+    )
+    .unwrap();
+    // Created 1970-01-01T00:02:00Z; the execution ended with step 1.
+    conn.execute(
+        "INSERT INTO trajectory_metadata_blob VALUES ('main', ?1)",
+        [text(0x12, &[0x08, 120])],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO executor_metadata VALUES (0, ?1)",
+        [[vec![0x18, 1], text(0x4a, turn.as_bytes())].concat()],
+    )
+    .unwrap();
+    let mut delivery = NativeDelivery {
+        event_key: String::new(),
+        provider: NativeProvider::Antigravity,
+        session_key: id.into(),
+        thread_id: id.into(),
+        title: "Fixture".into(),
+        event: NativeTurnEvent {
+            position: 2,
+            turn_id: turn.into(),
+            kind: "completion".into(),
+            body: "started".into(),
+            timestamp_ms: 121_000,
+            prompt_id: None,
+            background: true,
+        },
+    };
+    let from_app = NativeStreamSnapshot {
+        provider: NativeProvider::Antigravity,
+        session_key: id.into(),
+        id: id.into(),
+        title: "Fixture".into(),
+        identity: antigravity::identity(
+            id,
+            &json!({"trajectoryId":"fixture-trajectory","createdTime":"1970-01-01T00:02:00Z","trajectoryMetadata":{"rootConversationId":""}}),
+        )
+        .unwrap(),
+        record_count: 2,
+        settled_count: 2,
+        events: vec![delivery.event.clone()].into(),
+    };
+    delivery.event_key = from_app.event_key(&delivery.event);
+
+    let store = AntigravityPaths::offline(home.clone());
+    let work = |running: Option<&[u32]>, answered: &[u32]| {
+        let records = read_records_after_exit(
+            &store,
+            running.map(|pids| pids.iter().copied().collect()),
+            &answered.iter().copied().collect(),
+            &delivery,
+        )
+        .unwrap();
+        work_after_exit(records.as_ref(), &delivery).unwrap()
+    };
+    // No process list, or a server that does not answer.
+    assert_eq!(work(None, &[]), BackgroundWork::Unknown);
+    assert_eq!(work(Some(&[7, 8]), &[8]), BackgroundWork::Unknown);
+    // Gone, or replaced by one that does not have the conversation.
+    assert_eq!(work(Some(&[]), &[]), BackgroundWork::Exited);
+    assert_eq!(work(Some(&[8]), &[8]), BackgroundWork::Exited);
+    conn.execute("INSERT INTO steps VALUES (2, 14, NULL)", [])
+        .unwrap();
+    assert_eq!(work(Some(&[]), &[]), BackgroundWork::Superseded);
+    drop(conn);
+    std::fs::remove_dir_all(home).unwrap();
+}

@@ -1,8 +1,9 @@
 use super::annotations::{
     extract_db_error_text, extract_db_planner_texts, extract_db_user_input_text, parse_raw_summary,
-    parse_trajectory_metadata_blob, ParsedRawSummary,
+    parse_trajectory_metadata_blob, wire_timestamp, ParsedRawSummary,
 };
 use super::*;
+use crate::antigravity::{TranscriptCalls, TurnPendingWork};
 use crate::native_probe::{self, NativeProvider, NativeStreamSnapshot, NativeTurnEvent};
 
 /// Rejects Go zero time (`0001-01-01...`), epoch 0, and malformed timestamps.
@@ -751,8 +752,10 @@ struct OfflineReply {
 /// The latest turn as a transcript or, without one, the conversation database
 /// records it. Positions count records from 1.
 #[derive(Clone, Default)]
-struct OfflineTurn {
+pub(super) struct OfflineTurn {
     is_subagent: bool,
+    /// Commands started anywhere in the transcript that no message ended.
+    pub(super) tasks: TurnPendingWork,
     record_count: u64,
     first_created_at: Option<String>,
     file_mtime_ms: Option<i64>,
@@ -797,7 +800,7 @@ impl OfflineTurn {
                     reply.body.len() + text(&reply.question) + text(&reply.artifact_feedback)
                 })
         });
-        256 + bytes as u64
+        256 + bytes as u64 + turn.as_ref().map_or(0, |turn| turn.tasks.weight())
     }
 }
 
@@ -811,6 +814,7 @@ pub(crate) fn evict_idle_meta_cache(max_idle: std::time::Duration) {
     CONV_DB_META_CACHE.evict_idle(max_idle);
     OFFLINE_TRANSCRIPT_CACHE.evict_idle(max_idle);
     OFFLINE_DB_STEPS_CACHE.evict_idle(max_idle);
+    super::background::evict_idle_command_steps(max_idle);
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1259,7 +1263,7 @@ fn offline_origin_anchor(
     format!("id:{id}")
 }
 
-fn inspect_offline_transcript_cached(
+pub(super) fn inspect_offline_transcript_cached(
     store: &AntigravityPaths,
     id: &str,
 ) -> Result<Option<OfflineTurn>> {
@@ -1336,7 +1340,10 @@ fn inspect_offline_transcript_uncached(chosen: &Path) -> Result<Option<OfflineTu
     let mut first_created_at = None;
     let mut turn_start = 0usize;
     let mut turn_rows = Vec::new();
+    let mut tasks = TurnPendingWork::default();
+    let mut calls = TranscriptCalls::default();
     super::prompt::for_each_bounded_jsonl_row(&mut reader, |row| {
+        tasks.note_transcript_row(&mut calls, &row);
         if record_count == 0 {
             first_created_at = row["created_at"]
                 .as_str()
@@ -1446,6 +1453,7 @@ fn inspect_offline_transcript_uncached(chosen: &Path) -> Result<Option<OfflineTu
         });
     Ok(Some(OfflineTurn {
         is_subagent: false,
+        tasks,
         record_count,
         first_created_at,
         file_mtime_ms,
@@ -1565,10 +1573,23 @@ fn inspect_offline_db_steps_uncached(db_path: &Path) -> Result<Option<OfflineTur
         .filter(|(err_off, _)| *err_off <= max_offset)
         .and_then(|(_, txt)| txt)
         .unwrap_or_else(|| "主回合未能完成，请打开 Antigravity 查看详情。".into());
+    // The summary's own time moves on whenever a command ends later.
+    let reply_ended_ms = match &latest_planner {
+        Some(_) if crate::db::table_columns(&conn, "steps")?.contains("metadata") => conn
+            .query_row(
+                "SELECT metadata FROM steps WHERE step_type = 15 ORDER BY idx DESC LIMIT 1",
+                [],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )?
+            .and_then(|metadata| wire_timestamp(&metadata, 8))
+            .map(|at| at.as_millisecond()),
+        _ => None,
+    };
     let reply = latest_planner
         .filter(|(plan_off, _)| *plan_off <= max_offset)
         .map(|(plan_off, text)| OfflineReply {
             pos: (total - plan_off) as u64,
+            ts_ms: reply_ended_ms,
             ..OfflineReply::from_text(&text)
         });
     Ok(Some(OfflineTurn {
@@ -1718,11 +1739,14 @@ pub(crate) fn build_offline_stream_snapshot_with_raw_checked(
             None => return Ok(None),
         },
     };
-    let (event, settled_count) = if summary.archived {
+    let (mut event, settled_count) = if summary.archived {
         (None, turn.record_count)
     } else {
         offline_turn_event(&turn, &summary.status, raw_summary, fallback_ts_ms)
     };
+    if let Some(event) = event.as_mut().filter(|event| event.kind == "completion") {
+        event.background = super::background::offline_completion_is_held(store, id)?;
+    }
     Ok(Some(NativeStreamSnapshot {
         provider: NativeProvider::Antigravity,
         session_key: id.into(),
