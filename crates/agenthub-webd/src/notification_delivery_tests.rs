@@ -30,6 +30,14 @@ async fn native(
     super::native(load_config, db, &prepared, timeout).await
 }
 
+async fn current(config: &Config, db: &PanelDb, candidate: &Candidate) -> bool {
+    source_state(config, db, candidate, true).await == SourceState::Current
+}
+
+async fn retry_pending(config: &Config, db: &PanelDb) -> Result<()> {
+    retry_pending_with_config(db, &|| Ok(config.clone())).await
+}
+
 #[derive(Clone)]
 struct Reply {
     status: StatusCode,
@@ -2148,7 +2156,7 @@ async fn run_large_source_proof_keeps_retry_and_detects_rewrites(min_bytes: u64)
         .unwrap();
     rewrite.seek(SeekFrom::Start(proof.length / 2)).unwrap();
     rewrite.write_all(b"x").unwrap();
-    assert!(!same_source(&fixture.rollout, &proof));
+    assert!(!same_source(&fixture.rollout, &proof).unwrap());
 }
 
 #[tokio::test]

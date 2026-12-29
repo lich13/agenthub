@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    fs::Metadata,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -56,6 +57,18 @@ struct Candidate {
     target_fingerprint: String,
 }
 
+impl Candidate {
+    /// Whether this completion waits for the commands its turn left running.
+    fn held(&self) -> bool {
+        match &self.source {
+            Source::Codex { event, .. } => event.payload[CODEX_BACKGROUND_FIELD] == true,
+            Source::Native { delivery } => delivery.event.background,
+            Source::ClaudeHook { hook, .. } => hook.background == Some(true),
+            Source::Test | Source::GithubCi { .. } => false,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct SourceProof {
     identity: String,
@@ -72,69 +85,75 @@ fn codex_path(config: &Config, event: &ProbeBuiltEvent) -> Option<PathBuf> {
         .rollout_path
 }
 
-fn prefix_digest_checked(path: &Path, length: u64) -> Result<Option<String>> {
-    let Some((mut file, _)) = open_regular_nofollow_checked(path)? else {
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Digest of the first `length` bytes, or `None` when there are fewer.
+fn prefix_digest(file: &mut std::fs::File, length: u64) -> Result<Option<String>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut digest = Sha256::new();
+    let count = std::io::copy(&mut file.take(length), &mut digest)?;
+    Ok((count == length).then(|| hex::encode(digest.finalize())))
+}
+
+/// Proof of what a source holds now.
+fn source_proof(path: &Path, record_count: Option<u64>) -> Result<Option<SourceProof>> {
+    let Some((mut file, meta)) = open_regular(path)? else {
         return Ok(None);
     };
-    prefix_digest_from_open_file(&mut file, length)
-}
-
-fn prefix_digest(path: &Path, length: u64) -> Option<String> {
-    prefix_digest_checked(path, length).ok().flatten()
-}
-
-fn same_source_checked(path: &Path, proof: &SourceProof) -> Result<bool> {
-    let identity = match native_probe::file_identity(path) {
-        Ok(id) => id,
-        Err(err)
-            if err
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(false);
-        }
-        Err(err) => return Err(err),
-    };
-    if identity != proof.identity {
-        return Ok(false);
-    }
-    Ok(prefix_digest_checked(path, proof.length)?.as_deref() == Some(&proof.digest))
-}
-
-fn codex_fingerprint(config: &Config, event: &ProbeBuiltEvent) -> Option<SourceProof> {
-    let path = codex_path(config, event)?;
-    let identity = native_probe::file_identity(&path).ok()?;
-    let length = std::fs::metadata(&path).ok()?.len();
-    let digest = prefix_digest(&path, length)?;
-    Some(SourceProof {
+    let identity = native_probe::file_identity(path)?;
+    let length = meta.len();
+    Ok(prefix_digest(&mut file, length)?.map(|digest| SourceProof {
         identity,
         length,
         digest,
-        record_count: None,
-    })
+        record_count,
+    }))
+}
+
+/// Opens a source that is still the proven file and at most grew since.
+/// `None` means it no longer is; an error says nothing about it.
+fn open_proven(path: &Path, proof: &SourceProof) -> Result<Option<(std::fs::File, Metadata)>> {
+    let Some((mut file, meta)) = open_regular(path)? else {
+        return Ok(None);
+    };
+    match native_probe::file_identity(path) {
+        Ok(identity) if identity == proof.identity => {}
+        Ok(_) => return Ok(None),
+        Err(error) if is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same_file = std::fs::symlink_metadata(path)
+            .is_ok_and(|now| (now.dev(), now.ino()) == (meta.dev(), meta.ino()));
+        if !same_file {
+            return Ok(None);
+        }
+    }
+    let proven = prefix_digest(&mut file, proof.length)?.as_deref() == Some(&proof.digest);
+    Ok(proven.then_some((file, meta)))
+}
+
+fn same_source(path: &Path, proof: &SourceProof) -> Result<bool> {
+    Ok(open_proven(path, proof)?.is_some())
+}
+
+fn codex_fingerprint(config: &Config, event: &ProbeBuiltEvent) -> Option<SourceProof> {
+    source_proof(&codex_path(config, event)?, None).ok()?
 }
 
 fn claude_proof(
     hook: &super::claude_hook::HookEvent,
-    context: &agenthub_core::claude::ClaudeNotificationContext,
+    context: &ClaudeNotificationContext,
 ) -> Result<SourceProof> {
-    let length = std::fs::metadata(&hook.path)?.len();
-    anyhow::ensure!(
-        native_probe::file_identity(&hook.path).ok().as_deref() == Some(&context.stream.identity),
-        "source changed"
-    );
-    Ok(SourceProof {
-        identity: context.stream.identity.clone(),
-        length,
-        digest: prefix_digest(&hook.path, length)
-            .ok_or_else(|| anyhow::anyhow!("source proof pending"))?,
-        record_count: Some(context.stream.record_count),
-    })
-}
-
-fn same_source(path: &Path, proof: &SourceProof) -> bool {
-    native_probe::file_identity(path).ok().as_deref() == Some(&proof.identity)
-        && prefix_digest(path, proof.length).as_deref() == Some(&proof.digest)
+    source_proof(&hook.path, Some(context.stream.record_count))?
+        .filter(|proof| proof.identity == context.stream.identity)
+        .ok_or_else(|| anyhow::anyhow!("source changed"))
 }
 
 fn target_fingerprint(config: &Config, secret: &[u8]) -> String {
@@ -277,12 +296,18 @@ fn build_codex_candidate(
     Ok((key, candidate))
 }
 
-fn existing_codex_outcome(db: &PanelDb, key: &str, enabled: bool) -> Result<ProbeBarkOutcome> {
+fn stored_outcome(db: &PanelDb, key: &str) -> Result<Option<ProbeBarkOutcome>> {
     Ok(db
         .notification_delivery_outcome(key)?
-        .and_then(|v| serde_json::from_value(v).ok())
-        .filter(|v: &ProbeBarkOutcome| !v.sent && !v.skipped)
-        .unwrap_or_else(|| ProbeBarkOutcome::skipped("dedupe", enabled, true, true)))
+        .and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// The outcome of an event this call does not send itself: how far the queue
+/// got with it, or a duplicate once it is settled.
+fn queued_outcome(db: &PanelDb, key: &str) -> Result<ProbeBarkOutcome> {
+    Ok(stored_outcome(db, key)?
+        .filter(|outcome| !outcome.sent && !outcome.skipped)
+        .unwrap_or_else(|| ProbeBarkOutcome::skipped("dedupe", true, true, true)))
 }
 
 pub(crate) async fn codex_with_claims(
@@ -357,7 +382,7 @@ pub(crate) async fn codex_with_claims(
         *fingerprint = proof;
     }
     let candidate_value = serde_json::to_value(&candidate)?;
-    let held = event.payload[CODEX_BACKGROUND_FIELD] == true;
+    let held = candidate.held();
     let (feedback_claimed, dedupe_claimed, staged) = db.claim_and_stage_codex_delivery(
         feedback_key,
         &event.dedupe_namespace,
@@ -378,11 +403,7 @@ pub(crate) async fn codex_with_claims(
         ));
     }
     if held || !staged {
-        return Ok((
-            feedback_claimed,
-            dedupe_claimed,
-            existing_codex_outcome(db, &key, enabled)?,
-        ));
+        return Ok((feedback_claimed, dedupe_claimed, queued_outcome(db, &key)?));
     }
     let bark = process(load_config, db, &key, &candidate, timeout, false).await?;
     Ok((feedback_claimed, dedupe_claimed, bark))
@@ -685,7 +706,7 @@ async fn process_claude_hook(
         }
         let proof = match original_proof {
             Some(proof) => {
-                anyhow::ensure!(same_source(&hook.path, &proof), "source changed");
+                anyhow::ensure!(same_source(&hook.path, &proof)?, "source changed");
                 proof
             }
             None => claude_proof(&hook, &context)?,
@@ -696,15 +717,18 @@ async fn process_claude_hook(
     let (hook, context, proof, state) = match resolved {
         Ok(Ok(value)) => value,
         _ => {
-            db.finish_notification_delivery(&lease, &json!({"sent":false,"skipped":false,"retryable":true,"uncertain":false,"reason":"claude_identity_pending","error_category":"source_pending"}))?;
+            let outcome = pending_outcome("claude_identity_pending");
+            db.finish_notification_delivery(&lease, &confirmation(&outcome)?)?;
             return Ok(());
         }
     };
     if state != ClaudeNotificationState::Current {
-        let outcome = claude_source_outcome(state, true, true);
-        let mut value = serde_json::to_value(&outcome)?;
-        value["retryable"] = json!(outcome.retryable);
-        db.finish_notification_delivery(&lease, &value)?;
+        let outcome = if state == ClaudeNotificationState::Pending {
+            pending_outcome("claude_terminal_pending")
+        } else {
+            ProbeBarkOutcome::skipped("claude_event_obsolete", true, true, true)
+        };
+        db.finish_notification_delivery(&lease, &confirmation(&outcome)?)?;
         return Ok(());
     }
     let prompt = hook.prompt_id.as_deref().unwrap_or("");
@@ -759,7 +783,7 @@ async fn process_claude_hook(
         instance_id: candidate.instance_id.clone(),
         target_fingerprint: candidate.target_fingerprint.clone(),
     };
-    let held = matches!(&candidate.source, Source::ClaudeHook { hook, .. } if hook.background == Some(true));
+    let held = candidate.held();
     let config = &latest_config(load_config)?;
     let staged = if event_enabled(config, &candidate) {
         db.stage_notification_delivery_with_aliases(
@@ -825,8 +849,7 @@ async fn deliver(
             false,
         ));
     }
-    let held =
-        matches!(&candidate.source, Source::Native { delivery } if delivery.event.background);
+    let held = candidate.held();
     let staged = db.stage_notification_delivery_with_aliases(
         key,
         candidate.event_ms,
@@ -835,11 +858,7 @@ async fn deliver(
         held,
     )?;
     if held || !staged {
-        return Ok(db
-            .notification_delivery_outcome(key)?
-            .and_then(|v| serde_json::from_value(v).ok())
-            .filter(|v: &ProbeBarkOutcome| !v.sent && !v.skipped)
-            .unwrap_or_else(|| ProbeBarkOutcome::skipped("dedupe", enabled, true, true)));
+        return queued_outcome(db, key);
     }
     process(load_config, db, key, candidate, timeout, false).await
 }
@@ -851,6 +870,52 @@ fn latest_config(load_config: &ConfigLoader<'_>) -> Result<Config> {
     load_config().map_err(|_| anyhow::anyhow!("notification configuration unavailable"))
 }
 
+/// What the source says about a claimed delivery.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceState {
+    Current,
+    Obsolete,
+    /// Not readable or not settled yet; the queue shows this reason while it
+    /// retries.
+    Pending(&'static str),
+}
+
+impl SourceState {
+    fn claude(state: ClaudeNotificationState) -> Self {
+        match state {
+            ClaudeNotificationState::Current => Self::Current,
+            ClaudeNotificationState::Obsolete => Self::Obsolete,
+            ClaudeNotificationState::Pending => Self::Pending("claude_terminal_pending"),
+        }
+    }
+
+    fn read(current: Result<bool>, pending: &'static str) -> Self {
+        match current {
+            Ok(true) => Self::Current,
+            Ok(false) => Self::Obsolete,
+            Err(_) => Self::Pending(pending),
+        }
+    }
+}
+
+fn pending_outcome(reason: &str) -> ProbeBarkOutcome {
+    ProbeBarkOutcome {
+        skipped: false,
+        retryable: true,
+        error_category: Some("source_pending".into()),
+        ..ProbeBarkOutcome::skipped(reason, true, true, true)
+    }
+}
+
+fn confirmation(outcome: &ProbeBarkOutcome) -> Result<Value> {
+    let mut value = serde_json::to_value(outcome)?;
+    value["retryable"] = json!(outcome.retryable);
+    value["retry_after_ms"] = json!(outcome.retry_after_ms);
+    value["uncertain"] = json!(outcome.uncertain);
+    Ok(value)
+}
+
+/// `revalidate` rereads a source that was just built; retries always do.
 async fn process(
     load_config: &ConfigLoader<'_>,
     db: &PanelDb,
@@ -863,49 +928,28 @@ async fn process(
     let mut latest = None;
     loop {
         let checked_config = latest_config(load_config)?;
+        let notifications_enabled = checked_config.probe.notifications.enabled;
         let Some(lease) = db.claim_notification_delivery(key)? else {
-            return Ok(db
-                .notification_delivery_outcome(key)?
-                .and_then(|v| serde_json::from_value(v).ok())
-                .or(latest)
-                .unwrap_or_else(|| {
-                    ProbeBarkOutcome::skipped(
-                        "dedupe",
-                        checked_config.probe.notifications.enabled,
-                        true,
-                        true,
-                    )
-                }));
+            return Ok(stored_outcome(db, key)?.or(latest).unwrap_or_else(|| {
+                ProbeBarkOutcome::skipped("dedupe", notifications_enabled, true, true)
+            }));
         };
-        let claude_state = claude_source_state(db, candidate).await;
-        let native_state = if claude_state.is_some() {
-            None
-        } else {
-            native_source_state(candidate).await
-        };
-        let current_check = if claude_state.is_none()
-            && native_state.is_none()
-            && (revalidate || lease.chunk_attempts > 1)
-        {
-            Some(current_state(&checked_config, db, candidate).await)
-        } else {
-            None
-        };
-        let valid_source = match claude_state {
-            Some(state) => state != ClaudeNotificationState::Obsolete,
-            None if native_state.is_some() => !matches!(native_state, Some(Ok(false))),
-            None => !matches!(current_check, Some(Ok(false))),
-        };
+        let recheck = revalidate || lease.chunk_attempts > 1;
+        let mut state = source_state(&checked_config, db, candidate, recheck).await;
         // Source checks can yield while a scan runs. Refresh again before any HTTP
         // request, including another segment of the same queued notification.
         let mut config = latest_config(load_config)?;
-        if config.probe.notifications.enabled != checked_config.probe.notifications.enabled {
+        if config.probe.notifications.enabled != notifications_enabled {
             config = db.sync_notification_channels_from_config(&|| latest_config(load_config))?;
         }
-        let valid_source = valid_source
-            && (!matches!(&candidate.source, Source::Codex { .. })
-                || config.codex.home == checked_config.codex.home);
+        if matches!(&candidate.source, Source::Codex { .. })
+            && config.codex.home != checked_config.codex.home
+        {
+            state = SourceState::Obsolete;
+        }
         let config = &config;
+        let enabled = config.probe.notifications.enabled;
+        let expired = || ProbeBarkOutcome::skipped("delivery_lease_expired", enabled, true, true);
         let secret = db
             .get_secret_setting_bytes(PROBE_BARK_DEVICE_KEY_SETTING)?
             .unwrap_or_default();
@@ -914,66 +958,24 @@ async fn process(
             .legacy_chunks
             .as_deref()
             .unwrap_or_else(|| std::slice::from_ref(&candidate.request.body));
-        let outcome = if !config.probe.notifications.enabled
+        let outcome = if !enabled
             || !event_enabled(config, candidate)
             || !valid_target
-            || !valid_source
+            || state == SourceState::Obsolete
         {
             ProbeBarkOutcome::skipped(
                 "source_changed_or_disabled",
-                config.probe.notifications.enabled,
+                enabled,
                 false,
                 !secret.is_empty(),
             )
         } else if secret.is_empty() {
-            ProbeBarkOutcome::skipped(
-                "device_key_missing",
-                config.probe.notifications.enabled,
-                true,
-                false,
-            )
-        } else if claude_state == Some(ClaudeNotificationState::Pending)
-            || matches!(native_state, Some(Err(_)))
-            || matches!(current_check, Some(Err(_)))
-        {
-            let mut outcome = claude_source_outcome(ClaudeNotificationState::Pending, true, true);
-            if native_state.is_some() {
-                outcome.reason = Some("native_source_pending".into());
-            } else if current_check.is_some() {
-                outcome.reason = Some(
-                    if matches!(&candidate.source, Source::GithubCi { .. }) {
-                        "ci_source_pending"
-                    } else {
-                        "codex_source_pending"
-                    }
-                    .into(),
-                );
-            }
-            outcome
-        } else if matches!(&candidate.source, Source::Native { delivery } if delivery.provider == native_probe::NativeProvider::Claude && delivery.event.prompt_id.is_none())
-            && super::claude_hook::config_path().is_some_and(super::claude_hook::installed)
-        {
-            // Missing native promptId is not a license to use message uuid as
-            // hook identity. Keep it in the existing bounded retry queue.
-            let mut pending =
-                ProbeBarkOutcome::skipped("claude_identity_pending", true, true, true);
-            pending.skipped = false;
-            pending.retryable = true;
-            pending.error_category = Some("source_pending".into());
-            pending
+            ProbeBarkOutcome::skipped("device_key_missing", enabled, true, false)
+        } else if let SourceState::Pending(reason) = state {
+            pending_outcome(reason)
         } else if let Some(chunk) = parts.get(lease.chunk_index) {
             let Some(remaining_ms) = db.notification_delivery_lease_remaining_ms(&lease)? else {
-                return Ok(db
-                    .notification_delivery_outcome(key)?
-                    .and_then(|value| serde_json::from_value(value).ok())
-                    .unwrap_or_else(|| {
-                        ProbeBarkOutcome::skipped(
-                            "delivery_lease_expired",
-                            config.probe.notifications.enabled,
-                            true,
-                            true,
-                        )
-                    }));
+                return Ok(stored_outcome(db, key)?.unwrap_or_else(expired));
             };
             let id = hex::encode(Sha256::digest(format!(
                 "{}\0{}\0{}",
@@ -995,34 +997,14 @@ async fn process(
             )
             .await
         } else {
-            ProbeBarkOutcome::skipped(
-                "invalid_retry_context",
-                config.probe.notifications.enabled,
-                false,
-                true,
-            )
+            ProbeBarkOutcome::skipped("invalid_retry_context", enabled, false, true)
         };
-        let chunk_accepted = outcome.sent;
-        let mut confirmation = serde_json::to_value(&outcome)?;
-        confirmation["retryable"] = json!(outcome.retryable);
-        confirmation["retry_after_ms"] = json!(outcome.retry_after_ms);
-        confirmation["uncertain"] = json!(outcome.uncertain);
-        let Some(value) = db.finish_notification_delivery(&lease, &confirmation)? else {
-            return Ok(db
-                .notification_delivery_outcome(key)?
-                .and_then(|value| serde_json::from_value(value).ok())
-                .unwrap_or_else(|| {
-                    ProbeBarkOutcome::skipped(
-                        "delivery_lease_expired",
-                        config.probe.notifications.enabled,
-                        true,
-                        true,
-                    )
-                }));
+        let Some(value) = db.finish_notification_delivery(&lease, &confirmation(&outcome)?)? else {
+            return Ok(stored_outcome(db, key)?.unwrap_or_else(expired));
         };
         let result: ProbeBarkOutcome = serde_json::from_value(value)?;
         if result.status.as_deref() != Some("waiting_retry")
-            || !chunk_accepted
+            || !outcome.sent
             || started.elapsed() >= timeout
         {
             return Ok(result);
@@ -1071,8 +1053,8 @@ pub(crate) async fn test(config_path: &Path, db: &PanelDb) -> Result<ProbeBarkOu
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
         retry_pending_with_config(db, &load_config).await?;
-        if let Some(value) = db.notification_delivery_outcome(&key)? {
-            outcome = serde_json::from_value(value)?;
+        if let Some(stored) = stored_outcome(db, &key)? {
+            outcome = stored;
         }
     }
     Ok(outcome)
@@ -1082,69 +1064,86 @@ pub(crate) async fn test(config_path: &Path, db: &PanelDb) -> Result<ProbeBarkOu
 #[path = "notification_delivery_tests.rs"]
 mod tests;
 
-fn claude_source_outcome(
-    state: ClaudeNotificationState,
-    enabled: bool,
-    configured: bool,
-) -> ProbeBarkOutcome {
-    let mut outcome = ProbeBarkOutcome::skipped(
-        if state == ClaudeNotificationState::Pending {
-            "claude_terminal_pending"
-        } else {
-            "claude_event_obsolete"
-        },
-        enabled,
-        false,
-        configured,
-    );
-    if state == ClaudeNotificationState::Pending {
-        outcome.skipped = false;
-        outcome.retryable = true;
-        outcome.error_category = Some("source_pending".into());
-    }
-    outcome
-}
-
-async fn claude_source_state(
+/// Codex and CI events are only read again when `recheck` asks for it: the
+/// caller of a first delivery has just read them.
+async fn source_state(
+    config: &Config,
     db: &PanelDb,
     candidate: &Candidate,
-) -> Option<ClaudeNotificationState> {
-    use ClaudeNotificationState::*;
+    recheck: bool,
+) -> SourceState {
     match &candidate.source {
         Source::ClaudeHook {
             hook,
-            proof,
-            verified,
+            proof: Some(proof),
+            verified: true,
         } => {
-            let (hook, proof, verified) = (hook.clone(), proof.clone(), *verified);
-            Some(
+            let (hook, proof) = (hook.clone(), proof.clone());
+            SourceState::claude(
                 agenthub_core::read_tasks::spawn_blocking(move || {
-                    if !verified {
-                        return Obsolete;
+                    if !same_source(&hook.path, &proof)? {
+                        return Ok(ClaudeNotificationState::Obsolete);
                     }
-                    let Some(p) = proof.as_ref() else {
-                        return Obsolete;
-                    };
-                    match same_source_checked(&hook.path, p) {
-                        Ok(true) => {}
-                        Ok(false) => return Obsolete,
-                        Err(_) => return Pending,
-                    }
-                    let Ok(context) = super::claude_hook::context(&hook) else {
-                        return Pending;
-                    };
-                    hook.state(&context, p.record_count)
+                    let context = super::claude_hook::context(&hook)?;
+                    anyhow::Ok(hook.state(&context, proof.record_count))
                 })
                 .await
-                .unwrap_or(Pending),
+                .map_err(anyhow::Error::from)
+                .flatten()
+                .unwrap_or(ClaudeNotificationState::Pending),
             )
         }
+        Source::ClaudeHook { .. } => SourceState::Obsolete,
         Source::Native { delivery }
             if delivery.provider == native_probe::NativeProvider::Claude =>
         {
-            Some(claude_native_state(db, delivery).await.unwrap_or(Pending))
+            match claude_native_state(db, delivery).await {
+                // Missing native promptId is not a license to use message uuid as
+                // hook identity. Keep it in the existing bounded retry queue.
+                Ok(ClaudeNotificationState::Current)
+                    if delivery.event.prompt_id.is_none()
+                        && super::claude_hook::config_path()
+                            .is_some_and(super::claude_hook::installed) =>
+                {
+                    SourceState::Pending("claude_identity_pending")
+                }
+                state => SourceState::claude(state.unwrap_or(ClaudeNotificationState::Pending)),
+            }
         }
-        _ => None,
+        Source::Native { delivery } => SourceState::read(
+            native_source_current(delivery).await,
+            "native_source_pending",
+        ),
+        Source::GithubCi { event } if recheck => {
+            let (config, db, event) = (config.clone(), db.clone(), event.clone());
+            let current = agenthub_core::read_tasks::spawn_blocking(move || {
+                agenthub_core::github_ci::event_current(&db, &config, &event)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .flatten();
+            SourceState::read(current, "ci_source_pending")
+        }
+        Source::Codex {
+            event,
+            fingerprint,
+            original_body,
+        } if recheck => {
+            let (config, db) = (config.clone(), db.clone());
+            let fingerprint = fingerprint.clone();
+            let mut event = (**event).clone();
+            event.bark_body = original_body
+                .clone()
+                .unwrap_or_else(|| candidate.request.body.clone());
+            let current = agenthub_core::read_tasks::spawn_blocking(move || {
+                codex_source_current(&config, &db, event, fingerprint.as_ref())
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .flatten();
+            SourceState::read(current, "codex_source_pending")
+        }
+        Source::Test | Source::GithubCi { .. } | Source::Codex { .. } => SourceState::Current,
     }
 }
 
@@ -1218,265 +1217,172 @@ pub(super) async fn claude_handover(
     .await?
 }
 
-async fn native_source_state(candidate: &Candidate) -> Option<Result<bool>> {
-    let Source::Native { delivery } = &candidate.source else {
-        return None;
-    };
-    if delivery.provider == native_probe::NativeProvider::Claude {
-        return None;
-    }
+async fn native_source_current(delivery: &NativeDelivery) -> Result<bool> {
     if delivery.provider.local_only() && !cfg!(target_os = "macos") {
-        return Some(Ok(false));
+        return Ok(false);
     }
-    Some(
-        if delivery.provider == native_probe::NativeProvider::Antigravity {
-            super::antigravity::source_current(delivery).await
-        } else {
-            let target = delivery.clone();
-            agenthub_core::read_tasks::spawn_blocking(move || {
-                native_probe::scan_event(
-                    target.provider,
-                    &target.session_key,
-                    &target.thread_id,
-                    &target.event,
-                )
-            })
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result)
-            .and_then(|scan| super::provider_monitor::native_event_current(&scan, delivery))
-        },
-    )
-}
-
-#[cfg(test)]
-async fn current(config: &Config, db: &PanelDb, candidate: &Candidate) -> bool {
-    current_state(config, db, candidate).await.unwrap_or(false)
-}
-
-async fn current_state(config: &Config, db: &PanelDb, candidate: &Candidate) -> Result<bool> {
-    let (config, db, candidate) = (config.clone(), db.clone(), candidate.clone());
-    agenthub_core::read_tasks::spawn_blocking(move || {
-        current_snapshot_state(&config, &db, &candidate)
+    if delivery.provider == native_probe::NativeProvider::Antigravity {
+        return super::antigravity::source_current(delivery).await;
+    }
+    let target = delivery.clone();
+    let scan = agenthub_core::read_tasks::spawn_blocking(move || {
+        native_probe::scan_event(
+            target.provider,
+            &target.session_key,
+            &target.thread_id,
+            &target.event,
+        )
     })
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(|res| res)
+    .await??;
+    super::provider_monitor::native_event_current(&scan, delivery)
 }
 
-fn open_regular_nofollow_checked(
-    path: &Path,
-) -> Result<Option<(std::fs::File, std::fs::Metadata)>> {
-    let lmeta = match std::fs::symlink_metadata(path) {
+/// `None` when nothing or no regular file is there, or it was replaced while
+/// opening it.
+fn open_regular(path: &Path) -> Result<Option<(std::fs::File, Metadata)>> {
+    let named = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
     };
-    if !lmeta.is_file() || lmeta.file_type().is_symlink() {
+    if !named.is_file() {
         return Ok(None);
     }
     let file = match agenthub_core::file_stamp::open_regular_nofollow(path) {
         Ok(file) => file,
-        Err(err) => {
-            if err
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
-                || matches!(
-                    std::fs::symlink_metadata(path),
-                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound
-                )
-                || std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-            {
-                return Ok(None);
-            }
-            return Err(err);
+        Err(error) => {
+            let replaced = match std::fs::symlink_metadata(path) {
+                Ok(now) => now.file_type().is_symlink(),
+                Err(now) => now.kind() == std::io::ErrorKind::NotFound,
+            };
+            return if replaced || is_not_found(&error) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
         }
     };
-    let fmeta = file.metadata()?;
-    if !fmeta.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Ok(None);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino()) {
+        if (meta.dev(), meta.ino()) != (named.dev(), named.ino()) {
             return Ok(None);
         }
     }
-    Ok(Some((file, fmeta)))
+    Ok(Some((file, meta)))
 }
 
-fn prefix_digest_from_open_file(file: &mut std::fs::File, length: u64) -> Result<Option<String>> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut reader = file.take(length);
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 32768];
-    let mut count = 0;
-    loop {
-        let size = reader.read(&mut buffer)?;
-        if size == 0 {
-            break;
-        }
-        count += size as u64;
-        digest.update(&buffer[..size]);
+fn codex_source_current(
+    config: &Config,
+    db: &PanelDb,
+    event: ProbeBuiltEvent,
+    proof: Option<&SourceProof>,
+) -> Result<bool> {
+    let (Some(id), Some(proof)) = (event.thread_id.as_deref(), proof) else {
+        return Ok(false);
+    };
+    let paths = codex::resolve_codex_paths(&config.codex.home).codex_paths();
+    if codex::codex_task_identity(&paths, id)?
+        .suppression_reason()
+        .is_some()
+    {
+        return Ok(false);
     }
-    Ok((count == length).then(|| hex::encode(digest.finalize())))
-}
-
-fn current_snapshot_state(config: &Config, db: &PanelDb, candidate: &Candidate) -> Result<bool> {
-    match &candidate.source {
-        Source::Test => Ok(true),
-        Source::GithubCi { event } => agenthub_core::github_ci::event_current(db, config, event),
-        Source::Native { .. } => unreachable!("native source checked above"),
-        Source::ClaudeHook { .. } => unreachable!("Claude source checked above"),
-        Source::Codex {
-            event,
-            fingerprint,
-            original_body,
-        } => {
-            let Some(id) = event.thread_id.as_deref() else {
+    let Some(path) =
+        codex::notification_thread_header(&paths, id)?.and_then(|thread| thread.rollout_path)
+    else {
+        return Ok(false);
+    };
+    let Some((mut file, meta)) = open_proven(&path, proof)? else {
+        return Ok(false);
+    };
+    let mut tail = String::new();
+    if !codex::is_compressed_rollout_path(&path) {
+        file.seek(SeekFrom::Start(proof.length))?;
+        file.take(2 * 1024 * 1024 + 1).read_to_string(&mut tail)?;
+        if !tail.is_empty() && !tail.ends_with('\n') && tail.len() <= 2 * 1024 * 1024 {
+            anyhow::bail!("codex tail flush pending");
+        }
+    } else if meta.len() != proof.length {
+        return Ok(false);
+    }
+    if event.payload["question_tool"] == "request_user_input_async"
+        || event.payload["body_source"] == "assistant_question"
+    {
+        if event.payload["question_tool"] == "request_user_input_async" {
+            let _ = codex::rollout_async_questions(&path)?;
+        } else {
+            let _ = codex::rollout_pending_feedback(&path)?;
+        }
+        let prepared = async_question_monitor::prepare_event(config, db, event)
+            .and_then(|e| question_monitor::prepare_event(config, db, e))?;
+        Ok(prepared.suppression_reason.is_none())
+    } else {
+        let pending_question = event.payload["body_source"] == "request_user_input";
+        if pending_question {
+            let Some((turn, call)) = event.turn_id.as_deref().zip(
+                event.payload["call_id"]
+                    .as_str()
+                    .or(event.payload["item_id"].as_str()),
+            ) else {
                 return Ok(false);
             };
-            let paths = codex::resolve_codex_paths(&config.codex.home).codex_paths();
-            if codex::codex_task_identity(&paths, id)?
-                .suppression_reason()
-                .is_some()
+            if !matches!(
+                codex::rollout_request_user_input_state(&path, turn, call)?,
+                codex::RolloutRequestUserInputState::Pending
+            ) {
+                return Ok(false);
+            }
+        } else if event.payload["body_source"] == "proposed_plan" {
+            let Some(selection) = codex::rollout_hook_stop_message_selection(&path, None)? else {
+                return Ok(false);
+            };
+            if selection.selected_turn_id != event.turn_id
+                || !matches!(
+                    selection.source.as_str(),
+                    "request_user_input" | "proposed_plan"
+                )
             {
                 return Ok(false);
-            }
-            let Some(proof) = fingerprint else {
-                return Ok(false);
-            };
-            let Some(thread) = codex::notification_thread_header(&paths, id)? else {
-                return Ok(false);
-            };
-            let Some(path) = thread.rollout_path else {
-                return Ok(false);
-            };
-            let Some((mut file, meta)) = open_regular_nofollow_checked(&path)? else {
-                return Ok(false);
-            };
-            let cur_identity = match native_probe::file_identity(&path) {
-                Ok(identity) => identity,
-                Err(err)
-                    if err
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound) =>
-                {
-                    return Ok(false);
-                }
-                Err(err) => return Err(err),
-            };
-            if cur_identity != proof.identity {
-                return Ok(false);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let still_same = std::fs::symlink_metadata(&path).ok().is_some_and(|m| {
-                    !m.file_type().is_symlink() && (m.dev(), m.ino()) == (meta.dev(), meta.ino())
-                });
-                if !still_same {
-                    return Ok(false);
-                }
-            }
-            let Some(digest) = prefix_digest_from_open_file(&mut file, proof.length)? else {
-                return Ok(false);
-            };
-            if digest != proof.digest {
-                return Ok(false);
-            }
-            let mut tail = String::new();
-            if !codex::is_compressed_rollout_path(&path) {
-                file.seek(SeekFrom::Start(proof.length))?;
-                file.take(2 * 1024 * 1024 + 1).read_to_string(&mut tail)?;
-                if !tail.is_empty() && !tail.ends_with('\n') && tail.len() <= 2 * 1024 * 1024 {
-                    anyhow::bail!("codex tail flush pending");
-                }
-            } else if meta.len() != proof.length {
-                return Ok(false);
-            }
-            let mut event = (**event).clone();
-            event.bark_body = original_body
-                .clone()
-                .unwrap_or_else(|| candidate.request.body.clone());
-            if event.payload["question_tool"] == "request_user_input_async"
-                || event.payload["body_source"] == "assistant_question"
-            {
-                if event.payload["question_tool"] == "request_user_input_async" {
-                    let _ = codex::rollout_async_questions(&path)?;
-                } else {
-                    let _ = codex::rollout_pending_feedback(&path)?;
-                }
-                let prepared = async_question_monitor::prepare_event(config, db, event)
-                    .and_then(|e| question_monitor::prepare_event(config, db, e))?;
-                Ok(prepared.suppression_reason.is_none() && event_enabled(config, candidate))
-            } else {
-                let pending_question = event.payload["body_source"] == "request_user_input";
-                if pending_question {
-                    let Some((turn, call)) = event.turn_id.as_deref().zip(
-                        event.payload["call_id"]
-                            .as_str()
-                            .or(event.payload["item_id"].as_str()),
-                    ) else {
-                        return Ok(false);
-                    };
-                    if !matches!(
-                        codex::rollout_request_user_input_state(&path, turn, call)?,
-                        codex::RolloutRequestUserInputState::Pending
-                    ) {
-                        return Ok(false);
-                    }
-                } else if event.payload["body_source"] == "proposed_plan" {
-                    let Some(selection) = codex::rollout_hook_stop_message_selection(&path, None)?
-                    else {
-                        return Ok(false);
-                    };
-                    if selection.selected_turn_id != event.turn_id
-                        || !matches!(
-                            selection.source.as_str(),
-                            "request_user_input" | "proposed_plan"
-                        )
-                    {
-                        return Ok(false);
-                    }
-                }
-                // Only append-only, unrelated records may leave an older notification current.
-                if tail.len() > 2 * 1024 * 1024 {
-                    return Ok(false);
-                }
-                Ok(tail
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .all(|line| {
-                        let Ok(row) = serde_json::from_str::<Value>(line) else {
-                            return false;
-                        };
-                        let payload = row.get("payload").unwrap_or(&row);
-                        let kind = payload["type"]
-                            .as_str()
-                            .or(row["type"].as_str())
-                            .unwrap_or("");
-                        let outer = row["type"].as_str().unwrap_or("");
-                        let turn = payload["turn_id"].as_str().or(payload["turnId"].as_str());
-                        !matches!(
-                            kind,
-                            "task_started"
-                                | "turn_started"
-                                | "turn/started"
-                                | "turn_aborted"
-                                | "turn_cancelled"
-                                | "turn/aborted"
-                                | "turn/cancelled"
-                                | "user_message"
-                        ) && (pending_question
-                            || !matches!(kind, "function_call" | "custom_tool_call"))
-                            && payload["role"] != "user"
-                            && !(outer == "turn_context"
-                                && turn.is_some_and(|id| Some(id) != event.turn_id.as_deref()))
-                    }))
             }
         }
+        // Only append-only, unrelated records may leave an older notification current.
+        if tail.len() > 2 * 1024 * 1024 {
+            return Ok(false);
+        }
+        Ok(tail
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .all(|line| {
+                let Ok(row) = serde_json::from_str::<Value>(line) else {
+                    return false;
+                };
+                let payload = row.get("payload").unwrap_or(&row);
+                let kind = payload["type"]
+                    .as_str()
+                    .or(row["type"].as_str())
+                    .unwrap_or("");
+                let outer = row["type"].as_str().unwrap_or("");
+                let turn = payload["turn_id"].as_str().or(payload["turnId"].as_str());
+                !matches!(
+                    kind,
+                    "task_started"
+                        | "turn_started"
+                        | "turn/started"
+                        | "turn_aborted"
+                        | "turn_cancelled"
+                        | "turn/aborted"
+                        | "turn/cancelled"
+                        | "user_message"
+                ) && (pending_question || !matches!(kind, "function_call" | "custom_tool_call"))
+                    && payload["role"] != "user"
+                    && !(outer == "turn_context"
+                        && turn.is_some_and(|id| Some(id) != event.turn_id.as_deref()))
+            }))
     }
 }
 
@@ -1635,9 +1541,4 @@ pub(crate) async fn retry_pending_with_config(
         .await?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-async fn retry_pending(config: &Config, db: &PanelDb) -> Result<()> {
-    retry_pending_with_config(db, &|| Ok(config.clone())).await
 }

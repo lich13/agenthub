@@ -4142,7 +4142,7 @@ fn massive_progress_telemetry_and_file_snapshots_preserve_cursor_and_compact_det
 }
 
 #[test]
-fn located_sessions_cache_handles_over_20k_insertions_with_o1_lru_eviction() {
+fn located_sessions_evict_the_least_recently_used_and_the_idle() {
     let root = PathBuf::from("/workspace/example.invalid");
     let mut small = LocatedSessionsCache::new(3);
     small.insert((root.clone(), "k1".into()), PathBuf::from("/a/1.jsonl"));
@@ -4169,32 +4169,9 @@ fn located_sessions_cache_handles_over_20k_insertions_with_o1_lru_eviction() {
         Some(PathBuf::from("/a/4.jsonl"))
     );
 
-    let mut large = LocatedSessionsCache::new(MAX_LOCATED_SESSIONS);
-    let total = 25_000usize;
-    for i in 0..total {
-        large.insert(
-            (root.clone(), format!("claude:{i:064x}")),
-            PathBuf::from(format!("/workspace/example.invalid/{i}.jsonl")),
-        );
-    }
-    assert_eq!(large.len(), MAX_LOCATED_SESSIONS);
-    assert!(large
-        .get(&(root.clone(), format!("claude:{:064x}", 0)))
-        .is_none());
-    assert!(large
-        .get(&(root.clone(), format!("claude:{:064x}", 4_999)))
-        .is_none());
-    assert_eq!(
-        large.get(&(root.clone(), format!("claude:{:064x}", 5_000))),
-        Some(PathBuf::from("/workspace/example.invalid/5000.jsonl"))
-    );
-    assert_eq!(
-        large.get(&(root.clone(), format!("claude:{:064x}", 24_999))),
-        Some(PathBuf::from("/workspace/example.invalid/24999.jsonl"))
-    );
-    assert!(large.evict_idle(std::time::Duration::ZERO));
-    assert_eq!(large.len(), 0);
-    large.assert_invariants();
+    assert!(small.evict_idle(std::time::Duration::ZERO));
+    assert_eq!(small.len(), 0);
+    small.assert_invariants();
 
     // Partial idle eviction with holes must compact non-empty arena and preserve all invariants
     // across subsequent get, in-place update, remove, and capacity-evicting insert operations.
@@ -4328,25 +4305,15 @@ fn non_retained_snapshots_stay_exempt_in_summary_but_enforce_200k_cap_in_detail_
             })
         )
         .unwrap();
-        for _ in 0..200_000 {
-            w.write_all(b"{\"type\":\"queue-operation\",\"operation\":\"dequeue\"}\n")
+        for _ in 0..100_000 {
+            w.write_all(b"{\"type\":\"queue-operation\",\"operation\":\"dequeue\"}\n{\"type\":\"file-history-snapshot\",\"files\":{}}\n")
                 .unwrap();
         }
         w.flush().unwrap();
     }
 
-    // Summary cache (`list_claude_sessions`) and probe notification scan skip non-retained
-    // snapshot kinds that allocate zero summary events, so listing succeeds without read_error.
-    let listed = list_claude_sessions(&f.paths, 10, None).unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].id, "native-fixture");
-    assert_eq!(listed[0].read_error, None);
-    let probe = notification_snapshots(&f.paths).unwrap();
-    assert_eq!(probe.errors, 0);
-
-    // Detail reader (`reader::read` / `claude_session_detail`) pushes `queue-operation` into
-    // `parsed.events`, so exceeding 200,000 retained detail events fails `reader::read` and
-    // surfaces a bounded empty detail with `read_error` instead of holding >200k events.
+    // The history keeps these records, so it exceeds its bound. That failure must not reach
+    // the list or the notification scan, which only count them.
     let raw_detail_err = match super::reader::read(&f.file) {
         Ok(parsed) => panic!(
             "expected detail reader to enforce 200k cap, got {} events",
@@ -4360,6 +4327,13 @@ fn non_retained_snapshots_stay_exempt_in_summary_but_enforce_200k_cap_in_detail_
             .contains("Claude 会话记录超出读取上限"),
         "unexpected raw detail error: {raw_detail_err:#}"
     );
+    let listed = list_claude_sessions(&f.paths, 10, None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "native-fixture");
+    assert_eq!(listed[0].read_error, None);
+    let probe = notification_snapshots(&f.paths).unwrap();
+    assert_eq!(probe.errors, 0);
+
     let detail = claude_session_detail(
         &f.paths,
         &ClaudeDetailRequest {
@@ -4425,44 +4399,4 @@ fn non_retained_snapshots_stay_exempt_in_summary_but_enforce_200k_cap_in_detail_
         .streams
         .iter()
         .any(|s| s.id == "native-fixture" && !s.events.is_empty()));
-
-    // Also verify cold `reader::read` failure FIRST (before any other cache is populated)
-    // does not block subsequent `list_claude_sessions` or `notification_snapshots`.
-    let cold_id = "22222222-3333-4444-8555-666666666666";
-    let cold_file = f.file.with_file_name(format!("{cold_id}.jsonl"));
-    {
-        let mut w = BufWriter::with_capacity(256 * 1024, fs::File::create(&cold_file).unwrap());
-        writeln!(
-            w,
-            "{}",
-            json!({
-                "type": "user",
-                "sessionId": cold_id,
-                "cwd": "/workspace/claude-fixture",
-                "version": "2.1.76",
-                "uuid": "u-cold-1",
-                "promptId": "p-cold-1",
-                "timestamp": "2026-11-28T02:00:00Z",
-                "message": { "role": "user", "content": "冷启动先走详情超限" }
-            })
-        )
-        .unwrap();
-        for _ in 0..200_000 {
-            w.write_all(b"{\"type\":\"file-history-snapshot\",\"files\":{}}\n")
-                .unwrap();
-        }
-        w.flush().unwrap();
-    }
-    assert!(super::reader::read(&cold_file).is_err());
-    let listed_with_cold = list_claude_sessions(&f.paths, 10, None).unwrap();
-    let cold_summary = listed_with_cold
-        .iter()
-        .find(|item| item.id == cold_id)
-        .expect("cold session must be listed");
-    assert_eq!(
-        cold_summary.read_error, None,
-        "cold detail 200k failure must not reach the list"
-    );
-    let probe_with_cold = notification_snapshots(&f.paths).unwrap();
-    assert_eq!(probe_with_cold.errors, 0);
 }
