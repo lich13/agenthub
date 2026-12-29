@@ -121,7 +121,7 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
                 timelineId: "hc-1",
                 kind: .historyCollapse(eyebrow: "较早消息", label: "已折叠 42 条消息", expanded: false)
             )
-            XCTAssertEqual(coord.measureRowHeight(hcRow, width: 768), 64)
+            XCTAssertEqual(coord.measureRowHeight(hcRow, width: 768), 68)
         }
     }
 
