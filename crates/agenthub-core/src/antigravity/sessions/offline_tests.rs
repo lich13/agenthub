@@ -733,3 +733,56 @@ fn the_app_database_proves_a_held_completion_after_the_app_quit() {
         .unwrap()
         .is_none());
 }
+
+/// Native transcripts store each argument value as JSON text of its own.
+fn native_call(name: &str, args: Value) -> Value {
+    let args: serde_json::Map<String, Value> = args
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, value)| (key.clone(), Value::String(value.to_string())))
+        .collect();
+    json!({"name": name, "args": args})
+}
+
+#[test]
+fn native_argument_text_carries_questions_and_feedback_requests() {
+    let store = Store::new();
+    store.pb(PARENT);
+    let _lock = store.lock(PARENT);
+    let now = jiff::Timestamp::now().to_string();
+    let planner = |calls: Value, content: &str| json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":now,"tool_calls":calls,"content":content});
+    let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":now,"content":"<USER_REQUEST>\nfixture\n</USER_REQUEST>"});
+    let event = || {
+        let scan = scan_offline_store(&store.paths, Some(PARENT)).unwrap();
+        let events = &scan.streams[0].events;
+        assert_eq!(events.len(), 1);
+        (events[0].kind.clone(), events[0].body.clone())
+    };
+
+    let question = native_call(
+        "ask_question",
+        json!({"questions": [{"question": "部署到哪个环境？"}]}),
+    );
+    store.transcript(PARENT, &[user.clone(), planner(json!([question]), "")]);
+    assert_eq!(
+        event(),
+        ("reply_needed".to_owned(), "部署到哪个环境？".to_owned())
+    );
+
+    let artifact = native_call(
+        "write_to_file",
+        json!({"ArtifactMetadata": {"RequestFeedback": true, "Summary": "方案摘要"}}),
+    );
+    store.transcript(
+        PARENT,
+        &[
+            user,
+            planner(json!([artifact]), ""),
+            result("saved".into()),
+            planner(json!([]), "写好了。"),
+        ],
+    );
+    assert_eq!(event(), ("reply_needed".to_owned(), "写好了。".to_owned()));
+    assert_eq!(store.status(PARENT), "reply_needed");
+}

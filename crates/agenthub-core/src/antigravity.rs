@@ -379,10 +379,10 @@ pub(crate) fn transcript_call_args(call: &Value) -> Value {
     args
 }
 
-fn inline_result(call: &Value) -> Option<&Value> {
+pub(crate) fn inline_result(call: &Value) -> Option<&Value> {
     call.get("output")
         .or_else(|| call.get("result"))
-        .filter(|value| value.as_str().is_none_or(|s| !s.trim().is_empty()))
+        .filter(|value| !value.is_null() && value.as_str().is_none_or(|s| !s.trim().is_empty()))
 }
 
 /// Tells the conversations an `invoke_subagent` call created from the ones a

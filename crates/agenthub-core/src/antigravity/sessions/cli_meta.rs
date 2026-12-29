@@ -3,7 +3,9 @@ use super::annotations::{
     parse_trajectory_metadata_blob, wire_timestamp, ParsedRawSummary,
 };
 use super::*;
-use crate::antigravity::{TranscriptCalls, TurnPendingWork};
+use crate::antigravity::{
+    inline_result, transcript_call_args, transcript_call_name, TranscriptCalls, TurnPendingWork,
+};
 use crate::native_probe::{self, NativeProvider, NativeStreamSnapshot, NativeTurnEvent};
 
 /// Rejects Go zero time (`0001-01-01...`), epoch 0, and malformed timestamps.
@@ -1167,26 +1169,10 @@ fn safe_probe_text(raw: &str) -> String {
 fn extract_ask_question_from_row(row: &Value, row_idx: usize) -> Option<(String, String)> {
     let calls = row["tool_calls"].as_array()?;
     for (ci, call) in calls.iter().enumerate() {
-        let name = call["name"]
-            .as_str()
-            .or_else(|| call["tool_name"].as_str())
-            .unwrap_or("");
-        if name != "ask_question" && name != "default_api:ask_question" {
+        if transcript_call_name(call) != "ask_question" || inline_result(call).is_some() {
             continue;
         }
-        let has_inline_res = call
-            .get("output")
-            .or_else(|| call.get("result"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if has_inline_res {
-            continue;
-        }
-        let args = call
-            .get("arguments")
-            .or_else(|| call.get("args"))
-            .map(super::super::parse_json_or_value)
-            .unwrap_or(Value::Null);
+        let args = transcript_call_args(call);
         let texts: Vec<&str> = args["questions"]
             .as_array()
             .into_iter()
@@ -1210,7 +1196,24 @@ fn extract_ask_question_from_row(row: &Value, row_idx: usize) -> Option<(String,
     None
 }
 
-fn extract_artifact_feedback_summary_from_rows(rows: &[Value]) -> Option<String> {
+/// What a call asks the user to review, if it does.
+fn requested_feedback(call: &Value) -> Option<String> {
+    let args = transcript_call_args(call);
+    let meta = args
+        .get("ArtifactMetadata")
+        .or_else(|| args.get("artifactMetadata"))?;
+    ["RequestFeedback", "requestFeedback"]
+        .iter()
+        .any(|key| meta[key] == true)
+        .then(|| {
+            let summary = meta["Summary"]
+                .as_str()
+                .or_else(|| meta["summary"].as_str());
+            summary.unwrap_or("").trim().to_owned()
+        })
+}
+
+pub(super) fn extract_artifact_feedback_summary_from_rows(rows: &[Value]) -> Option<String> {
     for row in rows.iter().rev() {
         if super::super::step_requests_artifact_feedback(row) {
             if let Some(s) = row["codeAction"]["artifactMetadata"]["summary"]
@@ -1223,29 +1226,9 @@ fn extract_artifact_feedback_summary_from_rows(rows: &[Value]) -> Option<String>
             }
             return Some(String::new());
         }
-        if let Some(calls) = row["tool_calls"].as_array() {
-            for call in calls.iter().rev() {
-                let args = call
-                    .get("arguments")
-                    .or_else(|| call.get("args"))
-                    .map(super::super::parse_json_or_value)
-                    .unwrap_or(Value::Null);
-                let meta = args
-                    .get("ArtifactMetadata")
-                    .or_else(|| args.get("artifactMetadata"));
-                if let Some(meta) = meta {
-                    if meta["RequestFeedback"].as_bool() == Some(true)
-                        || meta["requestFeedback"].as_bool() == Some(true)
-                    {
-                        let summary = meta["Summary"]
-                            .as_str()
-                            .or_else(|| meta["summary"].as_str())
-                            .map(str::trim)
-                            .unwrap_or("");
-                        return Some(summary.to_owned());
-                    }
-                }
-            }
+        let calls = row["tool_calls"].as_array().into_iter().flatten();
+        if let Some(summary) = calls.rev().find_map(requested_feedback) {
+            return Some(summary);
         }
     }
     None
@@ -1657,29 +1640,10 @@ fn turn_rows_have_unsettled_tools(turn_rows: &[Value]) -> bool {
             continue;
         }
         if rtype == "PLANNER_RESPONSE" {
-            if let Some(calls) = row["tool_calls"].as_array() {
-                for call in calls {
-                    let has_inline_result = call
-                        .get("output")
-                        .or_else(|| call.get("result"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty());
-                    if !has_inline_result {
-                        let args_val = call
-                            .get("arguments")
-                            .or_else(|| call.get("args"))
-                            .map(super::super::parse_json_or_value)
-                            .unwrap_or(Value::Null);
-                        let is_feedback_req =
-                            args_val["ArtifactMetadata"]["RequestFeedback"].as_bool() == Some(true)
-                                || args_val["artifactMetadata"]["requestFeedback"].as_bool()
-                                    == Some(true);
-                        if !is_feedback_req {
-                            open_tool_calls = open_tool_calls.saturating_add(1);
-                        }
-                    }
-                }
-            }
+            let calls = row["tool_calls"].as_array().into_iter().flatten();
+            open_tool_calls += calls
+                .filter(|call| inline_result(call).is_none() && requested_feedback(call).is_none())
+                .count();
         } else if !matches!(rtype, "FINISH" | "CHECKPOINT" | "EPHEMERAL_MESSAGE" | "") {
             open_tool_calls = open_tool_calls.saturating_sub(1);
         }

@@ -852,16 +852,9 @@ fn inspect_transcript_tail_status(
         if rtype == "PLANNER_RESPONSE" {
             if let Some(calls) = row["tool_calls"].as_array() {
                 for call in calls {
-                    let cname = call["name"]
-                        .as_str()
-                        .or_else(|| call["tool_name"].as_str())
-                        .unwrap_or("");
-                    let args_val = call
-                        .get("arguments")
-                        .or_else(|| call.get("args"))
-                        .map(super::parse_json_or_value)
-                        .unwrap_or(Value::Null);
+                    let cname = super::transcript_call_name(call);
                     if cname == "manage_subagents" {
+                        let args_val = super::transcript_call_args(call);
                         let action = args_val["Action"]
                             .as_str()
                             .or_else(|| args_val["action"].as_str())
@@ -879,17 +872,9 @@ fn inspect_transcript_tail_status(
                             }
                         }
                     }
-                    let has_inline_result = call
-                        .get("output")
-                        .or_else(|| call.get("result"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty());
-                    if !has_inline_result {
+                    if super::inline_result(call).is_none() {
                         open_tool_calls = open_tool_calls.saturating_add(1);
-                        if matches!(
-                            cname,
-                            "ask_question" | "default_api:ask_question" | "ask_permission"
-                        ) {
+                        if matches!(cname, "ask_question" | "ask_permission") {
                             open_waiting_tool = true;
                         }
                     }
@@ -965,21 +950,8 @@ fn inspect_transcript_tail_status(
         if fresh_reply {
             let reply_text = last["content"].as_str().unwrap_or("");
             let asks_question = crate::codex::assistant_feedback_request(reply_text).is_some();
-            let asks_artifact_feedback = turn_rows.iter().any(|r| {
-                super::step_requests_artifact_feedback(r)
-                    || r["tool_calls"].as_array().is_some_and(|calls| {
-                        calls.iter().any(|c| {
-                            let args = c
-                                .get("arguments")
-                                .or_else(|| c.get("args"))
-                                .map(super::parse_json_or_value)
-                                .unwrap_or(Value::Null);
-                            args["ArtifactMetadata"]["RequestFeedback"].as_bool() == Some(true)
-                                || args["artifactMetadata"]["requestFeedback"].as_bool()
-                                    == Some(true)
-                        })
-                    })
-            });
+            let asks_artifact_feedback =
+                cli_meta::extract_artifact_feedback_summary_from_rows(turn_rows).is_some();
             if asks_question || asks_artifact_feedback {
                 return Some("reply_needed");
             }
