@@ -253,6 +253,49 @@ impl Snapshot {
     }
 }
 
+/// Whether a process that runs the session, and with it the session's
+/// background tasks, is still there. In leader mode the registration is the
+/// TUI's and goes with it while the leader keeps the session; a leader writes
+/// its pid into the `leader*.lock` it holds.
+pub(super) fn host(paths: &GrokPaths, session: &GrokSessionSummary) -> Ownership {
+    let owner = Snapshot::capture_readonly(paths).ownership(session);
+    if owner != Ownership::Inactive {
+        return owner;
+    }
+    let Ok(entries) = fs::read_dir(&paths.home) else {
+        return Ownership::Unknown;
+    };
+    let mut leaders = HashSet::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Ownership::Unknown;
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("leader") || !name.ends_with(".lock") {
+            continue;
+        }
+        let pid = fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok());
+        let Some(pid) = pid else {
+            return Ownership::Unknown;
+        };
+        leaders.insert(pid);
+    }
+    match collect_processes(paths, &leaders) {
+        None => Ownership::Unknown,
+        Some(processes)
+            if processes
+                .values()
+                .any(|process| !process.zombie && process.native != Some(false)) =>
+        {
+            Ownership::Open
+        }
+        Some(_) => Ownership::Inactive,
+    }
+}
+
 fn same_path(left: &str, right: &str) -> bool {
     same_canonical_dir(Path::new(left), Path::new(right))
 }

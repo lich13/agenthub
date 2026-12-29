@@ -13,18 +13,13 @@ use std::{
 };
 
 mod activity;
-
-/// The background work the turn behind a held completion left running.
-pub(crate) fn background_work(
-    _session_key: &str,
-    _id: &str,
-    _event: &crate::native_probe::NativeTurnEvent,
-) -> anyhow::Result<crate::native_probe::BackgroundWork> {
-    Ok(crate::native_probe::BackgroundWork::Unknown)
-}
-
+mod notifications;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use notifications::{
+    background_work, notification_for_event, notification_for_session, notification_snapshots,
+};
 
 #[derive(Debug, Clone)]
 pub struct GrokPaths {
@@ -240,230 +235,8 @@ pub(crate) fn probe_sessions(
         .map(|s| s.id.as_str())
         .collect();
     by_id.retain(|id, _| selected.contains(id.as_str()));
-    let (scan, _) = notification_snapshots_from_dirs(&root, by_id, None)?;
+    let (scan, _) = notifications::scan_directories(&root, by_id, None);
     Ok((items, scan))
-}
-
-type GrokProbeStamp = (
-    u64,
-    Option<std::time::SystemTime>,
-    u64,
-    Option<std::time::SystemTime>,
-);
-
-fn grok_probe_cache_stamp(
-    event_path: &Path,
-    updates_path: &Path,
-) -> Result<(String, GrokProbeStamp)> {
-    let event_meta = fs::symlink_metadata(event_path)?;
-    let updates_meta = fs::symlink_metadata(updates_path)?;
-    let identity = format!(
-        "{}:{}",
-        crate::native_probe::file_identity(event_path)?,
-        crate::native_probe::file_identity(updates_path)?
-    );
-    let stamp = (
-        event_meta.len(),
-        event_meta.modified().ok(),
-        updates_meta.len(),
-        updates_meta.modified().ok(),
-    );
-    Ok((identity, stamp))
-}
-
-/// Each snapshot is cached with whether its latest turn had ended in the same
-/// records it was built from.
-static GROK_PROBE_CACHE: crate::file_stamp::StampedCache<
-    (String, GrokProbeStamp, String),
-    (crate::native_probe::NativeStreamSnapshot, bool),
-> = crate::file_stamp::StampedCache::new(
-    crate::resource_limits::CLAUDE_SUMMARY_ENTRIES,
-    crate::resource_limits::NATIVE_PROBE_CACHE_BYTES,
-);
-
-#[cfg(test)]
-thread_local! { static PROBE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
-pub(crate) fn notification_snapshots(paths: &GrokPaths) -> Result<crate::native_probe::NativeScan> {
-    if !paths.sessions().exists() {
-        return Ok(crate::native_probe::NativeScan::default());
-    }
-    let root = paths.sessions().canonicalize()?;
-    Ok(notification_snapshots_from_dirs(&root, session_directories(&root)?, None)?.0)
-}
-
-pub(crate) fn notification_for_event(
-    paths: &GrokPaths,
-    id: &str,
-    event: &crate::native_probe::NativeTurnEvent,
-) -> Result<crate::native_probe::NativeScan> {
-    let root = match paths.sessions().canonicalize() {
-        Ok(root) => root,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(error) => return Err(error.into()),
-    };
-    let by_id = SessionDirectories::from([(id.to_owned(), locate_sessions(paths, id)?)]);
-    Ok(notification_snapshots_from_dirs(&root, by_id, Some(event.position))?.0)
-}
-
-/// The session a Grok hook names, located without listing the others. The
-/// flag is true once its latest turn has ended and that turn's terminal
-/// records are all on disk, judged from the records the snapshot was built
-/// from.
-pub(crate) fn notification_for_session(
-    paths: &GrokPaths,
-    id: &str,
-) -> Result<(crate::native_probe::NativeScan, bool)> {
-    let root = match paths.sessions().canonicalize() {
-        Ok(root) => root,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Default::default(), false))
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let by_id = SessionDirectories::from([(id.to_owned(), locate_sessions(paths, id)?)]);
-    let (scan, settled) = notification_snapshots_from_dirs(&root, by_id, None)?;
-    let settled = settled && scan.errors == 0 && !scan.streams.is_empty();
-    Ok((scan, settled))
-}
-
-/// Whether the last turn record is an ending: the hook fires as a turn
-/// ends, possibly before Grok has written that record.
-fn latest_turn_ended(events: &[Value]) -> bool {
-    events
-        .iter()
-        .rev()
-        .find_map(|row| match row["type"].as_str() {
-            Some("turn_ended") => Some(true),
-            Some("turn_started") => Some(false),
-            _ => None,
-        })
-        .unwrap_or(false)
-}
-
-/// How long after its last write a Grok session whose turn ended without all
-/// of its terminal records keeps asking for another scan. Records that never
-/// arrive (an ambiguous or empty ending) stop costing scans after this.
-const UNSETTLED_FOLLOWUP: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// The flag is true when every snapshot read has a latest turn that ended with
-/// all of its terminal records, judged from the same records the snapshot was
-/// built from; a file written during its read leaves it false.
-fn notification_snapshots_from_dirs(
-    root: &Path,
-    by_id: SessionDirectories,
-    current_position: Option<u64>,
-) -> Result<(crate::native_probe::NativeScan, bool)> {
-    use crate::native_probe::{
-        grok_events, read_jsonl, NativeProvider, NativeScan, NativeStreamSnapshot,
-    };
-    let mut scan = NativeScan::default();
-    let mut settled = true;
-    for (id, dirs) in by_id {
-        let mut written = None;
-        let read = (|| -> Result<Option<(NativeStreamSnapshot, bool)>> {
-            if dirs.is_empty() {
-                return Ok(None);
-            }
-            uuid::Uuid::parse_str(&id).context("invalid Grok session ID")?;
-            ensure!(dirs.len() == 1, "ambiguous Grok session ID");
-            let raw_dir = &dirs[0];
-            ensure!(
-                !fs::symlink_metadata(raw_dir)?.file_type().is_symlink(),
-                "Grok session must not be a symlink"
-            );
-            let canonical_dir = raw_dir.canonicalize()?;
-            ensure!(
-                canonical_dir.parent().and_then(Path::parent) == Some(root),
-                "Grok session escaped sessions root"
-            );
-            let summary = read_summary_metadata(&canonical_dir)?
-                .context("Grok session summary unavailable")?;
-            let event_path = canonical_dir.join("events.jsonl");
-            let updates_path = canonical_dir.join("updates.jsonl");
-            let (identity, stamp) = grok_probe_cache_stamp(&event_path, &updates_path)?;
-            written = stamp.1.max(stamp.3);
-            let current_events = if let Some(position) = current_position {
-                let events = read_jsonl(&event_path)?;
-                if !event_position_current(&events, position) {
-                    return Ok(None);
-                }
-                Some(events)
-            } else {
-                None
-            };
-            let title =
-                crate::native_probe::notification_title(&summary.title, &summary.id, &summary.cwd);
-            let cache_stamp = (identity.clone(), stamp, title.clone());
-            if let Some(hit) = GROK_PROBE_CACHE.get(&canonical_dir, &cache_stamp) {
-                return Ok(Some(hit));
-            }
-            #[cfg(test)]
-            PROBE_READS.with(|c| c.set(c.get() + 1));
-            let events = match current_events {
-                Some(events) => events,
-                None => read_jsonl(&event_path)?,
-            };
-            let updates = read_jsonl(&updates_path)?;
-            let ended = latest_turn_ended(&events);
-            let (turns, settled_count) = grok_events(&id, &events, &updates);
-            let snapshot = NativeStreamSnapshot {
-                provider: NativeProvider::Grok,
-                session_key: id.clone(),
-                id,
-                title,
-                identity: identity.clone(),
-                record_count: events.len() as u64,
-                settled_count,
-                events: turns.into(),
-            };
-            let (after_identity, after_stamp) = grok_probe_cache_stamp(&event_path, &updates_path)?;
-            let unchanged = after_identity == identity && after_stamp == stamp;
-            if unchanged {
-                let bytes = 512
-                    + (snapshot.id.len()
-                        + snapshot.title.len()
-                        + snapshot.identity.len()
-                        + snapshot
-                            .events
-                            .iter()
-                            .map(|e| 256 + e.turn_id.len() + e.body.len())
-                            .sum::<usize>()) as u64;
-                GROK_PROBE_CACHE.insert(
-                    canonical_dir,
-                    cache_stamp,
-                    (snapshot.clone(), ended),
-                    bytes,
-                );
-            }
-            Ok(Some((snapshot, ended && unchanged)))
-        })();
-        match read {
-            Ok(Some((stream, ended))) => {
-                settled &= ended && stream.settled_count >= stream.record_count;
-                // A turn ended but its prompt, reply, or ending is still
-                // missing; a later read may complete it.
-                if stream.settled_count < stream.record_count
-                    && !written
-                        .and_then(|at: std::time::SystemTime| at.elapsed().ok())
-                        .is_some_and(|age| age >= UNSETTLED_FOLLOWUP)
-                {
-                    scan.needs_followup = true;
-                }
-                scan.streams.push(stream)
-            }
-            Ok(None) => {}
-            Err(_) => scan.errors += 1,
-        }
-    }
-    Ok((scan, settled))
-}
-
-fn event_position_current(events: &[Value], position: u64) -> bool {
-    position as usize <= events.len()
-        && !events[position as usize..]
-            .iter()
-            .any(|r| matches!(r["type"].as_str(), Some("turn_started" | "turn_ended")))
 }
 
 pub(crate) fn grok_session_summary(paths: &GrokPaths, id: &str) -> Result<GrokSessionSummary> {
@@ -574,7 +347,7 @@ pub(crate) fn evict_idle_detail_cache(max_idle: Duration) {
     GROK_SUMMARY_CACHE.evict_idle(max_idle);
     GROK_LAST_MESSAGE_CACHE.evict_idle(max_idle);
     GROK_NON_PRIMARY_CACHE.evict_idle(max_idle);
-    GROK_PROBE_CACHE.evict_idle(max_idle);
+    notifications::evict_idle_cache(max_idle);
     activity::evict_idle_cache(max_idle);
 }
 
