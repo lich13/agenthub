@@ -355,7 +355,7 @@ async fn scan_session(provider: NativeProvider, id: &str) -> Result<NativeScan> 
     }
 }
 
-async fn deliver_pending(
+pub(crate) async fn deliver_pending(
     load_config: &ConfigLoader<'_>,
     db: &PanelDb,
     provider: Option<NativeProvider>,
@@ -368,45 +368,52 @@ async fn deliver_pending(
     }
     for delivery in deliveries {
         let config = &load_config()?;
-        let enabled = delivery.provider.enabled(config)
-            && delivery
-                .provider
-                .event_enabled(config, &delivery.event.kind);
-        if enabled
-            && delivery.provider == NativeProvider::Claude
-            && delivery.event.kind == "completion"
-        {
-            use agenthub_core::claude::ClaudeNotificationState;
-            match notification_delivery::claude_native_state(db, &delivery).await {
-                Ok(ClaudeNotificationState::Pending) => continue,
-                Ok(ClaudeNotificationState::Obsolete)
-                    if db.skip_unclaimed_native_delivery(&delivery.event_key)? =>
-                {
-                    continue
-                }
-                // Read errors still enter the existing bounded delivery retry path.
-                _ => {}
-            }
+        // One unreadable source must not hold back the other notifications.
+        if let Err(error) = deliver_one(load_config, config, db, &delivery).await {
+            tracing::warn!(
+                provider = delivery.provider.as_str(),
+                "native notification delivery failed: {}",
+                super::safe_probe_monitor_error(&error.to_string())
+            );
         }
-        // The delivery queue rechecks each source immediately before sending;
-        // temporary read errors retain the existing bounded retries.
-        if !db.claim_native_delivery(&delivery.event_key)? {
-            continue;
-        }
-        let outcome = if !enabled {
-            ProbeBarkOutcome::skipped(
-                "native_identity_or_branch_changed",
-                config.probe.notifications.enabled,
-                enabled,
-                false,
-            )
-        } else {
-            notification_delivery::native(load_config, db, &delivery, Duration::from_secs(8))
-                .await?
-        };
-        db.finish_native_delivery(&delivery, serde_json::to_value(outcome)?)?;
     }
     Ok(())
+}
+
+/// Everything that reads the source comes before the claim: until then an
+/// error leaves the event pending for the next tick. After it the delivery
+/// queue owns the retries.
+async fn deliver_one(
+    load_config: &ConfigLoader<'_>,
+    config: &Config,
+    db: &PanelDb,
+    delivery: &agenthub_core::db::NativeDelivery,
+) -> Result<()> {
+    let enabled = delivery.provider.enabled(config)
+        && delivery
+            .provider
+            .event_enabled(config, &delivery.event.kind);
+    if enabled && delivery.provider == NativeProvider::Claude && delivery.event.kind == "completion"
+    {
+        use agenthub_core::claude::ClaudeNotificationState;
+        match notification_delivery::claude_native_state(db, delivery).await {
+            Ok(ClaudeNotificationState::Pending) => return Ok(()),
+            Ok(ClaudeNotificationState::Obsolete)
+                if db.skip_unclaimed_native_delivery(&delivery.event_key)? =>
+            {
+                return Ok(());
+            }
+            // Read errors still enter the existing bounded delivery retry path.
+            _ => {}
+        }
+    }
+    let prepared = notification_delivery::prepare_native(load_config, db, delivery).await?;
+    if !db.claim_native_delivery(&delivery.event_key)? {
+        return Ok(());
+    }
+    let outcome =
+        notification_delivery::native(load_config, db, &prepared, Duration::from_secs(8)).await?;
+    db.finish_native_delivery(delivery, serde_json::to_value(outcome)?)
 }
 
 pub(super) async fn scan(provider: NativeProvider) -> Result<NativeScan> {

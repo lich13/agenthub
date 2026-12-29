@@ -384,13 +384,24 @@ fn delete_file_exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn locate(paths: &ClaudePaths, key: &str) -> Result<PathBuf> {
+fn check_key(key: &str) -> Result<()> {
     ensure!(
         key.starts_with("claude:")
             && key.len() == 71
             && key[7..].bytes().all(|c| c.is_ascii_hexdigit()),
         "无效的 Claude 会话定位键"
     );
+    Ok(())
+}
+
+fn locate(paths: &ClaudePaths, key: &str) -> Result<PathBuf> {
+    find_located(paths, key)?.context("Claude 会话定位键不存在，请刷新列表")
+}
+
+/// The transcript path behind a key, without reading it. `None` means the
+/// whole project tree was listed and no transcript has this key.
+fn find_located(paths: &ClaudePaths, key: &str) -> Result<Option<PathBuf>> {
+    check_key(key)?;
     let root = paths
         .projects
         .canonicalize()
@@ -402,7 +413,7 @@ fn locate(paths: &ClaudePaths, key: &str) -> Result<PathBuf> {
     {
         if main_session_path(&root, &path) {
             delete_file_exists(&path)?;
-            return Ok(path);
+            return Ok(Some(path));
         }
     }
     for entry in walkdir::WalkDir::new(&root)
@@ -415,19 +426,14 @@ fn locate(paths: &ClaudePaths, key: &str) -> Result<PathBuf> {
             && entry.path().extension().is_some_and(|ext| ext == "jsonl")
             && key_for(&root, entry.path(), "") == key
         {
-            return Ok(entry.into_path());
+            return Ok(Some(entry.into_path()));
         }
     }
-    anyhow::bail!("Claude 会话定位键不存在，请刷新列表")
+    Ok(None)
 }
 
 fn resolve(paths: &ClaudePaths, key: &str) -> Result<(PathBuf, Arc<Parsed>)> {
-    ensure!(
-        key.starts_with("claude:")
-            && key.len() == 71
-            && key[7..].bytes().all(|c| c.is_ascii_hexdigit()),
-        "无效的 Claude 会话定位键"
-    );
+    check_key(key)?;
     ensure!(
         !fs::symlink_metadata(&paths.projects)?
             .file_type()
@@ -958,12 +964,15 @@ pub fn background_work(
     Ok(crate::native_probe::BackgroundWork::Unknown)
 }
 
+/// `None` once the transcript is gone, which no later read can change.
 pub fn notification_context_for_key(
     paths: &ClaudePaths,
     key: &str,
-) -> Result<ClaudeNotificationContext> {
-    let (path, _) = resolve(paths, key)?;
-    notification_context(paths, &path)
+) -> Result<Option<ClaudeNotificationContext>> {
+    match find_located(paths, key)? {
+        Some(path) if delete_file_exists(&path)? => notification_context(paths, &path).map(Some),
+        _ => Ok(None),
+    }
 }
 /// Targeted read for hook correlation and delivery verification; no full-provider scan.
 pub fn notification_context(paths: &ClaudePaths, path: &Path) -> Result<ClaudeNotificationContext> {

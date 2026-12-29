@@ -207,7 +207,7 @@ pub(crate) async fn github_ci(
         db,
         &key,
         &candidate,
-        true,
+        &[],
         Duration::from_secs(8),
     )
     .await?;
@@ -386,15 +386,24 @@ pub(crate) async fn codex_with_claims(
     Ok((feedback_claimed, dedupe_claimed, bark))
 }
 
-pub(crate) async fn native(
+/// A native event with everything its queue entry needs already read. A
+/// caller prepares it before claiming the event, so an unreadable source
+/// leaves the event pending instead of ending it unsent.
+pub(crate) struct PreparedNative {
+    config: Config,
+    key: String,
+    candidate: Candidate,
+    aliases: Vec<String>,
+}
+
+pub(crate) async fn prepare_native(
     load_config: &ConfigLoader<'_>,
     db: &PanelDb,
     delivery: &NativeDelivery,
-    timeout: Duration,
-) -> Result<ProbeBarkOutcome> {
-    let config = &db.sync_notification_channels_from_config(&|| latest_config(load_config))?;
+) -> Result<PreparedNative> {
+    let config = db.sync_notification_channels_from_config(&|| latest_config(load_config))?;
     let candidate = queued_candidate(
-        config,
+        &config,
         db,
         Source::Native {
             delivery: delivery.clone(),
@@ -416,9 +425,38 @@ pub(crate) async fn native(
         ),
         delivery.event.timestamp_ms,
     )?;
-    let key = format!("native:{}", delivery.event_key);
-    let bark = deliver(load_config, config, db, &key, &candidate, true, timeout).await?;
-    Ok(bark)
+    let aliases = if delivery.provider == native_probe::NativeProvider::Claude
+        && event_enabled(&config, &candidate)
+    {
+        let (db, delivery) = (db.clone(), delivery.clone());
+        agenthub_core::read_tasks::spawn_blocking(move || claude_aliases(&db, &delivery)).await??
+    } else {
+        vec![]
+    };
+    Ok(PreparedNative {
+        config,
+        key: format!("native:{}", delivery.event_key),
+        candidate,
+        aliases,
+    })
+}
+
+pub(crate) async fn native(
+    load_config: &ConfigLoader<'_>,
+    db: &PanelDb,
+    prepared: &PreparedNative,
+    timeout: Duration,
+) -> Result<ProbeBarkOutcome> {
+    deliver(
+        load_config,
+        &prepared.config,
+        db,
+        &prepared.key,
+        &prepared.candidate,
+        &prepared.aliases,
+        timeout,
+    )
+    .await
 }
 
 fn event_enabled(config: &Config, candidate: &Candidate) -> bool {
@@ -475,46 +513,32 @@ fn claude_aliases_for_context(
     Ok(aliases)
 }
 
-fn claude_aliases(db: &PanelDb, candidate: &Candidate) -> Result<Vec<String>> {
-    match &candidate.source {
-        Source::ClaudeHook {
-            hook,
-            verified: true,
-            ..
-        } => {
-            let context = super::claude_hook::context(hook)?;
-            claude_aliases_for_context(
-                db,
-                &context,
-                hook.prompt_id.as_deref().unwrap_or(""),
-                &hook.kind,
-            )
-        }
-        Source::Native { delivery }
-            if delivery.provider == native_probe::NativeProvider::Claude
-                && super::claude_hook::config_path().is_some_and(super::claude_hook::installed) =>
-        {
-            let context = agenthub_core::claude::notification_context_for_key(
-                &agenthub_core::claude::ClaudePaths::default_for_user()?,
-                &delivery.session_key,
-            )?;
-            let turn = delivery.event.turn_id.split(':').next().unwrap_or("");
-            let Some((prompt, _)) = context
-                .prompts
-                .iter()
-                .find(|(_, p)| !p.ambiguous && p.turn_id == turn)
-            else {
-                return Ok(vec![]);
-            };
-            claude_aliases_for_context(
-                db,
-                &context,
-                prompt,
-                native_probe::event_category(&delivery.event),
-            )
-        }
-        _ => Ok(vec![]),
+/// The keys a hook may have queued the same event under.
+fn claude_aliases(db: &PanelDb, delivery: &NativeDelivery) -> Result<Vec<String>> {
+    if !super::claude_hook::config_path().is_some_and(super::claude_hook::installed) {
+        return Ok(vec![]);
     }
+    let Some(context) = agenthub_core::claude::notification_context_for_key(
+        &agenthub_core::claude::ClaudePaths::default_for_user()?,
+        &delivery.session_key,
+    )?
+    else {
+        return Ok(vec![]);
+    };
+    let turn = delivery.event.turn_id.split(':').next().unwrap_or("");
+    let Some((prompt, _)) = context
+        .prompts
+        .iter()
+        .find(|(_, p)| !p.ambiguous && p.turn_id == turn)
+    else {
+        return Ok(vec![]);
+    };
+    claude_aliases_for_context(
+        db,
+        &context,
+        prompt,
+        native_probe::event_category(&delivery.event),
+    )
 }
 
 pub(super) async fn claude_hook(
@@ -764,16 +788,18 @@ async fn process_claude_hook(
     Ok(())
 }
 
-/// Skips that follow from the configuration and the caller's dedupe claim alone,
-/// so they are known before any source proof or queue entry is needed.
-fn skipped_before_staging(
+async fn deliver(
+    load_config: &ConfigLoader<'_>,
     config: &Config,
+    db: &PanelDb,
+    key: &str,
     candidate: &Candidate,
-    legacy_allowed: bool,
-) -> Option<ProbeBarkOutcome> {
+    aliases: &[String],
+    timeout: Duration,
+) -> Result<ProbeBarkOutcome> {
     let enabled = config.probe.notifications.enabled;
     if !enabled || !event_enabled(config, candidate) {
-        return Some(ProbeBarkOutcome::skipped(
+        return Ok(ProbeBarkOutcome::skipped(
             if enabled {
                 "event_switch_disabled"
             } else {
@@ -784,31 +810,13 @@ fn skipped_before_staging(
             false,
         ));
     }
-    (!legacy_allowed).then(|| ProbeBarkOutcome::skipped("dedupe", enabled, true, true))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn deliver(
-    load_config: &ConfigLoader<'_>,
-    config: &Config,
-    db: &PanelDb,
-    key: &str,
-    candidate: &Candidate,
-    legacy_allowed: bool,
-    timeout: Duration,
-) -> Result<ProbeBarkOutcome> {
-    let enabled = config.probe.notifications.enabled;
-    if let Some(skipped) = skipped_before_staging(config, candidate, legacy_allowed) {
-        return Ok(skipped);
-    }
-    let aliases = claude_aliases(db, candidate)?;
     let held =
         matches!(&candidate.source, Source::Native { delivery } if delivery.event.background);
     let staged = db.stage_notification_delivery_with_aliases(
         key,
         candidate.event_ms,
         &serde_json::to_value(candidate)?,
-        &aliases,
+        aliases,
         held,
     )?;
     if held || !staged {
@@ -1033,7 +1041,7 @@ pub(crate) async fn test(config_path: &Path, db: &PanelDb) -> Result<ProbeBarkOu
         db,
         &key,
         &candidate,
-        true,
+        &[],
         Duration::from_secs(8),
     )
     .await?;
@@ -1138,10 +1146,13 @@ pub(super) async fn claude_native_state(
     let delivery = delivery.clone();
     let instance = db.notification_instance_id()?;
     agenthub_core::read_tasks::spawn_blocking(move || {
-        let context = agenthub_core::claude::notification_context_for_key(
+        let Some(context) = agenthub_core::claude::notification_context_for_key(
             &agenthub_core::claude::ClaudePaths::default_for_user()?,
             &delivery.session_key,
-        )?;
+        )?
+        else {
+            return Ok(Obsolete);
+        };
         let stream = &context.stream;
         if stream.id != delivery.thread_id
             || stream.session_key != delivery.session_key

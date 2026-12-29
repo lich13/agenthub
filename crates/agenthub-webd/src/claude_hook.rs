@@ -397,23 +397,9 @@ mod tests {
         assert_eq!(scan.errors, 0);
         db.stage_native_notifications_from_config(NativeProvider::Claude, &scan, &load, true, true)
             .unwrap();
-        let (deliveries, _) = db
-            .pending_native_deliveries_with_retired(100, Some(NativeProvider::Claude))
+        crate::provider_monitor::deliver_pending(&load, &db, None, None)
+            .await
             .unwrap();
-        for delivery in deliveries {
-            if db.claim_native_delivery(&delivery.event_key).unwrap() {
-                let outcome = crate::notification_delivery::native(
-                    &load,
-                    &db,
-                    &delivery,
-                    Duration::from_secs(3),
-                )
-                .await
-                .unwrap();
-                db.finish_native_delivery(&delivery, serde_json::to_value(outcome).unwrap())
-                    .unwrap();
-            }
-        }
         assert!(server.request().contains("Fixture plan"));
         // Polling records the plan under the claim the hook already sent.
         let events = db.list_probe_events(20).unwrap();
@@ -517,19 +503,9 @@ mod tests {
             true,
         )
         .unwrap();
-        let (deliveries, _) = db
-            .pending_native_deliveries_with_retired(100, Some(NativeProvider::Claude))
+        crate::provider_monitor::deliver_pending(&load, &db, None, None)
+            .await
             .unwrap();
-        assert_eq!(deliveries.len(), 2);
-        for delivery in deliveries {
-            assert!(db.claim_native_delivery(&delivery.event_key).unwrap());
-            let outcome =
-                crate::notification_delivery::native(&load, &db, &delivery, Duration::from_secs(3))
-                    .await
-                    .unwrap();
-            db.finish_native_delivery(&delivery, serde_json::to_value(outcome).unwrap())
-                .unwrap();
-        }
 
         let instance = db.notification_instance_id().unwrap();
         let expected: std::collections::BTreeSet<_> = scan

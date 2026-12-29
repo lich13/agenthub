@@ -20,6 +20,16 @@ const TOKEN: &str = "fixture-bark-device-key";
 const BODY: &str = "这是虚构完成正文。\n中文、换行与标点应完整到达。";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
+async fn native(
+    load_config: &ConfigLoader<'_>,
+    db: &PanelDb,
+    delivery: &NativeDelivery,
+    timeout: Duration,
+) -> Result<ProbeBarkOutcome> {
+    let prepared = prepare_native(load_config, db, delivery).await?;
+    super::native(load_config, db, &prepared, timeout).await
+}
+
 #[derive(Clone)]
 struct Reply {
     status: StatusCode,

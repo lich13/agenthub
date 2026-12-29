@@ -455,6 +455,49 @@ fn installing_hooks_preserves_an_existing_successful_native_delivery() {
 }
 
 #[test]
+fn an_unreadable_transcript_waits_unclaimed_without_blocking_other_deliveries() {
+    let f = Fixture::new();
+    f.user("message-one", None, "prompt-one");
+    f.complete();
+    let readable = fs::read_to_string(&f.transcript).unwrap();
+    let broken = f.transcript.with_file_name("broken.jsonl");
+    let rows = readable.replace("session-fixture", "session-broken");
+    fs::write(&broken, &rows).unwrap();
+    let streams: Vec<_> = [&f.transcript, &broken]
+        .map(|path| claude::notification_context(&f.paths, path).unwrap().stream)
+        .into();
+    f.db.stage_native_notifications_from_config(
+        NativeProvider::Claude,
+        &NativeScan {
+            streams,
+            errors: 0,
+            needs_followup: false,
+        },
+        &|| Ok(f.config.clone()),
+        true,
+        true,
+    )
+    .unwrap();
+    fs::write(&broken, format!("{rows}broken\n")).unwrap();
+
+    let monitor = f.monitor();
+    f.wait_count(1);
+    thread::sleep(Duration::from_millis(250));
+    drop(monitor);
+    let waiting =
+        f.db.pending_native_deliveries_with_retired(10, None)
+            .unwrap()
+            .0;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].thread_id, "session-broken");
+
+    fs::write(&broken, &rows).unwrap();
+    let monitor = f.monitor();
+    f.wait_count(2);
+    drop(monitor);
+}
+
+#[test]
 fn stale_failures_and_stops_without_terminal_evidence_do_not_send() {
     let f = Fixture::new();
     f.user("message-one", None, "prompt-one");
