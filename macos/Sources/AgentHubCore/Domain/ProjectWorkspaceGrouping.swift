@@ -379,6 +379,19 @@ enum ProjectWorkspaceEngine {
         var subtitles: [String: String]
         var status: ProjectWorkspaceAggregateStatus
         var latestMs: Int64
+
+        mutating func add(
+            _ item: Item,
+            id: String,
+            subtitle: String?,
+            status itemStatus: ProjectWorkspaceAggregateStatus,
+            updatedMs: Int64
+        ) {
+            items.append(item)
+            if let subtitle, !subtitle.isEmpty { subtitles[id] = subtitle }
+            status = max(status, itemStatus)
+            latestMs = max(latestMs, updatedMs)
+        }
     }
 
     static func buildGroups<Item: Equatable & Sendable>(
@@ -391,39 +404,13 @@ enum ProjectWorkspaceEngine {
     ) -> [ProjectWorkspaceGroup<Item>] {
         var buckets: [ProjectWorkspaceKey: WorkspaceGroupBucket<Item>] = [:]
         for (idx, item) in items.enumerated() {
-            let cwd = cwdOf(item)
-            let wsRoot = workspaceRootOf(item)
-            let (key, coalescedSub) = resolveWorkspace(cwd: cwd, workspaceRoot: wsRoot)
-            let tsMs = updatedAtMsOf(item)
-            let st = statusOf(item)
-            let itemId = idOf(item)
-
-            if var existing = buckets[key] {
-                existing.items.append(item)
-                if let coalescedSub, !coalescedSub.isEmpty {
-                    existing.subtitles[itemId] = coalescedSub
-                }
-                if st > existing.status {
-                    existing.status = st
-                }
-                if tsMs > existing.latestMs {
-                    existing.latestMs = tsMs
-                }
-                buckets[key] = existing
-            } else {
-                var subs: [String: String] = [:]
-                if let coalescedSub, !coalescedSub.isEmpty {
-                    subs[itemId] = coalescedSub
-                }
-                buckets[key] = WorkspaceGroupBucket(
-                    key: key,
-                    firstIndex: idx,
-                    items: [item],
-                    subtitles: subs,
-                    status: st,
-                    latestMs: tsMs
-                )
-            }
+            let (key, subtitle) = resolveWorkspace(cwd: cwdOf(item), workspaceRoot: workspaceRootOf(item))
+            let status = statusOf(item)
+            let updatedMs = updatedAtMsOf(item)
+            // Added in place: taking the bucket out first would copy its items for every session.
+            buckets[key, default: WorkspaceGroupBucket(
+                key: key, firstIndex: idx, items: [], subtitles: [:], status: status, latestMs: updatedMs
+            )].add(item, id: idOf(item), subtitle: subtitle, status: status, updatedMs: updatedMs)
         }
 
         let sorted = buckets.values.sorted { lhs, rhs in
