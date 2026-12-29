@@ -171,9 +171,9 @@ struct GithubCiCardView: View {
             }
             .padding(.horizontal, 10)
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: LayoutMetrics.formControlHeight, maxHeight: LayoutMetrics.formControlHeight, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.elevated.color))
+            .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.elevated.color))
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                     .strokeBorder(palette.borderStrong.color, lineWidth: 1)
             )
             .contentShape(Rectangle())
@@ -268,9 +268,9 @@ struct GithubCiCardView: View {
                         }
                         .padding(.horizontal, 10)
                         .frame(maxWidth: .infinity, minHeight: LayoutMetrics.formControlHeight, maxHeight: LayoutMetrics.formControlHeight)
-                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.surface.color))
+                        .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.surface.color))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                 .strokeBorder(repoSearchFocused ? palette.accent.color : palette.borderStrong.color, lineWidth: repoSearchFocused ? 1.5 : 1)
                         )
                         .contentShape(Rectangle())
@@ -329,9 +329,9 @@ struct GithubCiCardView: View {
                         }
                     }
                     .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.elevated.color))
+                    .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.elevated.color))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                             .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
                     )
                 }
@@ -367,10 +367,10 @@ struct GithubCiCardView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.elevated.color))
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.elevated.color))
+                    .clipShape(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                             .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
                     )
                 }
@@ -460,8 +460,8 @@ struct GithubCiCardView: View {
                 }
                 .padding(.horizontal, 7)
                 .padding(.vertical, 1)
-                .background(RoundedRectangle(cornerRadius: 6).fill(palette.surface.color))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: CornerRadius.small).fill(palette.surface.color))
+                .overlay(RoundedRectangle(cornerRadius: CornerRadius.small).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
                 .help(run.headBranch ?? "")
 
                 if !shortSha.isEmpty {
@@ -470,8 +470,8 @@ struct GithubCiCardView: View {
                         .foregroundStyle(palette.textSecondary.color)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(palette.codeBg.color))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: CornerRadius.small).fill(palette.codeBg.color))
+                        .overlay(RoundedRectangle(cornerRadius: CornerRadius.small).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
                         .help(run.headSha)
                 }
 

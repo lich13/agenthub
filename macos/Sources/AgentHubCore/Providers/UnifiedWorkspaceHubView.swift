@@ -899,7 +899,7 @@ struct UnifiedWorkspaceHubView: View {
             HStack(spacing: 4) {
                 HStack(spacing: 5) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                             .fill(palette.accentSoft.color)
                             .frame(width: 22, height: 22)
                         LucideIcon(.folderGit2, size: 14)

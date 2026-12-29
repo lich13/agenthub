@@ -59,11 +59,11 @@ struct MachineButtonView: View {
                         maxHeight: 34
                     )
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                             .fill((hovered ? palette.hover : palette.elevated).color)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                             .strokeBorder((hovered ? palette.accentBorder : palette.borderStrong).color, lineWidth: 1)
                     )
                     .contentShape(Rectangle())
@@ -227,11 +227,11 @@ struct RemoteConnectionSettingsView: View {
                                 }
                                 .padding(12)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                         .fill(palette.elevated.color)
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                         .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                                 )
                             }
@@ -261,11 +261,11 @@ struct RemoteConnectionSettingsView: View {
                                     .padding(.horizontal, 10)
                                     .frame(height: LayoutMetrics.formControlHeight)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                             .fill(palette.elevated.color)
                                     )
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                             .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                                     )
                                     .contentShape(Rectangle())
@@ -286,11 +286,11 @@ struct RemoteConnectionSettingsView: View {
                                     .padding(.horizontal, 10)
                                     .frame(maxWidth: .infinity, minHeight: LayoutMetrics.formControlHeight, maxHeight: LayoutMetrics.formControlHeight)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                             .fill(palette.elevated.color)
                                     )
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                             .strokeBorder(nameFieldFocused ? palette.accent.color : palette.borderStrong.color, lineWidth: nameFieldFocused ? 1.5 : 1)
                                     )
                                     .contentShape(Rectangle())

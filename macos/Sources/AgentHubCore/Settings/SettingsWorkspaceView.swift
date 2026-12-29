@@ -13,11 +13,8 @@ struct SettingsWorkspaceView: View {
             let isNarrow = geo.size.width <= LayoutMetrics.narrowBreakpoint
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    // Settings Header & Underline Tab Bar
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("设置")
-                            .font(DesignFonts.body(20, weight: .bold))
-                            .foregroundStyle(palette.textPrimary.color)
+                        ConsolePageTitle("设置")
 
                         HStack(spacing: 20) {
                             tabButton(title: "更新与维护", section: .maintenance)
@@ -37,10 +34,7 @@ struct SettingsWorkspaceView: View {
                         MaintenanceOpsView(store: store, isNarrow: isNarrow)
                     }
                 }
-                .frame(maxWidth: LayoutMetrics.consolePageMaxWidth, alignment: .leading)
-                .padding(.vertical, isNarrow ? 18 : 28)
-                .padding(.horizontal, isNarrow ? 14 : 32)
-                .frame(maxWidth: .infinity)
+                .consolePageColumn(isNarrow: isNarrow)
             }
         }
     }
@@ -135,7 +129,7 @@ struct MaintenanceOpsView: View {
                             .foregroundStyle((active ? palette.textPrimary : palette.textMuted).color)
                             .frame(maxWidth: .infinity, minHeight: 36)
                             .background(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                     .fill((active ? palette.hover.color : Color.clear))
                             )
                             .contentShape(Rectangle())
@@ -146,11 +140,11 @@ struct MaintenanceOpsView: View {
                 .padding(4)
                 .frame(maxWidth: 520)
                 .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.panel, style: .continuous)
                         .fill(palette.surface.color)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.panel, style: .continuous)
                         .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                 )
             }
@@ -411,7 +405,7 @@ struct UnifiedThreadCleanupSection: View {
                         .foregroundStyle(palette.textSecondary.color)
                 }
 
-                let scopeCols = isNarrow ? [GridItem(.flexible())] : [GridItem(.flexible()), GridItem(.flexible())]
+                let scopeCols = Array(repeating: GridItem(.flexible(), alignment: .top), count: isNarrow ? 1 : 2)
                 LazyVGrid(columns: scopeCols, spacing: 10) {
                     ForEach(Self.scopesMeta, id: \.scope) { meta in
                         let sp = plan?.scopes.first(where: { $0.scope == meta.scope })
@@ -423,7 +417,7 @@ struct UnifiedThreadCleanupSection: View {
                             HStack(alignment: .center, spacing: 10) {
                                 AgentBrandIcon(meta.brand, size: 17)
                                     .frame(width: 24, height: 24)
-                                    .background(RoundedRectangle(cornerRadius: 7).fill(scopePalette.accentSoft.color))
+                                    .background(RoundedRectangle(cornerRadius: CornerRadius.small).fill(scopePalette.accentSoft.color))
 
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
@@ -474,11 +468,11 @@ struct UnifiedThreadCleanupSection: View {
                                         }
                                     } label: {
                                         ZStack {
-                                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                                                 .fill((isSelected ? scopePalette.accent : palette.elevated).color)
                                                 .frame(width: 17, height: 17)
                                                 .overlay(
-                                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                    RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                                                         .strokeBorder((isSelected ? scopePalette.accent : palette.borderStrong).color, lineWidth: 1)
                                                 )
                                             if isSelected {
@@ -504,17 +498,16 @@ struct UnifiedThreadCleanupSection: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 13)
                         .background(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                 .fill((sp?.supported == false ? palette.surface : palette.elevated).color)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                 .strokeBorder((isSelected ? scopePalette.accentBorder : palette.borderStrong).color, lineWidth: 1)
                         )
-                        // 2.5pt top accent border when checked
                         .overlay(alignment: .top) {
                             if isSelected {
-                                UnevenTopAccentBar(color: scopePalette.accent.color, height: 2.5, cornerRadius: 12)
+                                UnevenTopAccentBar(color: scopePalette.accent.color, height: 2.5, cornerRadius: CornerRadius.control)
                             }
                         }
                         .opacity(sp?.supported == false ? 0.78 : 1.0)
@@ -544,7 +537,7 @@ struct UnifiedThreadCleanupSection: View {
                         }
                     }
                     .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.elevated.color))
+                    .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.elevated.color))
                 }
 
                 if let result {

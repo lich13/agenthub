@@ -346,7 +346,7 @@ struct UnifiedProviderWorkspaceView: View {
             HStack(spacing: 4) {
                 HStack(spacing: 5) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                             .fill(palette.accentSoft.color)
                             .frame(width: 22, height: 22)
                         AgentBrandIcon(brandId, size: 14)
@@ -382,7 +382,7 @@ struct UnifiedProviderWorkspaceView: View {
                                 .foregroundStyle((model.groupingMode == .byWorkspace ? palette.accent : palette.textMuted).color)
                                 .frame(width: 25, height: 25)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                                         .fill(model.groupingMode == .byWorkspace ? palette.accentSoft.color : Color.clear)
                                 )
                                 .contentShape(Rectangle())
@@ -761,11 +761,11 @@ struct UnifiedProviderWorkspaceView: View {
                                                 .padding(.horizontal, 8)
                                                 .frame(height: 24)
                                                 .background(
-                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                    RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                                                         .fill(palette.elevated.color)
                                                 )
                                                 .overlay(
-                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                    RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                                                         .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                                                 )
                                                 .contentShape(Rectangle())

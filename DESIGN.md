@@ -35,6 +35,10 @@ Light: `--bg-rail: #f8f9fb`, `--bg-surface: #f3f5f8`, `--bg-stage: #ffffff`, `--
 
 Dark: `--bg-rail: #111318`, `--bg-surface: #1b1f27`, `--bg-stage: #161920`, `--bg-elevated: #222731`, `--user-bubble: #262d3d`, `--bg-selected: #2a313d`, `--text-primary: #f8fafc`, `--text-muted: #94a3b8`, `--border-subtle: #262c36`.
 
+Corner radii come from four steps in `CornerRadius`: 6 (icon tiles, checkboxes, inline tags), 8 (buttons, fields, list rows and cards inside a panel), 12 (panels) and 16 (dialogs). Capsules, brand artwork and the user bubble keep their own shapes. Full-width pages (Probe, settings) share one centered column and a 22pt semibold title that starts at the same height.
+
+Buttons, session rows and navigation rows show a hover fill and a stronger pressed fill; disabled controls show neither, and the short fade is skipped with reduced motion.
+
 Use system fonts, stable control sizes and at least 4.5:1 text contrast. Focus indicators and essential borders meet 3:1. Long titles and paths wrap; only code and tables scroll horizontally.
 
 ## Verification

@@ -344,11 +344,11 @@ struct DeletePathCodeBlockView: View {
             .padding(.horizontal, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                     .fill(palette.codeBg.color)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                     .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
             )
     }
@@ -511,8 +511,8 @@ struct RenameableSessionRowView: View {
                     )
                     .frame(height: 30)
                     .padding(.horizontal, 10)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.background.color))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderStrong.color, lineWidth: 1))
+                    .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.background.color))
+                    .overlay(RoundedRectangle(cornerRadius: CornerRadius.control).strokeBorder(palette.borderStrong.color, lineWidth: 1))
 
                     Text(saving ? "正在保存…" : "Enter 保存 · Esc 取消")
                         .font(DesignFonts.body(10))
@@ -520,8 +520,8 @@ struct RenameableSessionRowView: View {
                 }
                 .padding(.vertical, 8)
                 .padding(.horizontal, 10)
-                .background(RoundedRectangle(cornerRadius: 10).fill(palette.elevated.color))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.accentBorder.color, lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.elevated.color))
+                .overlay(RoundedRectangle(cornerRadius: CornerRadius.control).strokeBorder(palette.accentBorder.color, lineWidth: 1))
             } else {
                 ZStack(alignment: .topTrailing) {
                     Button {
@@ -600,7 +600,7 @@ struct RenameableSessionRowView: View {
                     .buttonStyle(FullWidthRowButtonStyle(
                         selected: selected && !multiSelected,
                         multiSelected: multiSelected,
-                        cornerRadius: 10
+                        cornerRadius: CornerRadius.control
                     ))
                     .disabled(disabled)
                     .overlay(SessionRowMenuArea(rowKey: sessionKey, actions: contextMenuActions))
@@ -611,7 +611,7 @@ struct RenameableSessionRowView: View {
                                 .foregroundStyle(palette.textMuted.color)
                                 .frame(width: 28, height: 28)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                         .fill(palette.hover.color.opacity(isRowHovered ? 0.65 : 0))
                                 )
                                 .contentShape(Rectangle())
@@ -766,7 +766,7 @@ struct ProjectWorkspaceGroupHeaderView: View {
             .padding(.vertical, 5)
             .frame(minHeight: 28)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                     .fill(hovered ? palette.hover.color.opacity(0.65) : Color.clear)
             )
             .contentShape(Rectangle())
@@ -895,8 +895,8 @@ struct SessionBatchBarAndDialogView: View {
                     }
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 12).fill(palette.elevated.color))
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(palette.borderStrong.color, lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: CornerRadius.panel).fill(palette.elevated.color))
+                .overlay(RoundedRectangle(cornerRadius: CornerRadius.panel).strokeBorder(palette.borderStrong.color, lineWidth: 1))
             }
 
             if let notice, !notice.isEmpty {
@@ -1012,7 +1012,7 @@ struct WorkspaceSidebarFilterMenuButton: View {
                 .foregroundStyle((isFiltered ? palette.accent : palette.textMuted).color)
                 .frame(width: 25, height: 25)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                         .fill(isFiltered ? palette.accentSoft.color : Color.clear)
                 )
                 .contentShape(Rectangle())
@@ -1073,8 +1073,8 @@ struct WorkspaceSidebarSearchField: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 34)
-        .background(RoundedRectangle(cornerRadius: 8).fill(palette.elevated.color))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderStrong.color, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.elevated.color))
+        .overlay(RoundedRectangle(cornerRadius: CornerRadius.control).strokeBorder(palette.borderStrong.color, lineWidth: 1))
         .onChange(of: query) { next in
             if next != draftQuery {
                 debounceTask?.cancel()
@@ -1136,7 +1136,7 @@ struct WorkspaceActiveFilterPillBanner: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.accentSoft.color))
+            .background(RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous).fill(palette.accentSoft.color))
         }
     }
 }

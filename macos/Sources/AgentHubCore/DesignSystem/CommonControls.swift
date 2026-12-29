@@ -1,6 +1,17 @@
 import AppKit
 import SwiftUI
 
+private extension View {
+    /// Pointer feedback for the button styles below; the fade is skipped when motion is reduced.
+    func trackingHover(_ hovered: Binding<Bool>) -> some View {
+        onHover { hovered.wrappedValue = $0 }
+            .animation(
+                AccessibilityMotionObserver.shared.reduceMotion ? nil : .easeOut(duration: 0.12),
+                value: hovered.wrappedValue
+            )
+    }
+}
+
 // MARK: - Full-Rectangle Hit-Target Button Styles (Never bare .plain)
 
 struct PrimaryButtonStyle: ButtonStyle {
@@ -13,6 +24,7 @@ struct PrimaryButtonStyle: ButtonStyle {
     private struct InnerBody: View {
         @Environment(\.agentHubPalette) private var palette
         @Environment(\.isEnabled) private var isEnabled
+        @State private var hovered = false
         let configuration: Configuration
 
         var body: some View {
@@ -22,10 +34,12 @@ struct PrimaryButtonStyle: ButtonStyle {
                 .padding(.horizontal, 12)
                 .frame(minHeight: LayoutMetrics.formControlHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill((configuration.isPressed ? palette.buttonHover : palette.buttonBg).color)
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
+                        .fill((configuration.isPressed || (hovered && isEnabled) ? palette.buttonHover : palette.buttonBg).color)
+                        .opacity(configuration.isPressed ? 0.85 : 1.0)
                 )
                 .contentShape(Rectangle())
+                .trackingHover($hovered)
                 .opacity(isEnabled ? 1.0 : 0.45)
         }
     }
@@ -41,6 +55,7 @@ struct SecondaryButtonStyle: ButtonStyle {
     private struct InnerBody: View {
         @Environment(\.agentHubPalette) private var palette
         @Environment(\.isEnabled) private var isEnabled
+        @State private var hovered = false
         let configuration: Configuration
 
         var body: some View {
@@ -50,14 +65,15 @@ struct SecondaryButtonStyle: ButtonStyle {
                 .padding(.horizontal, 12)
                 .frame(minHeight: LayoutMetrics.formControlHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill((configuration.isPressed ? palette.hover : palette.elevated).color)
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
+                        .fill((configuration.isPressed ? palette.selected : hovered && isEnabled ? palette.hover : palette.elevated).color)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                         .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                 )
                 .contentShape(Rectangle())
+                .trackingHover($hovered)
                 .opacity(isEnabled ? 1.0 : 0.45)
         }
     }
@@ -77,6 +93,7 @@ struct DangerButtonStyle: ButtonStyle {
     private struct InnerBody: View {
         @Environment(\.agentHubPalette) private var palette
         @Environment(\.isEnabled) private var isEnabled
+        @State private var hovered = false
         let configuration: Configuration
         let soft: Bool
 
@@ -90,14 +107,19 @@ struct DangerButtonStyle: ButtonStyle {
                 .padding(.horizontal, 12)
                 .frame(minHeight: LayoutMetrics.formControlHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(bg.color.opacity(configuration.isPressed ? 0.85 : 1.0))
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
+                        .fill(bg.color)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
+                                .fill(fg.color.opacity(configuration.isPressed ? 0.16 : hovered && isEnabled ? 0.08 : 0))
+                        }
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                         .strokeBorder(border.color, lineWidth: 1)
                 )
                 .contentShape(Rectangle())
+                .trackingHover($hovered)
                 .opacity(isEnabled ? 1.0 : 0.45)
         }
     }
@@ -117,18 +139,21 @@ struct IconButtonStyle: ButtonStyle {
     private struct InnerBody: View {
         @Environment(\.agentHubPalette) private var palette
         @Environment(\.isEnabled) private var isEnabled
+        @State private var hovered = false
         let configuration: Configuration
         let dimension: CGFloat
 
         var body: some View {
+            let highlighted = configuration.isPressed || (hovered && isEnabled)
             configuration.label
-                .foregroundStyle((configuration.isPressed ? palette.textPrimary : palette.textMuted).color)
+                .foregroundStyle((highlighted ? palette.textPrimary : palette.textMuted).color)
                 .frame(width: dimension, height: dimension)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(configuration.isPressed ? palette.hover.color : Color.clear)
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
+                        .fill(configuration.isPressed ? palette.selected.color : highlighted ? palette.hover.color : Color.clear)
                 )
                 .contentShape(Rectangle())
+                .trackingHover($hovered)
                 .opacity(isEnabled ? 1.0 : 0.45)
         }
     }
@@ -139,7 +164,7 @@ struct FullWidthRowButtonStyle: ButtonStyle {
     var multiSelected: Bool
     var cornerRadius: CGFloat
 
-    init(selected: Bool = false, multiSelected: Bool = false, cornerRadius: CGFloat = 8) {
+    init(selected: Bool = false, multiSelected: Bool = false, cornerRadius: CGFloat = CornerRadius.control) {
         self.selected = selected
         self.multiSelected = multiSelected
         self.cornerRadius = cornerRadius
@@ -157,6 +182,7 @@ struct FullWidthRowButtonStyle: ButtonStyle {
     private struct InnerBody: View {
         @Environment(\.agentHubPalette) private var palette
         @Environment(\.isEnabled) private var isEnabled
+        @State private var hovered = false
         let configuration: Configuration
         let selected: Bool
         let multiSelected: Bool
@@ -167,7 +193,7 @@ struct FullWidthRowButtonStyle: ButtonStyle {
                 palette.accentSoft.color
             } else if selected {
                 palette.selected.color
-            } else if configuration.isPressed {
+            } else if configuration.isPressed || (hovered && isEnabled) {
                 palette.hover.color
             } else {
                 Color.clear
@@ -192,6 +218,7 @@ struct FullWidthRowButtonStyle: ButtonStyle {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .contentShape(Rectangle())
+                .trackingHover($hovered)
                 .opacity(isEnabled ? 1.0 : 0.45)
         }
     }
@@ -331,6 +358,31 @@ struct StatusSummaryView: View {
     }
 }
 
+/// Title of a full-width page, as tall as the header controls beside it.
+struct ConsolePageTitle: View {
+    @Environment(\.agentHubPalette) private var palette
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(DesignFonts.body(22, weight: .semibold))
+            .foregroundStyle(palette.textPrimary.color)
+            .frame(minHeight: 32)
+    }
+}
+
+extension View {
+    /// Centered column shared by the full-width pages, so their titles start at the same height.
+    func consolePageColumn(isNarrow: Bool) -> some View {
+        frame(maxWidth: LayoutMetrics.consolePageMaxWidth, alignment: .leading)
+            .padding(.vertical, isNarrow ? 16 : 20)
+            .padding(.horizontal, isNarrow ? 14 : 32)
+            .frame(maxWidth: .infinity)
+    }
+}
+
 struct PanelCard<HeaderAction: View, Content: View>: View {
     @Environment(\.agentHubPalette) private var palette
     let title: String
@@ -368,7 +420,7 @@ struct PanelCard<HeaderAction: View, Content: View>: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: CornerRadius.panel, style: .continuous)
                 .fill(palette.surface.color)
                 .shadow(
                     color: palette.shadow1.color.color,
@@ -378,7 +430,7 @@ struct PanelCard<HeaderAction: View, Content: View>: View {
                 )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: CornerRadius.panel, style: .continuous)
                 .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
         )
     }
@@ -456,7 +508,7 @@ struct CollapsiblePanelCard<SummaryBadges: View, HeaderTrailing: View, Content: 
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: CornerRadius.panel, style: .continuous)
                 .fill(palette.surface.color)
                 .shadow(
                     color: palette.shadow1.color.color,
@@ -466,7 +518,7 @@ struct CollapsiblePanelCard<SummaryBadges: View, HeaderTrailing: View, Content: 
                 )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: CornerRadius.panel, style: .continuous)
                 .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
         )
     }
@@ -918,7 +970,7 @@ struct ConfirmDialogOverlay<Content: View>: View {
             .padding(24)
             .frame(maxWidth: 520, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                     .fill(palette.elevated.color)
                     .shadow(
                         color: palette.shadow2.color.color,
@@ -928,7 +980,7 @@ struct ConfirmDialogOverlay<Content: View>: View {
                     )
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                     .strokeBorder(palette.borderStrong.color, lineWidth: 1)
             )
             .padding(.horizontal, 16)
@@ -956,7 +1008,7 @@ struct UnevenTopAccentBar: View {
     var height: CGFloat
     var cornerRadius: CGFloat
 
-    init(color: Color, height: CGFloat = 2.5, cornerRadius: CGFloat = 12) {
+    init(color: Color, height: CGFloat = 2.5, cornerRadius: CGFloat = CornerRadius.panel) {
         self.color = color
         self.height = height
         self.cornerRadius = cornerRadius

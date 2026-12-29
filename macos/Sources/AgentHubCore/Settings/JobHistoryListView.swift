@@ -174,13 +174,13 @@ struct JobRecordRowView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .task(id: "\(job.id):\(job.status):\(store.isWindowVisible)") { await fetchOutput() }
-                .background(RoundedRectangle(cornerRadius: 8).fill(palette.codeBg.color))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.codeBg.color))
+                .overlay(RoundedRectangle(cornerRadius: CornerRadius.control).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
             }
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.elevated.color))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderStrong.color, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.elevated.color))
+        .overlay(RoundedRectangle(cornerRadius: CornerRadius.control).strokeBorder(palette.borderStrong.color, lineWidth: 1))
     }
 
     private func fetchOutput() async {

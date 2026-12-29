@@ -327,10 +327,10 @@ struct ProbeWorkspaceView: View {
                                 .padding(.vertical, 10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 8)
+                                    RoundedRectangle(cornerRadius: CornerRadius.control)
                                         .fill(palette.errBg.color)
                                         .overlay(
-                                            RoundedRectangle(cornerRadius: 8)
+                                            RoundedRectangle(cornerRadius: CornerRadius.control)
                                                 .strokeBorder(palette.errBorder.color, lineWidth: 1)
                                         )
                                 )
@@ -365,10 +365,7 @@ struct ProbeWorkspaceView: View {
                             isExpanded: sectionBinding(.jobs)
                         )
                     }
-                    .frame(maxWidth: LayoutMetrics.consolePageMaxWidth, alignment: .leading)
-                    .padding(.vertical, isNarrow ? 16 : 20)
-                    .padding(.horizontal, isNarrow ? 14 : 32)
-                    .frame(maxWidth: .infinity)
+                    .consolePageColumn(isNarrow: isNarrow)
                 }
 
                 if let dialog = pendingHookDialog {
@@ -383,7 +380,7 @@ struct ProbeWorkspaceView: View {
                                 .foregroundStyle(palette.textSecondary.color)
                                 .padding(8)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(palette.codeBg.color))
+                                .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.codeBg.color))
                         }
                         FlowButtonRow(spacing: 8, lineSpacing: 8) {
                             Button("取消") {
@@ -450,9 +447,7 @@ struct ProbeWorkspaceView: View {
     @ViewBuilder
     private var headerBar: some View {
         HStack(spacing: 8) {
-            Text("Probe")
-                .font(DesignFonts.body(22, weight: .semibold))
-                .foregroundStyle(palette.textPrimary.color)
+            ConsolePageTitle("Probe")
             StatusSummaryView(.counts([
                 ("错误", status?.errorMonitorIncidentCount ?? 0, .danger),
                 ("目录告警", status?.discoveryWarnings?.count ?? 0, .warning),
@@ -467,7 +462,6 @@ struct ProbeWorkspaceView: View {
             .buttonStyle(IconButtonStyle(dimension: 32))
             .help("刷新 Probe")
         }
-        .frame(minHeight: 32)
     }
 
     @ViewBuilder
@@ -620,8 +614,8 @@ struct ProbeWorkspaceView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.elevated.color))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.borderStrong.color, lineWidth: 1))
+                    .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.elevated.color))
+                    .overlay(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).strokeBorder(palette.borderStrong.color, lineWidth: 1))
                 }
             }
 
@@ -812,9 +806,9 @@ struct ProbeWorkspaceView: View {
                         hostEntryRow(entry, isNarrow: isNarrow)
                     }
                 }
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.elevated.color))
+                .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.elevated.color))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                         .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
                 )
 
@@ -968,9 +962,9 @@ struct ProbeWorkspaceView: View {
                             .padding(.vertical, 7)
                         }
                     }
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.elevated.color))
+                    .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.elevated.color))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                             .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
                     )
                 }
@@ -1025,7 +1019,7 @@ struct ProbeWorkspaceView: View {
                             }
                         }
                         .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(palette.elevated.color))
+                        .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.elevated.color))
                     }
                 }
             }
@@ -1052,8 +1046,8 @@ struct ProbeWorkspaceView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .frame(minHeight: 34)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.elevated.color))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.elevated.color))
+        .overlay(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
     }
 
     private func labeledField(_ label: String, placeholder: String, value: String, onChange: @escaping @MainActor (String) -> Void) -> some View {
@@ -1421,9 +1415,9 @@ private struct ProbeDraftField: View {
             .foregroundStyle(palette.textPrimary.color)
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: LayoutMetrics.formControlHeight, maxHeight: LayoutMetrics.formControlHeight)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.elevated.color))
+            .background(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous).fill(palette.elevated.color))
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                     .strokeBorder(isFocused ? palette.accent.color : palette.borderStrong.color, lineWidth: isFocused ? 1.5 : 1)
             )
             .contentShape(Rectangle())
