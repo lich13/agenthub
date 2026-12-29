@@ -6,17 +6,17 @@
 
 `github.ci.status` 通过 AgentHubUseCases 及薄 FFI／SSH RPC 适配返回账号与运行摘要；`github_ci` 为可选能力，旧服务不显示面板。配置沿用 `probe.settings.get/save` 的 `notifications.notify_github_ci`，默认 false，监控还受 Probe 主开关控制。Bark 的启停独立控制实际投递。
 
-现有 serve／monitor 启动独立扫描循环，App 与 Hook 的后台启动判断均包含 CI 开关。关闭 CI 时只读取现有缓存，首次读取与手动刷新均不请求扫描，refreshing 为 false；DesktopState 不再持有独立 Monitor。`gh auth token --hostname github.com` 只在来源机器的当前服务用户下执行，凭据仅驻留后端内存，按 60 秒核对账号和凭据，5 秒扫描复用已有 token；账号、凭据或目录读取失败按 60 秒或实际 Retry-After 重试，失败不延长凭据有效期。ETag 缓存仅保存解析后的账号、仓库和运行摘要，Bot 身份在 200 响应时计算，304 不重复解析完整响应。扫描按到期时间调度，未变快照不新增写入。扫描直接使用 GitHub REST Actions API，复用 HTTP 连接、ETag 及同源校验；账号名下公开／私有／fork 仓库目录每 10 分钟分页刷新，并淘汰已消失仓库的运行缓存。有符合来源筛选条件的未结束运行时每 5 秒、空闲时每 60 秒仅查询该仓库首页 `per_page=10`，不翻运行历史或追查窗口外旧运行／旧重跑。前端先筛选仓库，再按现有更新时间最多展示 20 条，展示上限不限制通知判断。运行日志和产物通过 GitHub 查看。
+现有 serve／monitor 启动独立扫描循环，App 与 Hook 的后台启动判断均包含 CI 开关。关闭 CI 时只读取现有缓存，首次读取与手动刷新均不请求扫描，refreshing 为 false；DesktopState 不再持有独立 Monitor。`gh auth token --hostname github.com` 只在来源机器的当前服务用户下执行，凭据仅驻留后端内存。账号每 60 秒核对一次；`gh` 的 `hosts.yml` 未变时沿用内存中的凭据，不派生 `gh`，每 10 分钟仍完整重读一次；没有该文件（例如只用环境变量登录）时照旧每 60 秒读取。5 秒扫描复用已有 token；账号、凭据或目录读取失败按 60 秒或实际 Retry-After 重试，失败不延长凭据有效期。ETag 缓存仅保存解析后的账号、仓库和运行摘要，Bot 身份在 200 响应时计算，304 不重复解析完整响应。扫描按到期时间调度，未变快照不新增写入。扫描直接使用 GitHub REST Actions API，复用 HTTP 连接、ETag 及同源校验；账号名下公开／私有／fork 仓库目录每 10 分钟分页刷新，并淘汰已消失仓库的运行缓存。有符合来源筛选条件的未结束运行时每 5 秒、空闲时每 60 秒仅查询该仓库首页 `per_page=10`，不翻运行历史或追查窗口外旧运行／旧重跑。前端先筛选仓库，再按现有更新时间最多展示 20 条，展示上限不限制通知判断。运行日志和产物通过 GitHub 查看。
 
 Linux 服务与独立 Mac monitor 共用配置文件缓存，扫描快照及最终提交都在短 SQLite 事务内读取最新有效配置。设置保存从同一事务内读取文件旧值、原子替换 TOML、写加密设置并更新 CI 基线；网络请求在事务外。扫描期间新增刷新请求由已提交结果满足，设置启停、仓库、Bot 筛选或基线变化时丢弃旧结果并保留刷新请求，同时合并并发确认。限流时间只留在 Monitor 内存，限流期间的刷新及时结束并返回现有错误；状态保留首次读取需要的 last_scan_ms，旧版含 retry_at_ms 的状态可读取但不再写入或公开该字段。
 
 现有 settings 保存基线、有界摘要与待交接事件，未变化时不重写；CI 快照的可缺省 repository_observed_ms 记录各仓库结果变化或首次成功跨过来源基线的时间，失败及其他仓库刷新不推进该证据；设置接口与直接修改配置均处理每次取消 Bot 过滤的截止时间。协议 2、schema 3 无变化。首次启用、重新启用及账号变化的基线轮跳过全部已完成记录，在途任务结束仍通知。Bark 与 Mac 对当前来源基线内已观察到的未完成 → 完成或新 attempt 使用状态变化判定，避免 GitHub 整秒时间戳早于毫秒基线而漏报；无有效前态时仍按截止时间跳过历史。Monitor::tick 直接返回可投递事件，Stored.pending 继续持久化；成功处理的事件批量确认一次，中途失败保留尚未处理项。过期事件过滤、首发有效性和加密队列重试复核保持。账号 ID、仓库 ID、run ID、attempt 构成投递身份；仅 success、failure、timed_out 进入现有加密 Bark 队列。关闭、切号及新 attempt 会停止旧投递，重启保留去重与有限重试。Bark 内部请求增加可选 url，旧队列未含该字段仍可读取；CI 直接使用 GitHub 返回的 html_url。通知历史维护直接使用 SQL 删除结果计数，移除无调用的统计及 dry-run 分支；去重按复合主键原子认领或过期续期，过期标记一次批量删除，保留期、保护集合及范围不变。
 
-桌面通过单个 5 秒串行观察任务读取当前机器缓存，与 Probe 页面可见性无关；`github.ci.status` 的 `cached_only` 默认 false，为 true 时不请求扫描，响应带已有 `baseline_ms` 及来源机器的 `monitored_repositories`、`filter_bots`、`scanned_repository_ids`。新加入的仓库首次结果独立建立基线，成功扫描过的空仓库后续新运行照常通知；不读取本机配置替代远程筛选。观察状态仅保留机器修订、账号、启用基线及运行尝试身份，不落盘；首次观察跳过已完成记录，换机、切号和重新启用重新建立基线。读取沿用现有 SSH 通道，迟到响应不参与通知。macOS 使用 UserNotifications，请求系统授权、支持前台呈现和点击打开运行页；Bark 的持久化队列、确认与重试独立保留；桌面详情缓存空闲回收仍为 60 秒。完成记录不再额外受全局 1000 条限制。
+桌面通过单个 5 秒串行观察任务读取当前机器缓存，与 Probe 页面可见性无关；来源机器关闭 CI 监控时暂停读取，60 秒后重查，本 App 保存设置或切换机器时立即重查；`github.ci.status` 的 `cached_only` 默认 false，为 true 时不请求扫描，响应带已有 `baseline_ms` 及来源机器的 `monitored_repositories`、`filter_bots`、`scanned_repository_ids`。新加入的仓库首次结果独立建立基线，成功扫描过的空仓库后续新运行照常通知；不读取本机配置替代远程筛选。观察状态仅保留机器修订、账号、启用基线及运行尝试身份，不落盘；首次观察跳过已完成记录，换机、切号和重新启用重新建立基线。读取沿用现有 SSH 通道，迟到响应不参与通知。macOS 使用 UserNotifications，请求系统授权、支持前台呈现和点击打开运行页；Bark 的持久化队列、确认与重试独立保留；桌面详情缓存空闲回收仍为 60 秒。完成记录不再额外受全局 1000 条限制。
 
 CI 比对以本轮临时索引查找新旧运行及待发事件，排序、attempt 与基线语义保持；只对符合通知条件的新增完成结果解析时间。Mac 只在观察到待发事件时申请系统通知授权，由原生授权回调发送该批事件，观察循环不等待；消费前核对来源，已接受事件按原机器名称投递。系统通知标识使用运行事件身份，不包含连接修订。本机 CI 关闭时重置观察状态且不读取数据库。HTTP 客户端与 updater 共用 reqwest 0.13.4 和 ring。
 
-关闭的 Provider／错误监控仅状态或统计变化时写库；启用状态下状态、游标、扫描行数或新增异常变化时立即写库，完全空闲未变的 `"ok"` 心跳按 300 秒节流写库。Claude Hooks 设置操作不再读取无用配置；通知扫描仍只在处理启用的 Claude 时读取 Hook 配置。Probe 同步聚合进入既有 `read_tasks::spawn_blocking`，复用本轮定位结果，仅读取候选会话的通知状态，不请求目录大小；没有候选时返回空扫描，保留解析错误计数与重复身份检查。后台通知扫描范围保持；首发和重试先定位目标，再复核对应来源，Grok 目标事件仅复核一次，DSH／Grok Bot 不读无关正文。实时活动态势（`ProbeLiveOverview`）覆盖 Codex、Claude Code、Grok Build（`active_sessions`＋内核进程校验）、Antigravity（在线多实例与离线 CLI 锁）、DSH（`session.lock`＋未结回合／提问／审批）、Pi（受管扩展状态登记，缺失时按进程工作目录推断）及本机 Grok Bot（待回复／待授权），通知汇总包含七大 Provider。
+关闭的 Provider／错误监控仅状态或统计变化时写库；启用状态下状态、游标、扫描行数或新增异常变化时立即写库，完全空闲未变的 `"ok"` 心跳与原生扫描时间按 300 秒节流写库。Claude Hooks 设置操作不再读取无用配置；通知扫描仍只在处理启用的 Claude 时读取 Hook 配置。Probe 同步聚合进入既有 `read_tasks::spawn_blocking`，复用本轮定位结果，仅读取候选会话的通知状态，不请求目录大小；没有候选时返回空扫描，保留解析错误计数与重复身份检查。后台通知扫描范围保持；首发和重试先定位目标，再复核对应来源，Grok 目标事件仅复核一次，DSH／Grok Bot 不读无关正文。`probe.status` 只返回界面会读的字段，每次请求当场计算、不另设缓存。实时活动态势（`active_sessions`）覆盖 Codex、Claude Code、Grok Build（`active_sessions`＋内核进程校验）、Antigravity（在线多实例与离线 CLI 锁）、DSH（`session.lock`＋未结回合／提问／审批）、Pi（受管扩展状态登记，缺失时按进程工作目录推断）及本机 Grok Bot（待回复／待授权），通知汇总包含七大 Provider。
 
 隐藏扫描统一 start/poll/cancel，取消旧无模式入口；线程行及其中两种父 ID／JSON 关系只读一次，再在同一连接中补充 spawn edges。来源租约保持至终态写完；统一预览接受可选的范围列表，不带参数（含旧空请求）时只遍历 v2.1.43 既有的六个范围（见[管理与隐藏扫描](#管理与隐藏扫描)），内部固定范围以枚举遍历；执行仍校验外部范围、确认、目标和指纹，不同步扫描隐藏线程；分页器负责开始／停止与终态回调，缺失分页进度直接报错。Probe 两端共用保存入口，使用已有 toml_edit 依赖按语义编辑目标表和键，保留未知内容、注释及多行字符串；待写文本直接解析并加载 env、规范化，仅在文本变化时原子替换配置路径并保留原权限，不维护符号链接；空补丁不写 TOML，Key 仍加密写入，env 仍为 0600。DSH 归档／恢复只定位目标，删除继续使用排他租约并核验 inode 和后代；统一归档清理直接由 execute 扫描与校验一次；改名与归档后复用定位结果及最新归档集合生成摘要。
 
@@ -110,7 +110,7 @@ Probe 复用原生轮询、启用基线、消息游标、加密队列与有限�
 
 ### Antigravity 与 DeepSeek Harness
 
-Antigravity 当前回合遍历完整相关子代理树，沿用循环去重；每个子代理提取待处理任务、子代理 ID 与时间锚点后释放原始 steps，逆序评估时共享最终状态表，保留较晚发现后代的最新时间，不为优化新增深度或数量限制。进程表在一次根会话读取中按需取得一次，由根与相关子代理共用，下次读取重新取得。
+Antigravity 的子会话只认 `invoke_subagent` 调用返回的 ID，按调用配对；其他工具输出中出现的会话 ID 不算，子会话自身记录指向其他父会话或自为根时排除，删除范围同此。当前回合遍历完整相关子代理树，沿用循环去重；每个子代理提取待处理任务、子代理 ID 与时间锚点后释放原始 steps，逆序评估时共享最终状态表，保留较晚发现后代的最新时间，不为优化新增深度或数量限制。进程表在一次根会话读取中按需取得一次，由根与相关子代理共用，下次读取重新取得。
 
 `antigravity.{list,detail,rename,archive,restore}` 与 `dsh.{list,detail,rename,archive,restore}` 经共享 `SessionUseCases`、Linux RPC、FFI 及远端 allowlist 暴露，同时扩展 `sessions.bulkPreview`／`sessions.bulkExecute`（`archive`、`restore`、`delete`）与 `sessions.search`／`sessions.attachmentRead`。六个代码 Provider 列表摘要统一附带可选 `workspaceRoot`（单次只读解析 `<cwd>/.git` worktree 指针文件，零 `git` 子进程，兼容 `ProtectHome=read-only`）供 macOS 跨平台「工作区」总览页与页内工作区分组归并。API 协议保持 **2**，`LinuxServerApi` 完整声明 `github_ci`、`codex_account_scope`、`hidden_cleanup_scan`、`antigravity_sessions`、`antigravity_notifications`、`pi_sessions`、`pi_notifications`、`provider_hooks`（DSH 会话保持 `dsh_sessions: false` 以探测或平滑提示）。
 
@@ -140,7 +140,7 @@ Antigravity 与 DSH 共用有界 `ReadCache`，快照包含不可变事件及按
 
 `visibleMarkdown` 在解析前按源范围去除结构化 memory 与完整 `external_codex_apps_open_page`/page_id 元数据，并有渲染保护；CommonMark 代码、引用和普通示例不被误删。显示、复制、预览、Plan 内容和文件名共用清理结果。指令分段、GFM AST 解析（Rust `pulldown-cmark`）与 `NSAttributedString` 排版按原文复用有界缓存，不保存路径解析结果或折叠状态；文件链接的路径范围与代码块复制在原生视图渲染时取得。
 
-`sessions.search` 是当前机器内的只读动作，输入 Provider、线程/Provider 范围、opaque key、query、cursor 和 limit，不接受文件路径。搜索摘要与有界正文页，返回稳定 block/event position key；达到现有 200 条上限立即停止后续历史读取，保持原顺序和分页规则。当前线程按选中身份直接读取，不扫描最近 200 条列表。用户搜索取实际正文、问题/回答、附件名和指令块，自动字段不重复命中。AGENTS.md 命中仍能展开上下文。Plan、工具、助手回复保留搜索锚点，但不成为用户时间线刻度。
+`sessions.search` 是当前机器内的只读动作，输入 Provider、线程/Provider 范围、opaque key、query、cursor 和 limit，不接受文件路径。搜索摘要与有界正文页，返回稳定 block/event position key；达到现有 200 条上限立即停止后续历史读取，保持原顺序和分页规则。当前线程按选中身份直接读取，不扫描最近 200 条列表。用户搜索取实际正文、问题/回答、附件名和指令块，自动字段不重复命中。Provider 范围只搜最近 200 个会话，超出时在结果中提示。AGENTS.md 命中仍能展开上下文。Plan、工具、助手回复保留搜索锚点，但不成为用户时间线刻度。
 
 Swift `PagedHistoryStore` 分离最新窗口轮询与历史取页；静态页不重复请求，只刷新变化的已加载身份，快速追加时补齐中间窗口。`HistoryScrollAnchorCoordinator` 统一首次底部定位、向上滚动意图门控、搜索分页、请求互斥和可见消息＋合并别名像素偏移恢复；失败或游标不前进停止自动重试。时间轴窗口直接请求定位游标，复用最新变更记录，无需下载中间全部历史。
 
@@ -174,7 +174,7 @@ Codex 账号隔离：Codex 0.168 起在新会话 rollout 首行写入 `account_s
 
 cleanup.hiddenDryRun 保留 start/poll/cancel、扫描 ID 与游标和旧完整响应。只扫描元数据及原生父子关系，不核验正文或指纹；每页最多 100 项，候选总数没有业务上限。同源最多一个活动扫描，进程最多两个上下文；五分钟无请求释放。界面加载完整确认范围后允许执行，停止结果不能执行，切换机器隔离迟到响应。
 
-DSH 归档清理纳入统一 CleanupUseCases、Linux RPC 与 FFI 入口，能力字段 dsh_archive_cleanup 可缺省为不支持，API 仍为 2。独立会话入口另由 dsh_sessions 能力声明。DSH_HOME 默认为用户 .dsh，以 storages/workspace.json v2 归档名单为准，读取明文／Zstandard session 头，只有 origin=subagent 且 parentSession 可核验的后代随归档根入选，独立 fork 保留。预览可在 DSH 运行时读取，执行必须先退出 DSH；固定 id/archiveId 经重新核验后删除专属目录、锁和投影缓存，仅移除成功身份的归档、置顶及工作区引用。后续新增归档不自动纳入，恢复或归属变化跳过，文件／索引并发变化停止相关写入，失败项目保留原因供重试。共享附件、项目和配置不清理，损坏或自定义持久化格式明确拒绝，缺少存储为空状态；systemd 仅对 sessions 和 storages 子目录授权写入，覆盖默认及自定义根。
+DSH 归档清理纳入统一 CleanupUseCases、Linux RPC 与 FFI 入口，能力字段 dsh_archive_cleanup 可缺省为不支持，API 仍为 2。独立会话入口另由 dsh_sessions 能力声明。DSH_HOME 默认为用户 .dsh，以 storages/workspace.json v2 归档名单为准，读取明文／Zstandard session 头，只有 origin=subagent 且 parentSession 可核验的后代随归档根入选，独立 fork 保留。预览可在 DSH 运行时读取，执行必须先退出 DSH；固定 id/archiveId 经重新核验后按叶节点优先删除：先清投影缓存与 `resume-pins` 中的对应项，再删专属目录和锁，子线程未清理时父线程保留并报告失败，可直接重试；仅移除成功身份的归档、置顶及工作区引用。后续新增归档不自动纳入，恢复或归属变化跳过，文件／索引并发变化停止相关写入，失败项目保留原因供重试。共享附件、项目和配置不清理，损坏或自定义持久化格式明确拒绝，缺少存储为空状态；systemd 仅对 sessions 和 storages 子目录授权写入，覆盖默认及自定义根。
 
 Pi 空残余会话清理以范围 `pi_empty` 纳入同一统一预览与执行入口，候选条件、相对键校验和占用门槛见 [Pi](#pi)；不属于归档清理，也不进入隐藏扫描。`cleanup.unifiedDryRun` 接受可选的 `{"request":{"scopes":[…]}}`：不带时只回传 v2.1.43 既有的六个范围，先升级服务时旧版 App 不会看到、也不会自动勾选并提交它无法显示的 `pi_empty`；v2.1.44 App 明确请求全部七个范围。未知范围名被拒绝，旧版服务忽略此参数。
 
@@ -206,7 +206,7 @@ Linux 派发经 `rpc_dispatch` 直接返回 `Box<RawValue>`／`Result<Value, Api
 
 Probe 关闭时普通 Bark 待发项结束并清除加密正文，重新启用推进已有通道基线；显式测试只受 Bark 通知开关控制。错误监控的有效关闭／开启重置已有游标，首次扫描建立末尾基线，重新开启到首次扫描之间的错误也不补发；其待发项服从错误监控开关。Codex 普通反馈与异步问题基线随有效开关在保存事务内同步，监控／Hook 同步在同一事务内读取配置，来源复核只读基线，不用旧配置改写。
 
-Codex 通知先按当前配置与旧去重记录判断通道关闭、事件开关关闭和重复事件，命中即返回原跳过结果；确定入队后才对 rollout 计算内容摘要并写入候选，重试前的来源复核保持。错误监控每轮读取上限为扫描函数已有的 1,000 行。安装／移除 Codex Hook 用 toml_edit 就地编辑 `config.toml`：只改 `features.hooks` 的值并移除 `hooks.json` 对应的过期状态表，其余注释、键顺序与文本逐字节保留；缺少 `[features]` 时追加到文件末尾，响应只在实际复制了备份时返回备份路径。
+Codex 通知先按当前配置与旧去重记录判断通道关闭、事件开关关闭和重复事件，命中即返回原跳过结果；确定入队后才对 rollout 计算内容摘要并写入候选，重试前的来源复核保持。错误监控每轮读取上限为扫描函数已有的 1,000 行。Codex 会修剪每个线程的旧日志行；游标所指的行消失而行号仍能证明是同一个库时，从游标继续读，换库或重建的库仍只建立基线。安装／移除 Codex Hook 用 toml_edit 就地编辑 `config.toml`：只改 `features.hooks` 的值并移除 `hooks.json` 对应的过期状态表，其余注释、键顺序与文本逐字节保留；缺少 `[features]` 时追加到文件末尾，响应只在实际复制了备份时返回备份路径。
 
 Antigravity 通知在本机 macOS 与远端 Linux `agenthub-webd`（只读离线 `antigravity-cli`／桌面存储，`LinuxServerApi` 开放 `antigravity_notifications`）同步运行，两端都可安装 `~/.gemini/config/hooks.json` 受管 Stop Hook 即时推送，并照旧每轮 Probe 轮询（提问与授权等待没有 Hook）；DSH 的通知仍仅在本机运行（`dsh_notifications` 仅由 macOS 桌面声明），协议仍为 2。每种来源提供总开关及完成、失败、需要回复、需要授权四类开关，默认关闭，沿用现有 Probe 间隔、数据库、持久化认领和加密队列；存量开启 Antigravity 通知的实例首次扫描 CLI 存储时持久化一次性 `antigravity_cli_resume_cutoff_ms`，跳过升级前历史会话。
 
@@ -236,7 +236,7 @@ Mac 普通启动和保存设置使用非强制 kickstart；仅 helper 内容变�
 
 原生 Codex 问题解析位于 `codex/user_input.rs`，统一同步 question、异步 title 和字符串/对象选项。tracker 以原始 turn/call/question 身份配对完整回复，处理明确取消与替换；工具确认、背景进度或正常完成不能关闭尚未回答的问题。异步 monitor 独立于列表状态，与 Hook、passive、Stop 共用发送前复核。启用基线和原子 per-call 认领保证首次跳过旧历史、部分回答不产生新身份，重启/TTL 过期不重发已确认调用。
 
-Claude 轮询复用 provider monitor 游标；已核验 owner 为 busy 的当前完成事件保留在原生加密待发队列，就绪后才领取 Bark 发送任务，不消耗发送次数或阻塞有效 Stop hook；已明确撤销且尚未被原生发送者或 Bark 领取的完成候选直接结束并清空密文，不创建可见完成事件。读取失败继续使用既有有限重试。仅明确完成／失败、未解决 AskUserQuestion、等待批准的 ExitPlanMode（正文为计划内容）或绑定 pending 主工具的权限请求符合条件，不从普通 pending tool 猜权限。回合结束时仍有原生子代理或工作流未完成（`turn_duration` 的待决计数、Stop 载荷 `background_tasks` 中的 `subagent`／`workflow`，或已核验 owner 为 busy）的，不算线程完成。带自己 `origin` 与 `promptId` 的原生唤醒记录开始独立的通知回合，但不成为用户消息、标题或时间线刻度。带 `agent_id` 的 Stop／StopFailure 属于子代理，不为会话通知；待回答原生提问对应的权限通知按该提问认领。解析器保留有效分支上先前回合的终态，后续新用户消息不清空未暂缓过的旧完成，增量游标可补发未处理事件；一轮共享扫描或按目标读取完成投递复核，避免每项全库重扫。
+Claude 轮询复用 provider monitor 游标；已核验 owner 为 busy 的当前完成事件保留在原生加密待发队列，就绪后才领取 Bark 发送任务，不消耗发送次数或阻塞有效 Stop hook；已明确撤销且尚未被原生发送者或 Bark 领取的完成候选直接结束并清空密文，不创建可见完成事件。来源读取失败的事件不领取，留到下一轮且不影响其他通知，事件时间超过 1 小时仍读不到则结束；领取之后的失败沿用既有有限重试。仅明确完成／失败、未解决 AskUserQuestion、等待批准的 ExitPlanMode（正文为计划内容）或绑定 pending 主工具的权限请求符合条件，不从普通 pending tool 猜权限。回合结束时仍有原生子代理或工作流未完成（`turn_duration` 的待决计数、Stop 载荷 `background_tasks` 中的 `subagent`／`workflow`，或已核验 owner 为 busy）的，不算线程完成。带自己 `origin` 与 `promptId` 的原生唤醒记录开始独立的通知回合，但不成为用户消息、标题或时间线刻度。带 `agent_id` 的 Stop／StopFailure 属于子代理，不为会话通知；待回答原生提问对应的权限通知按该提问认领。解析器保留有效分支上先前回合的终态，后续新用户消息不清空未暂缓过的旧完成，增量游标可补发未处理事件；一轮共享扫描或按目标读取完成投递复核，避免每项全库重扫。
 
 `claude.hooksStatus`（读取）与 `claude.hooks`（写入）是共享动作，经 FFI 与 Linux RPC 对所选机器执行，服务端由可选能力 `provider_hooks` 声明。`claude.hooksStatus` 只收 `{provider}`（多带 `request` 即拒绝），`claude.hooks` 收 `{provider, request: {action, confirmed}}`；`provider` 必填（`claude`／`grok`／`antigravity`），参数内外层都只接受 JSON 对象（数组等位置形式被拒绝）、拒绝未知字段且不接受路径，配置位置取该机器实例自己的 Provider 路径（`CLAUDE_CONFIG_DIR`、`GROK_HOME`、`~/.gemini/config`）与实际启动配置；`claude.hooks` 的 `request.action` 只有 install／remove 且须 `confirmed: true`，`status` 被拒绝。旧服务缺 `provider_hooks` 时 App 不发送这两条命令，该机器的 Hook 列只读并提示升级服务。安装须 Probe 页明确确认，App 安装和服务部署都不启用；受管条目须完整符合「本程序 `--config` 单一可还原的配置路径 专属子命令」的现行 shell 格式或旧 exec 格式；运行本程序与专属子命令但另带参数等无法识别的条目保留不动，并以 `blockedReason` 报告冲突，安装与移除拒绝执行。结构化合并并原子替换，保留用户／插件 hooks。安装、修复、移除幂等，格式错误或并发修改停止。安装、移除与启动修复前复核账号：账号只按元数据核对、先于读取内容，已存在的受管根目录与设置文件属主必须是服务的有效 UID（即服务账号与代理执行账号相同），否则拒绝并说明原因；他账号的私有目录或无权读取的文件同样回账号说明（状态回 `blockedReason`，安装／移除回错误）；缺少的子目录由同账号建立。只读文件系统（目录在服务启动时不存在）提示由服务账号建立目录后重启服务。Antigravity 只有 `agenthub` 命名空间内有可辨识的受管条目才算受管，同名但无法核实归属时跳过并报告，不整块覆盖也不删除；分组的 `enabled` 与条目格式分开判断，`enabled` 不为 `true` 时不算有效安装，启动修复保留用户的 `enabled: false`，只有确认的安装才设为 `true`。`ClaudeHooksStatus.installed` 表示有效安装：条目齐全、为当前格式、指向本实例的程序与配置，且未被 Claude 的 `disableAllHooks: true` 停用；停用时另回 `disabled: true`，归属冲突、账号不符或只读时回中文 `blockedReason`。Orca 等工具写入设置时不做并发核对，若覆盖掉 AgentHub 条目，状态回到未安装，通知退回每轮扫描。Pi 扩展的 `pi.extensionStatus`／`pi.extension` 同为共享动作，只在所选机器的固定路径写入内容固定的文件，不接受客户端路径或内容。
 
@@ -263,11 +263,11 @@ hook 先进入现有加密队列，再至多进行一次有界发送，重试由
 
 | 平台 | 判定来源 |
 | --- | --- |
-| Claude Code | Stop 载荷 `background_tasks` 中的 `shell`／`monitor`，以及会话登记的 `status:"shell"`；`shell` 与 `busy` 分开判断，不套用 busy 的过期规则。终态刚落盘的数秒内先暂缓；没有 Hook 时，唤醒回合开始即把上一回合记为等待过后台 |
-| Codex | rollout 的 `world_state` 中 `command_sessions` 增量记录（按顺序合并）与 `CommandExecution` 结束记录。命令结束不会唤醒新回合，由 AgentHub 补推；Stop 缺回合 ID 时取已核实的终态回合，仍无法确定则不暂缓 |
-| Grok Build | `updates.jsonl` 的 `background_tasks`、`task_backgrounded`／`task_completed`，按任务 ID 跨回合跟踪；唤醒回合没有正文时，仅在能证明由同一任务唤醒才沿用旧正文 |
+| Claude Code | Stop 载荷 `background_tasks` 中的 `shell`／`monitor`；没有该清单时看已核验登记的 `status:"shell"`，再用转录中的启动与结束记录补判 monitor。`shell` 与 `busy` 分开判断，不套用 busy 的过期规则。终态刚落盘而登记尚未更新时最多等 3 秒；唤醒回合开始即把上一回合记为等待过后台 |
+| Codex | rollout 的 `world_state` 中 `command_sessions` 增量记录（按顺序合并）与 `CommandExecution` 结束记录。命令结束不会唤醒新回合，由 AgentHub 补推；`codex exec` 与关闭的终端不记录命令结束，以线程写入锁已释放判定退出；`shell &` 没有原生证据。Stop 缺回合 ID 时取已核实的终态回合，仍无法确定则不暂缓 |
+| Grok Build | `updates.jsonl` 的 `background_tasks`、`task_backgrounded`／`task_completed`，按任务 ID 跨回合跟踪；唤醒回合没有正文时，仅在能证明由同一任务唤醒才沿用旧正文。会话进程与 leader 都不在才算退出。格式取自 Grok 开源代码，未经真实样本核对 |
 | Antigravity 桌面 | `notFullyIdle`、进程比对与任务日志；命令进程仍存活时不按静止时长放行，系统消息只认「结束」格式，桌面退出后仍可放行 |
-| agy CLI 与离线存储 | 转录中后台任务的开始与结束、`presence` 锁；`IsDaemon=true` 不算 |
+| agy CLI 与离线存储 | 转录中后台任务的开始与结束、会话数据库中的步骤状态、`presence` 锁；`IsDaemon=true` 不算。没有锁文件时不推断退出 |
 | DSH | 本会话 bash 类 job 的 `job/registered`／`job/settled` 配对与 `session.lock`，排除继承记录 |
 | Pi、Grok Bot | 没有后台命令的原生证据，不适用 |
 
@@ -294,8 +294,8 @@ Antigravity／DSH 列表在筛选、排序与截取后才请求大小；详情�
 | 缓存或工作 | 当前预算 |
 | --- | --- |
 | Codex 正文 / 活动扫描 / session index | 128 / 8 / 16MiB；活动扫描（`SCAN_CACHE`）按结构与嵌套字符串／问答堆容量真实计重，至多 2,000 个线程驻留，超出条目或字节预算按 LRU 淘汰 |
-| Codex 问题 / 子线程生命周期 / 关联 | 4 / 4 / 1MiB |
-| Claude 正文 / 摘要 | 160MiB；摘要 2,000 条、8MiB |
+| Codex 线程行 / 子线程关联 | 4 / 1MiB；子线程关联最多 2,000 个来源。问答与活动共用一份扫描 |
+| Claude 正文 / 列表摘要 / 通知扫描 / 追加解析状态 | 160 / 8 / 32 / 32MiB；列表与通知共用一次解析，列表摘要与通知扫描不限条目数 |
 | Claude 输入文件 / 单条记录 | 512 / 32MiB |
 | Grok 正文 / 活动 | 64 / 2MiB |
 | 原生通知派生读取 | 各 32MiB；DSH 不限条目数，沿用空闲释放 |
@@ -310,7 +310,7 @@ Antigravity／DSH 列表在筛选、排序与截取后才请求大小；详情�
 
 Antigravity／DSH 时间线随历史快照生成，按实际分配容量计入现有缓存预算；revision 在快照生成时按实际内容计算，不新增增量变更日志，保留保守旧页重读。Antigravity 在线缓存修订只依据会话 ID 与摘要，终态判断复用来源层结果，身份、解析或提前空页错误明确返回且不进入缓存。分页以首批总数为目标，末页允许因原生追加超出目标，不设 50,000 步硬上限；仅服务不可达或无在线内容时回退离线。
 
-Claude 摘要与 Codex 活动扫描、`session_index`、问答、子线程状态及创建任务名缓存均接入既有 5 分钟空闲释放入口，不新增定时器；实际发生缓存淘汰时在 Linux glibc 下触发 `malloc_trim(0)` 归还空闲堆页，空轮询不触发；释放缓存引用后再次读取按原数据重建。
+各读取缓存共用 5 分钟空闲释放入口，常驻监控每 60 秒检查一次，不受轮询间隔影响；实际发生缓存淘汰时在 Linux glibc 下触发 `malloc_trim(0)` 归还空闲堆页，空轮询不触发；释放缓存引用后再次读取按原数据重建。
 
 DSH／Grok 通知派生条目只在内容变化时计重并维护总量，Grok JSONL 缓存使用共享不可变数组。扩大 DSH 缓存覆盖可能增加驻留内存。上述缓存各自计重，**不是进程内存硬上界**：正在引用的 Arc 快照可能暂时不可淘汰，解析、响应序列化、已渲染的 `NSAttributedString`、AppKit 视图与并发请求有额外内存；App、helper 和远程服务又是独立进程。目录条目按数目而非完整堆内存计重，隐藏扫描预算见管理章节。超大快照可返回但不长期保留；不能以改变成功读取行为的方式把配置预算解释成全局 RSS 限额。
 
@@ -326,7 +326,7 @@ Goal、自动恢复链与本机 Codex 桌面协作（`codex.desktop.*`）已退�
 | 1.2.16 storageSize | 显示未知，不能当作零 | 最低服务保证大小 DTO |
 | 1.2.17 history/稳定 cursor/Grok 分页 | 旧 cursor、全量快照或逐页刷新 | 最低服务保证变更元数据及分页 |
 | 1.2.20 hidden_cleanup_scan/deletionEligibility | 单次扫描无虚假进度/取消；Grok 使用原活动资格判断 | 最低服务保证两项能力 |
-| 1.2.21 contextBlocks/timeline | 保守解析原包装；历史顺序加载和定位 | 最低服务保证结构化内容及索引 |
+| 1.2.21 contextBlocks/timeline | 正文按原文显示，不拆出上下文，也不显示时间线刻度 | 最低服务保证结构化内容及索引 |
 | 1.3.5 codex_delete_tree／includeDescendants | 保留旧能力字段兼容；删除以确认时提交的目标和后代集合为边界 | 最低服务保证整树预览、执行和复检 |
 | 1.3.6 压缩 rollout／Claude 过程显示 | 旧客户端忽略可选阶段字段；压缩目标继续按旧能力边界拒绝离线回退 | 最低服务保证压缩只读核验、引用复检和可选 Claude 阶段字段 |
 | 2.1.27 codex_account_scope | 不显示「Codex 账号隔离」入口；`probe.hooks.clear_account_scope` 缺省为关闭 | 最低服务保证状态查询与解除命令 |

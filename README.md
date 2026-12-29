@@ -4,9 +4,9 @@
 
 AgentHub（底层包标识 `com.lich13.agenthub`，服务端守护进程 `agenthub-webd`）是一款面向 macOS 的原生 Swift 6（SwiftUI + AppKit）多平台 AI Agent 会话阅读、实时通知探针（Probe）与纵深防御清理工作台。它采用纯正 ChatGPT macOS Desktop App 的三层中性表面设计（`--bg-rail` / `--bg-list` / `--bg-stage`），在单一原生界面中统一纳管 **Codex**、**Claude Code**、**Grok Build**、**Grok Bot**、**Antigravity**、**DeepSeek Harness（DSH）** 与 **Pi** 七个 Provider 的本机会话，并通过零暴露端口的系统 SSH `rpc-stdio` 通道无缝管理多台命名远程 Linux 主机。
 
-v2.1.46 支持新安装及已由 v2.1.0 完成迁移的配置。更早版本先升级至 v2.1.0。早于 schema 3 的数据库须先经过 v2.0.10。API 协议保持 2、数据库 schema 保持 3。开始写入绑定记录身份的新密文后，二进制回退使用 v2.1.30，并保留原密钥。
+v2.1.47 支持新安装及已由 v2.1.0 完成迁移的配置。更早版本先升级至 v2.1.0。早于 schema 3 的数据库须先经过 v2.0.10。API 协议保持 2、数据库 schema 保持 3。开始写入绑定记录身份的新密文后，二进制回退使用 v2.1.30，并保留原密钥。
 
-v2.1.28 将 macOS 桌面端全面重构为原生 Swift 6（SwiftUI + AppKit）与 Rust 静态库（`agenthub-ffi`）架构，彻底退役 Tauri、WKWebView、前端 Node／pnpm 依赖与 Rust 中的 `objc2` 胶水；核心对话阅读列采用原生 AppKit 表格与显式 TextKit 1 文本视图渲染，支持增量行高缓存、代码块与宽表格纵向滚轮穿透、距顶 `200pt` 反向分页像素锚点锁定及自绘右键操作菜单，无缝沿用既有配置、数据库、系统钥匙串与更新签名体系。
+v2.1.28 将 macOS 桌面端全面重构为原生 Swift 6（SwiftUI + AppKit）与 Rust 静态库（`agenthub-ffi`）架构，彻底退役 Tauri、WKWebView、前端 Node／pnpm 依赖与 Rust 中的 `objc2` 胶水；核心对话阅读列采用原生 AppKit 表格与显式 TextKit 1 文本视图渲染，支持增量行高缓存、代码块与宽表格纵向滚轮穿透、距顶 `200pt` 反向分页像素锚点锁定及右键操作菜单，无缝沿用既有配置、数据库、系统钥匙串与更新签名体系。
 
 ## 特色亮点
 
@@ -41,7 +41,7 @@ v2.1.28 将 macOS 桌面端全面重构为原生 Swift 6（SwiftUI + AppKit）�
 ## 阅读、分页与体积统计
 
 - **双向无感分页与锚点保持**：各 Provider 主会话与 Codex 子智能体详情均支持上滚至距顶部 `200px` 时自动加载较早历史分页，轮询、追加消息与展开工具组时严格保持当前可见消息像素偏移，不跳回底部。
-- **有界内存与读取复用**：按文件身份及修改信息复用未变化的列表和历史。Grok Bot、Antigravity、DSH 与 Pi 共享最多 **32 MiB／64 项**历史缓存，DSH 与 Pi 摘要各按 **8 MiB／2000 项**淘汰旧项；超过预算仍正常读取。Antigravity 运行中会话继续读取原生状态，文件替换、截断或修改会使缓存失效。详情、Claude 摘要与 Codex 问答缓存共用 **300 秒（5 分钟）**空闲释放入口，服务端和 Mac App 现有后台循环均执行回收；Codex 异步问答按追加增量解析，再次访问已回收缓存时按原生数据重建。窗口隐藏时前端暂停常规轮询，恢复可见时立即刷新。
+- **有界内存与读取复用**：按文件身份及修改信息复用未变化的列表和历史。Grok Bot、Antigravity、DSH 与 Pi 共享最多 **32 MiB／64 项**历史缓存，DSH 与 Pi 摘要各按 **8 MiB／2000 项**淘汰旧项；超过预算仍正常读取。Antigravity 运行中会话继续读取原生状态，文件替换、截断或修改会使缓存失效。详情、摘要与扫描缓存共用 **300 秒（5 分钟）**空闲释放入口，服务端和 Mac App 现有后台循环均执行回收；Codex 异步问答按追加增量解析，再次访问已回收缓存时按原生数据重建。窗口隐藏时前端暂停常规轮询，恢复可见时立即刷新。
 - **线程体积分级（K／M／G）**：六大平台会话卡片右侧以等宽数字展示实际字节大小，按统一阈值着色：**`< 100 MiB` 绿色**、**`100 MiB – 300 MiB` 琥珀色**、**`>= 300 MiB` 红色**；未知或后台统计中显示灰色 `—`，部分下限结果标 `≥`。统计仅涵盖已确认归属的 rollout、会话 JSONL、专属子目录与压缩日志，不计入项目代码工作目录，也不跟随符号链接。
 
 ## 会话删除与全平台清理安全边界
@@ -94,7 +94,7 @@ bash scripts/deploy-cloud.sh SSH_HOST ./dist/agenthub-webd-linux-x86_64.tar.gz
 
 ## 发布资产
 
-当前源码版本为 **2.1.46**；[查看 GitHub Releases](https://github.com/lich13/agenthub/releases)。每次正式发布包含八项资产：
+当前源码版本为 **2.1.47**；[查看 GitHub Releases](https://github.com/lich13/agenthub/releases)。每次正式发布包含八项资产：
 
 - `AgentHub-<version>-darwin-arm64.dmg` 与 `.dmg.sha256`；
 - `agenthub-darwin-arm64.tar.gz` 与 `.tar.gz.sig`（macOS 应用内更新归档与 Minisign 签名）；

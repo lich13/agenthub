@@ -7,22 +7,30 @@ Only the version being released is kept here; earlier notes stay on their GitHub
 import argparse
 
 # Replaced together with the workspace version.
-VERSION = "2.1.46"
+VERSION = "2.1.47"
 SUMMARY = [
-    "Linux 服务端也可安装 Claude Code、Grok Build、Antigravity 的 Hook，通知改以 Hook 即时推送为主、轮询降为对账；修复 Grok Hook 从未生效",
+    "回合结束但后台命令还在跑时，完成通知等命令结束后再推；修复多平台漏推、误推与 Antigravity 误删无关会话；降低服务端与本机监控的 CPU 和磁盘写入；精简代码与界面",
 ]
 FEATURES = [
-    "Probe「Hooks 与宿主接入」中 Claude Code、Grok Build、Antigravity 的 Hook 与 Pi 扩展均可对本机或远程 Linux 服务安装／移除（需确认）；新增读命令 `claude.hooksStatus`、写命令 `claude.hooks` 与能力 `provider_hooks`。服务账号须与运行代理的账号相同，否则拒绝并说明原因；Hook 被 `disableAllHooks` 停用、目录无法写入或条目归属无法核实时显示原因。",
-    "Claude Code 新增只观察的 `PermissionRequest` Hook：计划完成等待批准（`ExitPlanMode`）与 `AskUserQuestion` 提问即时推送「需回复」，与权限通知、轮询共用一次认领；其他工具的授权仍在约 6 秒无操作后推送。",
-    "通知以 Hook 为主：已有效安装 Hook 的 Claude、Grok、Pi 改为 Hook 即时推送加对账扫描（间隔 `max(poll_seconds, 300)` 秒；首轮、配置变化、读取错误或证据未齐时照常扫描），对账发现 Hook 漏报时该平台在本进程内回到每轮扫描。Grok、Pi、Antigravity 的 Hook 只读取并投递触发它的会话；Pi 扩展在 Linux 服务端也会唤醒推送。DSH、Grok Bot、Antigravity 与 Codex 的轮询不变。",
+    "完成通知等待后台命令：Claude Code、Codex、Grok Build、Antigravity（桌面端与 `agy` CLI）与 DSH 的回合结束而会话仍有后台命令在跑时，先不推送「完成」。命令全部结束且 15 秒内没有新回合时补推一次；开始新回合或发出新消息则由新回合推送；自回合结束起最多等 4 小时。失败、需要回复与需要授权照常推送。Pi 与 Grok Bot 没有后台命令的原生记录，不适用。",
+    "右键、省略号与工作区筛选菜单改用系统原生菜单；清理面板的指标卡改为一行摘要；Probe 与 GitHub CI 每行只留一个状态标记，零值不显示。",
+    "补齐 `⌘W`、`⌘,`、`Shift+F10` 与「关于」，按钮和会话列表有悬停反馈，切换机器与首次载入有加载状态，页面标题、边距与圆角统一，工作区分组方式切页后保留。",
+    "服务端与本机监控更省：Codex 状态库未变时不再重复写临时数据，空闲时扫描时间每 5 分钟才落盘一次；查找 Antigravity 进程不再派生 `ps`；`gh` 登录信息未变时不再每分钟派生 `gh`；Claude、Grok、Grok Bot、Pi、DSH 的追加读取、清理与附件读取不再重复解析。",
+    "长输出排版、大量会话分组、附件缩略图与远程响应解码不再占用主线程或重复计算。",
 ]
 FIXES = [
-    "修复 Grok Hook 从未生效：Grok 不读 `args` 字段，Claude 与 Grok 的受管 Hook 改为单行 shell 命令，旧格式在安装或服务启动修复时自动迁移；Antigravity 已停用的分组修复时保持停用，格式不符或归属无法核实的条目原样保留并报告冲突。",
-    "Claude Hook 被移除或停用后，对账扫描不再重推 Hook 已送出的通知；同一计划或提问的权限通知与 `PermissionRequest` 只推送一次。",
+    "Antigravity：工具输出里提到的会话不再被当成子智能体，删除父会话时不会连带删除无关会话；会话互相引用时不再崩溃；离线历史读取失败会明确报错；请求审阅或提问不再算作完成。",
+    "Claude：并行工具的结果不再被当成分支回退，历史中不再缺少工具记录；已回答的提问与授权不再重试推送。",
+    "Codex：回复正文含「等待用户选择」等字样不再被判为需要回复；被终止的线程不再重复推送异常；日志被 Codex 清理后不再漏掉期间的错误；会话文件正在追加时 Stop Hook 不再失败；归档未生效时不再显示成功。",
+    "DSH：新版事件不再使整个会话停止通知；删除时一并移除 `resume-pins`，并先删子会话。",
+    "通知：一条读取失败不再中断同一轮的其他通知。",
+    "搜索超过 200 个会话时提示结果不完整，过期结果不可选取；Pi 空会话清理遇到已不存在的文件算作完成；SSH 监听遇到暂时错误不再退出。",
+    "界面：平台读取失败不再自动切换会话或清掉多选；列表与引用中的表格、代码块和编号正常显示；长时间线不再空白；保存或 Bark 测试失败不再显示成功；展开收起后保留键盘焦点；残留的英文标签与原生 ID 改为可读名称。",
 ]
 MIGRATION = [
-    "API 协议 2、数据库 schema 3，无数据迁移。沿用已有配置、凭据、通知游标与会话数据，先升级 Linux 服务再升级 Mac App；连接未升级的服务时 Hook 行显示升级提示。",
-    "Linux 服务单元不再把 `~/.claude/settings.json` 设为只读，并新增 `~/.gemini/config` 可写路径（其中 `config.json`、`mcp_config.json` 仍只读）；目录在服务启动时不存在的话，由服务账号建立后重启服务才能安装。",
+    "API 协议 2、数据库 schema 3，无数据迁移。沿用已有配置、凭据、通知游标与会话数据，先升级 Linux 服务再升级 Mac App。",
+    "长期运行开发服务器的会话，完成通知最多晚 4 小时。回退到 v2.1.46 或更早版本时，仍在等待后台命令的完成通知不再送出，也不会误推。",
+    "移除已无调用方的 `agenthub-webd notify-completion` 命令；Codex 继续使用 `hooks.json` 的 Stop Hook。",
     "早于 schema 3 的数据库先经过 v2.0.10。",
 ]
 
