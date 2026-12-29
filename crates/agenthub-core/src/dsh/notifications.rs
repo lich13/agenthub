@@ -269,7 +269,8 @@ impl State {
                 }
             }
             // Released v4 events that do not alter these four notification states.
-            "agent-preset/selected"
+            "action-cards/decision"
+            | "agent-preset/selected"
             | "agent/inbox/spliced"
             | "approval/policy"
             | "assistant/attempt"
@@ -282,6 +283,7 @@ impl State {
             | "compaction/summary"
             | "deliverables/presented"
             | "developer/message"
+            | "environment/change"
             | "feedback/message-delete"
             | "feedback/message-put"
             | "feedback/record"
@@ -309,6 +311,7 @@ impl State {
             | "team/member"
             | "team/message/delivered"
             | "team/message/queued"
+            | "team/mode"
             | "team/task"
             | "todo/write"
             | "tool-workflow/agent-end"
@@ -320,6 +323,7 @@ impl State {
             | "tool/ptc-dispatch-start"
             | "web/deepseek-search-llm-request"
             | "working-directory/change"
+            | "workspace-root/change"
             | "workspace/changes" => {}
             _ => ensure!(row["ignorable"] == true, "unknown required DSH event"),
         }

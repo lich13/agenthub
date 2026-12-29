@@ -127,6 +127,25 @@ fn timed_question_survives_pending_results_turn_end_and_other_user_messages() {
     assert_eq!(kinds(&s), ["completion"]);
 }
 #[test]
+fn events_that_leave_the_four_states_alone_do_not_stop_later_turns_from_reporting() {
+    let mut s = state();
+    event(&mut s, "turn/start", json!({"turn":1}));
+    for kind in [
+        "environment/change",
+        "action-cards/decision",
+        "team/mode",
+        "workspace-root/change",
+    ] {
+        event(&mut s, kind, json!({"id":"fixture"}));
+    }
+    event(
+        &mut s,
+        "turn/end",
+        json!({"turn":1,"reason":{"kind":"completed"}}),
+    );
+    assert_eq!(kinds(&s), ["completion"]);
+}
+#[test]
 fn blocking_questions_clear_on_tool_result_and_subagents_are_excluded() {
     let mut s = state();
     event(&mut s, "turn/start", json!({"turn":1}));
