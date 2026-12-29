@@ -164,6 +164,35 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
         }
     }
 
+    func attachmentKey(messageId: String, attachmentId: String) -> String {
+        "\(sessionScopeKey):\(messageId):\(attachmentId)"
+    }
+
+    private func attachmentRequest(messageId: String, attachmentId: String) -> SessionAttachmentRequest {
+        SessionAttachmentRequest(
+            provider: sessionProvider,
+            sessionKey: sessionKey,
+            messageId: messageId,
+            attachmentId: attachmentId,
+            rootThreadId: rootThreadId
+        )
+    }
+
+    func previewAttachment(messageId: String, attachment: UserAttachment) {
+        let key = attachmentKey(messageId: messageId, attachmentId: attachment.id)
+        let request = attachmentRequest(messageId: messageId, attachmentId: attachment.id)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let image = await self.attachmentViewport.loadPreview(key: key, request: request, store: self.store)
+            guard key == self.attachmentKey(messageId: messageId, attachmentId: attachment.id) else { return }
+            if let image {
+                self.onPreviewImage?(attachment.name, image)
+            } else {
+                self.reportFailure("图片读取失败，请重试。")
+            }
+        }
+    }
+
     func loadedAttachmentState(for item: ConversationRowItem) -> LoadedAttachmentState {
         guard case let .user(msg, _, namesOnly) = item.kind,
               !namesOnly,
@@ -175,7 +204,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
         var failedOverflow: [Int] = []
         let msgId = msg?.id ?? item.id
         for (idx, att) in attachments.enumerated() where att.kind == "image" && att.reason == nil {
-            let key = "\(sessionScopeKey):\(msgId):\(att.id)"
+            let key = attachmentKey(messageId: msgId, attachmentId: att.id)
             if attachmentViewport.image(for: key) != nil {
                 if idx < 64 {
                     mask |= (1 << UInt64(idx))
@@ -1063,19 +1092,14 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
                 for idx in expandedRange.location ..< min(rows.count, expandedRange.location + expandedRange.length) {
                     let row = rows[idx]
                     if case let .user(msg, _, namesOnly) = row.kind, !namesOnly, let attachments = msg?.attachments {
+                        let messageId = msg?.id ?? row.id
                         for att in attachments where att.kind == "image" && att.reason == nil {
-                            let key = "\(sessionScopeKey):\(msg?.id ?? row.id):\(att.id)"
+                            let key = attachmentKey(messageId: messageId, attachmentId: att.id)
                             inViewportAttachmentKeys.insert(key)
                             if !sessionKey.isEmpty {
                                 attachmentViewport.ensureLoaded(
                                     key: key,
-                                    request: SessionAttachmentRequest(
-                                        provider: sessionProvider,
-                                        sessionKey: sessionKey,
-                                        messageId: msg?.id ?? row.id,
-                                        attachmentId: att.id,
-                                        rootThreadId: rootThreadId
-                                    ),
+                                    request: attachmentRequest(messageId: messageId, attachmentId: att.id),
                                     store: store
                                 )
                             }

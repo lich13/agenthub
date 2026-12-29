@@ -288,7 +288,8 @@ final class ConversationRowCellView: NSTableCellView {
                 for entry in rowItems {
                     let att = entry.attachment
                     if !namesOnly && att.kind == "image" {
-                        let key = "\(coordinator.sessionScopeKey):\(msg?.id ?? item.id):\(att.id)"
+                        let messageId = msg?.id ?? item.id
+                        let key = coordinator.attachmentKey(messageId: messageId, attachmentId: att.id)
                         let thumbBtn = ActionButton(frame: NSRect(x: 0, y: 0, width: 96, height: 96))
                         thumbBtn.wantsLayer = true
                         thumbBtn.layer?.cornerRadius = 12
@@ -304,21 +305,28 @@ final class ConversationRowCellView: NSTableCellView {
                             thumbBtn.imageScaling = .scaleProportionallyUpOrDown
                             thumbBtn.title = ""
                             thumbBtn.toolTip = att.name
+                            thumbBtn.setAccessibilityLabel("图片附件：\(att.name)")
+                            thumbBtn.setAccessibilityHelp("打开预览")
                             thumbBtn.onTap = { [weak coordinator] in
-                                coordinator?.onPreviewImage?(att.name, img)
+                                coordinator?.previewAttachment(messageId: messageId, attachment: att)
                             }
                         } else {
                             let failed = (att.reason != nil) || coordinator.attachmentViewport.hasFailed(for: key)
-                            thumbBtn.image = LucideVectorCatalog.nsImage(
-                                for: .imageOff,
-                                size: 22,
-                                color: palette.textMuted.nsColor
-                            )
-                            thumbBtn.imagePosition = .imageAbove
+                            if failed {
+                                thumbBtn.image = LucideVectorCatalog.nsImage(
+                                    for: .imageOff,
+                                    size: 22,
+                                    color: palette.textMuted.nsColor
+                                )
+                                thumbBtn.imagePosition = .imageAbove
+                            }
                             thumbBtn.font = DesignFonts.nsBodyFont(size: 11)
                             thumbBtn.contentTintColor = palette.textMuted.nsColor
                             thumbBtn.title = failed ? "图片不可用" : "图片"
                             thumbBtn.toolTip = att.reason ?? (failed ? "图片不可用" : att.name)
+                            thumbBtn.setAccessibilityLabel(
+                                "图片附件：\(att.name)，\(failed ? att.reason ?? "图片不可用" : "正在加载")"
+                            )
                             thumbBtn.isEnabled = false
                         }
                         attRow.addArrangedSubview(thumbBtn)

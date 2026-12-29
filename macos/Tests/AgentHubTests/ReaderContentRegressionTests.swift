@@ -253,6 +253,60 @@ final class ReaderContentRegressionTests: XCTestCase {
         XCTAssertTrue(condition(), "Timed out")
     }
 
+    // MARK: - Image attachments
+
+    func testThumbnailsAreDownsampledCachedAndDroppedWithTheSession() async throws {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 1200, pixelsHigh: 600, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).base64EncodedString()
+        let transport = MockRuntimeTransport { command, _ in
+            command == "sessions.attachmentRead"
+                ? Data(#"{"mimeType":"image/png","base64":"\#(png)"}"#.utf8)
+                : Data("{}".utf8)
+        }
+        let coordinator = ConversationTableCoordinator(store: makeStore(transport), disclosureStore: ActivityDisclosureStore())
+        coordinator.sessionScopeKey = "local::codex::s1"
+        coordinator.sessionKey = "s1"
+        let manager = coordinator.attachmentViewport
+        manager.resetScope(coordinator.sessionScopeKey)
+        let attachment = UserAttachment(id: "a1", name: "wide.png", kind: "image", path: nil, reason: nil)
+        let message = UserMessageContent(id: "u1", text: "look", attachments: [attachment], contextBlocks: nil)
+        let kind = ConversationRowKind.user(message: message, rawText: "look", attachmentsAsNamesOnly: false)
+        func thumbnailButton() throws -> NSButton {
+            let (cell, _) = configuredCell(kind, coordinator: coordinator)
+            return try XCTUnwrap(descendants(of: cell, as: ActionButton.self).first { $0.frame.width == 96 })
+        }
+
+        let loading = try thumbnailButton()
+        XCTAssertNil(loading.image, "Loading must not look like a broken image")
+        XCTAssertEqual(loading.accessibilityLabel(), "图片附件：wide.png，正在加载")
+
+        let key = coordinator.attachmentKey(messageId: "u1", attachmentId: "a1")
+        let request = SessionAttachmentRequest(provider: .codex, sessionKey: "s1", messageId: "u1", attachmentId: "a1")
+        manager.ensureLoaded(key: key, request: request, store: coordinator.store)
+        try await waitUntil { manager.image(for: key) != nil }
+        XCTAssertEqual(manager.image(for: key)?.size, NSSize(width: 192, height: 96), "Only a thumbnail is decoded")
+        let loaded = try thumbnailButton()
+        XCTAssertEqual(loaded.accessibilityLabel(), "图片附件：wide.png")
+
+        var previewed: NSImage?
+        coordinator.onPreviewImage = { _, image in previewed = image }
+        loaded.performClick(nil)
+        try await waitUntil { previewed != nil }
+        XCTAssertEqual(previewed?.size, NSSize(width: 1200, height: 600), "The preview keeps the original resolution")
+
+        // Scrolling away and back reuses the cache; a different session never does.
+        manager.evictOutside(visibleKeys: [])
+        XCTAssertEqual(manager.loadedCount, 0)
+        manager.ensureLoaded(key: key, request: request, store: coordinator.store)
+        XCTAssertEqual(manager.loadedCount, 1)
+        XCTAssertEqual(transport.recordedCalls.count, 1)
+        manager.resetScope("local::codex::s2")
+        XCTAssertNil(manager.image(for: key))
+    }
+
     private func stage(_ view: NSView, scheme: ColorSchemeKind) -> NSView {
         let stage = FlippedDocumentView(frame: NSRect(origin: .zero, size: view.frame.size))
         stage.wantsLayer = true

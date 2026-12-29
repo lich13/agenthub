@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 
 // MARK: - Unified Reader Row Item Across All 6 Providers
 
@@ -560,20 +561,30 @@ enum ConversationRowBuilder {
 
 // MARK: - 96x96pt User Image Thumbnail Viewport Manager (±240pt Load & Eviction)
 
+/// Images are decoded off the main thread to thumbnail size. Thumbnails and encoded originals of the
+/// current session stay in bounded caches, so scrolling back or opening a preview does not refetch.
 @MainActor
 final class AttachmentViewportManager {
     static let viewportMargin: CGFloat = 240
+    /// 96pt at 2x.
+    nonisolated static let thumbnailPixelSize = 192
+    /// The preview sheet shows at most 880x620pt; this covers it at 2x.
+    nonisolated static let previewPixelSize = 1_760
+
     private var loadedImages: [String: NSImage] = [:]
     private var failedKeys: Set<String> = []
     private var inFlightTasks: [String: (token: UInt64, task: Task<Void, Never>)] = [:]
     private var nextTaskToken: UInt64 = 0
     private var activeScopeKey: String = ""
+    private var cacheRevision: UInt64?
+    private var thumbnails = BoundedLRUCache<String, NSImage>(maxEntries: 128, maxBytes: 16 * 1024 * 1024)
+    private var originals = BoundedLRUCache<String, Data>(maxEntries: 32, maxBytes: 32 * 1024 * 1024)
     var onImageUpdated: ((String) -> Void)?
 
     init() {}
 
     func image(for key: String) -> NSImage? {
-        loadedImages[key]
+        loadedImages[key] ?? thumbnails.peek(key)
     }
 
     func hasFailed(for key: String) -> Bool {
@@ -597,6 +608,8 @@ final class AttachmentViewportManager {
         inFlightTasks.removeAll()
         loadedImages.removeAll()
         failedKeys.removeAll()
+        thumbnails.removeAll()
+        originals.removeAll()
     }
 
     func evictOutside(visibleKeys: Set<String>) {
@@ -616,41 +629,104 @@ final class AttachmentViewportManager {
         request: SessionAttachmentRequest,
         store: RuntimeConnectionStore
     ) {
+        if cacheRevision != store.revision {
+            // A different connection must never show images read from the previous one.
+            if cacheRevision != nil { cancelAll() }
+            cacheRevision = store.revision
+        }
         guard loadedImages[key] == nil, !failedKeys.contains(key), inFlightTasks[key] == nil else { return }
+        if let cached = thumbnails.value(forKey: key) {
+            loadedImages[key] = cached
+            return
+        }
         let sourceRevision = store.revision
         let boundScope = activeScopeKey
         nextTaskToken &+= 1
         let token = nextTaskToken
         let task = Task { @MainActor [weak self] in
-            guard let self else { return }
             defer {
-                if self.inFlightTasks[key]?.token == token {
-                    self.inFlightTasks.removeValue(forKey: key)
+                if self?.inFlightTasks[key]?.token == token {
+                    self?.inFlightTasks.removeValue(forKey: key)
                 }
             }
-            let resp: SessionAttachmentResponse? = try? await store.rpc(
-                "sessions.attachmentRead",
-                args: RPCRequestEnvelope(request: request), at: sourceRevision
-            )
+            let data = await self?.readOriginal(key: key, request: request, store: store)
+            let thumbnail = await Self.decode(data, maxPixelSize: Self.thumbnailPixelSize)
             guard !Task.isCancelled,
+                  let self,
                   self.inFlightTasks[key]?.token == token,
                   store.revision == sourceRevision,
                   self.activeScopeKey == boundScope
             else { return }
             self.inFlightTasks.removeValue(forKey: key)
-            guard let resp,
-                  let data = Data(base64Encoded: resp.base64),
-                  let img = NSImage(data: data)
-            else {
+            if let thumbnail {
+                self.failedKeys.remove(key)
+                self.loadedImages[key] = thumbnail.image
+                self.thumbnails.setValue(thumbnail.image, forKey: key, cost: thumbnail.bytes)
+            } else {
                 self.failedKeys.insert(key)
-                self.onImageUpdated?(key)
-                return
             }
-            self.failedKeys.remove(key)
-            self.loadedImages[key] = img
             self.onImageUpdated?(key)
         }
         inFlightTasks[key] = (token, task)
+    }
+
+    /// Full-size image for the preview sheet; `nil` when it cannot be read or the session has changed since.
+    func loadPreview(
+        key: String,
+        request: SessionAttachmentRequest,
+        store: RuntimeConnectionStore
+    ) async -> NSImage? {
+        let sourceRevision = store.revision
+        let boundScope = activeScopeKey
+        let data = await readOriginal(key: key, request: request, store: store)
+        let preview = await Self.decode(data, maxPixelSize: Self.previewPixelSize)
+        guard store.revision == sourceRevision, activeScopeKey == boundScope else { return nil }
+        return preview?.image
+    }
+
+    private func readOriginal(
+        key: String,
+        request: SessionAttachmentRequest,
+        store: RuntimeConnectionStore
+    ) async -> Data? {
+        if let cached = originals.value(forKey: key) { return cached }
+        let sourceRevision = store.revision
+        let boundScope = activeScopeKey
+        let response: SessionAttachmentResponse? = try? await store.rpc(
+            "sessions.attachmentRead",
+            args: RPCRequestEnvelope(request: request), at: sourceRevision
+        )
+        guard let encoded = response?.base64,
+              let data = await Task.detached(priority: .userInitiated, operation: { Data(base64Encoded: encoded) }).value,
+              store.revision == sourceRevision,
+              activeScopeKey == boundScope
+        else { return nil }
+        originals.setValue(data, forKey: key, cost: data.count)
+        return data
+    }
+
+    private struct DecodedImage: @unchecked Sendable {
+        let image: NSImage
+        let bytes: Int
+    }
+
+    private nonisolated static func decode(_ data: Data?, maxPixelSize: Int) async -> DecodedImage? {
+        guard let data else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            let options = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ] as CFDictionary
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+            else { return nil }
+            return DecodedImage(
+                image: NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)),
+                bytes: image.bytesPerRow * image.height
+            )
+        }.value
     }
 
     func injectForTesting(key: String, image: NSImage) {
