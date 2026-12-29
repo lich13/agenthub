@@ -149,11 +149,6 @@ pub(crate) fn resolve_kernel_exe(pid: u32) -> Option<PathBuf> {
         let end = buf.iter().position(|b| *b == 0).unwrap_or(count as usize);
         std::str::from_utf8(&buf[..end]).ok().map(PathBuf::from)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        None
-    }
 }
 
 pub fn resolve_kernel_args(pid: u32) -> Option<Vec<String>> {
@@ -228,11 +223,6 @@ pub fn resolve_kernel_args(pid: u32) -> Option<Vec<String>> {
             .collect::<Result<Vec<_>, _>>()
             .ok()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        None
-    }
 }
 
 pub(crate) fn resolve_kernel_process_identity(pid: u32) -> Option<(PathBuf, Vec<String>)> {
@@ -276,11 +266,6 @@ pub(crate) fn resolve_kernel_cwd(pid: u32) -> Option<PathBuf> {
             return None;
         }
         decode_vip_path(&info.pvi_cdir.vip_path)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        None
     }
 }
 
@@ -393,11 +378,6 @@ pub(crate) fn collect_kernel_open_vnodes(pid: u32) -> Option<KernelOpenVnodes> {
         }
         Some((paths, inodes))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        None
-    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -450,24 +430,17 @@ pub fn pid_is_alive(pid: u32) -> bool {
     if pid <= 1 || pid > i32::MAX as u32 {
         return false;
     }
-    #[cfg(unix)]
+    // SAFETY: `kill(pid, 0)` performs a kernel existence/permission check without sending a signal.
+    let ok = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    #[cfg(target_os = "linux")]
+    if ok
+        && std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| linux_proc_stat_is_dead_or_zombie(&stat))
     {
-        // SAFETY: `kill(pid, 0)` performs a kernel existence/permission check without sending a signal.
-        let ok = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-        #[cfg(target_os = "linux")]
-        if ok
-            && std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .is_ok_and(|stat| linux_proc_stat_is_dead_or_zombie(&stat))
-        {
-            return false;
-        }
-        ok
+        return false;
     }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    ok
 }
 
 /// Kernel evidence slots of one native CLI process row, filled by
@@ -577,7 +550,6 @@ pub(crate) fn collect_native_processes<P: NativeProcess>(
             }
         }
     }
-    #[cfg(unix)]
     processes.retain_mut(|p| {
         p.cwd_mut().is_some()
             || p.open_vnodes_mut()
@@ -732,7 +704,6 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn kernel_probes_read_utf8_cwd_args_and_open_vnode_inodes_without_locale_dependency() {
         let pid = std::process::id();

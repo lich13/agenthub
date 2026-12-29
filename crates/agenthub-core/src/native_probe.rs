@@ -56,50 +56,65 @@ impl NativeProvider {
         )
     }
     pub fn enabled(self, config: &Config) -> bool {
+        let on = &config.probe.notifications;
         config.probe.enabled
-            && config.probe.notifications.enabled
+            && on.enabled
             && match self {
-                Self::Grok => config.probe.notifications.notify_grok,
-                Self::GrokBot => config.probe.notifications.notify_grokbot,
-                Self::Claude => config.probe.notifications.notify_claude,
-                Self::Antigravity => config.probe.notifications.notify_antigravity,
-                Self::Dsh => config.probe.notifications.notify_dsh,
-                Self::Pi => config.probe.notifications.notify_pi,
+                Self::Grok => on.notify_grok,
+                Self::GrokBot => on.notify_grokbot,
+                Self::Claude => on.notify_claude,
+                Self::Antigravity => on.notify_antigravity,
+                Self::Dsh => on.notify_dsh,
+                Self::Pi => on.notify_pi,
             }
     }
     pub fn event_enabled(self, config: &Config, kind: &str) -> bool {
-        match (self, kind) {
-            (Self::GrokBot, "completion" | "reply_needed" | "authorization") => {
-                config.probe.notifications.notify_grokbot
-            }
-            (Self::Claude, "completion") => config.probe.notifications.notify_claude_completion,
-            (Self::Claude, "failure") => config.probe.notifications.notify_claude_failure,
-            (Self::Claude, "reply_needed" | "authorization") => {
-                config.probe.notifications.notify_claude_reply_needed
-            }
-            (Self::Grok, "completion") => config.probe.notifications.notify_grok_completion,
-            (Self::Grok, "failure") => config.probe.notifications.notify_grok_failure,
-            (Self::Grok, "reply_needed" | "authorization") => {
-                config.probe.notifications.notify_grok_reply_needed
-            }
-            (Self::Antigravity, "completion") => {
-                config.probe.notifications.notify_antigravity_completion
-            }
-            (Self::Antigravity, "failure") => config.probe.notifications.notify_antigravity_failure,
-            (Self::Antigravity, "reply_needed") => {
-                config.probe.notifications.notify_antigravity_reply_needed
-            }
-            (Self::Antigravity, "authorization") => {
-                config.probe.notifications.notify_antigravity_authorization
-            }
-            (Self::Dsh, "completion") => config.probe.notifications.notify_dsh_completion,
-            (Self::Dsh, "failure") => config.probe.notifications.notify_dsh_failure,
-            (Self::Dsh, "reply_needed") => config.probe.notifications.notify_dsh_reply_needed,
-            (Self::Dsh, "authorization") => config.probe.notifications.notify_dsh_authorization,
-            (Self::Pi, "completion") => config.probe.notifications.notify_pi_completion,
-            (Self::Pi, "failure") => config.probe.notifications.notify_pi_failure,
-            (Self::Pi, "reply_needed") => config.probe.notifications.notify_pi_reply_needed,
-            (Self::Pi, "authorization") => config.probe.notifications.notify_pi_authorization,
+        let on = &config.probe.notifications;
+        let [completion, failure, reply_needed, authorization] = match self {
+            // One switch for a bot's messages and requests; none of them is a
+            // failure.
+            Self::GrokBot => [
+                on.notify_grokbot,
+                false,
+                on.notify_grokbot,
+                on.notify_grokbot,
+            ],
+            Self::Claude => [
+                on.notify_claude_completion,
+                on.notify_claude_failure,
+                on.notify_claude_reply_needed,
+                on.notify_claude_reply_needed,
+            ],
+            Self::Grok => [
+                on.notify_grok_completion,
+                on.notify_grok_failure,
+                on.notify_grok_reply_needed,
+                on.notify_grok_reply_needed,
+            ],
+            Self::Antigravity => [
+                on.notify_antigravity_completion,
+                on.notify_antigravity_failure,
+                on.notify_antigravity_reply_needed,
+                on.notify_antigravity_authorization,
+            ],
+            Self::Dsh => [
+                on.notify_dsh_completion,
+                on.notify_dsh_failure,
+                on.notify_dsh_reply_needed,
+                on.notify_dsh_authorization,
+            ],
+            Self::Pi => [
+                on.notify_pi_completion,
+                on.notify_pi_failure,
+                on.notify_pi_reply_needed,
+                on.notify_pi_authorization,
+            ],
+        };
+        match kind {
+            "completion" => completion,
+            "failure" => failure,
+            "reply_needed" => reply_needed,
+            "authorization" => authorization,
             _ => false,
         }
     }
