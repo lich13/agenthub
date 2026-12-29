@@ -1,7 +1,9 @@
 //! Durable Bark delivery claims and bounded retries; credentials stay outside the queue.
 use super::{async_question_monitor, bark, question_monitor, ProbeBarkOutcome, ProbeBarkRequest};
 use agenthub_core::{
-    claude::{ClaudeNotificationState, ClaudePermissionTarget},
+    claude::{
+        ClaudeHandover, ClaudeNotificationContext, ClaudeNotificationState, ClaudePermissionTarget,
+    },
     codex,
     config::Config,
     db::{CodexStage, NativeDelivery, PanelDb},
@@ -645,19 +647,32 @@ async fn process_claude_hook(
             &context,
             original_proof.as_ref().and_then(|p| p.record_count),
         );
-        // An idle prompt can appear while delegated agents still run; the
-        // thread is not finished until the owner stops reporting them.
-        let state = if hook.idle
-            && state == ClaudeNotificationState::Current
-            && hook
-                .prompt_id
-                .as_ref()
-                .and_then(|id| context.prompts.get(id))
-                .is_some_and(|prompt| context.completion_deferred(&prompt.turn_id))
+        // Without a list of the work behind it, the session's own records
+        // tell whether this completion ends the thread.
+        let unlisted = hook.kind == "completion"
+            && hook.background.is_none()
+            && state == ClaudeNotificationState::Current;
+        let state = match hook
+            .prompt_id
+            .as_ref()
+            .and_then(|id| context.prompts.get(id))
         {
-            ClaudeNotificationState::Pending
-        } else {
-            state
+            Some(prompt) if unlisted => {
+                let now_ms = Timestamp::now().as_millisecond();
+                match context.completion_handover(&prompt.turn_id, hook.received_ms, now_ms) {
+                    ClaudeHandover::Send => state,
+                    ClaudeHandover::Hold => {
+                        hook.background = Some(true);
+                        state
+                    }
+                    // An idle prompt can appear while delegated agents still
+                    // run; a Stop is the owner's own word that the turn ended.
+                    ClaudeHandover::Wait if hook.idle => ClaudeNotificationState::Pending,
+                    ClaudeHandover::Wait => state,
+                    ClaudeHandover::Superseded => ClaudeNotificationState::Obsolete,
+                }
+            }
+            _ => state,
         };
         if hook.idle && state == ClaudeNotificationState::Current {
             hook.body = context
@@ -744,7 +759,7 @@ async fn process_claude_hook(
         instance_id: candidate.instance_id.clone(),
         target_fingerprint: candidate.target_fingerprint.clone(),
     };
-    let held = matches!(&candidate.source, Source::ClaudeHook { hook, .. } if hook.background);
+    let held = matches!(&candidate.source, Source::ClaudeHook { hook, .. } if hook.background == Some(true));
     let config = &latest_config(load_config)?;
     let staged = if event_enabled(config, &candidate) {
         db.stage_notification_delivery_with_aliases(
@@ -1133,46 +1148,72 @@ async fn claude_source_state(
     }
 }
 
-pub(super) async fn claude_native_state(
+/// The session behind a polled Claude event, or `None` once the event no
+/// longer describes it.
+fn claude_native_context(
+    delivery: &NativeDelivery,
+    instance: &str,
+) -> Result<Option<ClaudeNotificationContext>> {
+    let Some(context) = agenthub_core::claude::notification_context_for_key(
+        &agenthub_core::claude::ClaudePaths::default_for_user()?,
+        &delivery.session_key,
+    )?
+    else {
+        return Ok(None);
+    };
+    let stream = &context.stream;
+    let current = stream.id == delivery.thread_id
+        && stream.session_key == delivery.session_key
+        && (delivery.event.kind != "failure"
+            || context.current_turn.as_ref() == Some(&delivery.event.turn_id))
+        && stream.events.iter().any(|event| {
+            native_probe::same_event(event, &delivery.event)
+                && (stream.event_key(&delivery.event) == delivery.event_key
+                    || event.prompt_id.as_deref().is_some_and(|p| {
+                        stream.prompt_event_key(p, native_probe::event_category(event), instance)
+                            == delivery.event_key
+                    }))
+        });
+    Ok(current.then_some(context))
+}
+
+async fn claude_native_state(
     db: &PanelDb,
     delivery: &NativeDelivery,
 ) -> Result<ClaudeNotificationState> {
     use ClaudeNotificationState::*;
-    let delivery = delivery.clone();
-    let instance = db.notification_instance_id()?;
+    let (delivery, instance) = (delivery.clone(), db.notification_instance_id()?);
     agenthub_core::read_tasks::spawn_blocking(move || {
-        let Some(context) = agenthub_core::claude::notification_context_for_key(
-            &agenthub_core::claude::ClaudePaths::default_for_user()?,
-            &delivery.session_key,
-        )?
-        else {
-            return Ok(Obsolete);
-        };
-        let stream = &context.stream;
-        if stream.id != delivery.thread_id
-            || stream.session_key != delivery.session_key
-            || (delivery.event.kind == "failure"
-                && context.current_turn.as_ref() != Some(&delivery.event.turn_id))
-        {
-            return Ok(Obsolete);
-        }
-        let current = stream.events.iter().any(|event| {
-            native_probe::same_event(event, &delivery.event)
-                && (stream.event_key(&delivery.event) == delivery.event_key
-                    || event.prompt_id.as_deref().is_some_and(|p| {
-                        stream.prompt_event_key(p, native_probe::event_category(event), &instance)
-                            == delivery.event_key
-                    }))
-        });
-        if !current {
-            return Ok(Obsolete);
-        }
-        if delivery.event.kind == "completion"
-            && context.completion_deferred(&delivery.event.turn_id)
-        {
-            return Ok(Pending);
-        }
-        Ok(Current)
+        Ok(match claude_native_context(&delivery, &instance)? {
+            None => Obsolete,
+            Some(context)
+                if delivery.event.kind == "completion"
+                    && context.completion_deferred(&delivery.event.turn_id) =>
+            {
+                Pending
+            }
+            Some(_) => Current,
+        })
+    })
+    .await?
+}
+
+/// How a polled Claude completion may enter the queue. An event that no longer
+/// describes its session is superseded like one another turn took over from.
+pub(super) async fn claude_handover(
+    db: &PanelDb,
+    delivery: &NativeDelivery,
+) -> Result<ClaudeHandover> {
+    let (delivery, instance) = (delivery.clone(), db.notification_instance_id()?);
+    agenthub_core::read_tasks::spawn_blocking(move || {
+        let context = claude_native_context(&delivery, &instance)?;
+        Ok(context.map_or(ClaudeHandover::Superseded, |context| {
+            context.completion_handover(
+                &delivery.event.turn_id,
+                delivery.event.timestamp_ms,
+                Timestamp::now().as_millisecond(),
+            )
+        }))
     })
     .await?
 }

@@ -263,6 +263,7 @@ pub(super) struct ClaudeProbeSnapshot {
     pub(super) prompts: HashMap<String, ClaudePrompt>,
     pub(super) current_turn: Option<String>,
     pub(super) turn_calls: Vec<ClaudeToolCall>,
+    pub(super) background: ClaudeBackground,
     pub(super) record_count: u64,
     pub(super) settled_count: u64,
 }
@@ -292,6 +293,7 @@ impl ClaudeProbeSnapshot {
             prompts: parsed.prompts.clone(),
             current_turn: parsed.current_turn.clone(),
             turn_calls: parsed.turn_calls.clone(),
+            background: parsed.background.clone(),
             record_count: parsed.record_count,
             settled_count: parsed.settled_count,
         }
@@ -1219,6 +1221,7 @@ impl Parser {
         self.read_kind(record, position, key, kind, uuid);
     }
     fn read_kind(&mut self, record: &Value, position: usize, key: String, kind: &str, uuid: &str) {
+        self.read_background(record, kind);
         match kind {
             "custom-title" => {
                 self.custom_title = record
@@ -1315,6 +1318,40 @@ impl Parser {
             }
         }
     }
+    /// Follows the shells and monitors this session starts. Delegated agents
+    /// and workflows are counted by `turn_duration` instead.
+    fn read_background(&mut self, record: &Value, kind: &str) {
+        if self.context.accepts_sidechain() {
+            return;
+        }
+        let at_ms = millis(field(record, "timestamp"));
+        let tasks = &mut self.parsed.background;
+        if kind == "queue-operation" {
+            if let Some(task) = record["content"].as_str().and_then(ended_task) {
+                tasks.end(task, at_ms);
+            }
+            return;
+        }
+        let result = &record["toolUseResult"];
+        if kind != "user" || !result.is_object() {
+            return;
+        }
+        let shell = field(result, "backgroundTaskId");
+        if !shell.is_empty() {
+            tasks.running.insert(shell.into(), ClaudeTask::Shell);
+        }
+        let monitor = field(result, "taskId");
+        if let (false, Some(timeout_ms)) = (monitor.is_empty(), result["timeoutMs"].as_i64()) {
+            let until_ms = (result["persistent"] != true)
+                .then(|| at_ms.map(|ms| ms.saturating_add(timeout_ms)))
+                .flatten();
+            tasks
+                .running
+                .insert(monitor.into(), ClaudeTask::Monitor { until_ms });
+        }
+        // The result of stopping a task.
+        tasks.end(field(result, "task_id"), at_ms);
+    }
     /// A human prompt or a native wake-up record starts a new notification
     /// turn. Both register their own native prompt identity, while only the
     /// human form becomes a message, title or timeline marker.
@@ -1388,11 +1425,9 @@ impl Parser {
             {
                 self.mark_final_answer();
             }
-            finish(
-                &mut self.parsed,
-                &self.turn,
-                position,
+            self.finish(
                 record,
+                position,
                 "completion",
                 if result.trim().is_empty() {
                     self.last_assistant_text.clone().unwrap_or_default()
@@ -1428,11 +1463,9 @@ impl Parser {
                 failure.status = Some("failed".into());
                 self.push_event(failure);
             }
-            finish(
-                &mut self.parsed,
-                &self.turn,
-                position,
+            self.finish(
                 record,
+                position,
                 "failure",
                 if self.summary_only && !self.retain_probe_events {
                     String::new()
@@ -1886,9 +1919,34 @@ impl Parser {
             },
             current_turn: self.turn.clone(),
             turn_calls: self.turn_calls.clone(),
+            background: self.parsed.background.clone(),
             record_count,
             settled_count: record_count,
         }
+    }
+
+    fn finish(&mut self, record: &Value, position: usize, kind: &str, body: String) {
+        let ended_ms = millis(field(record, "timestamp"));
+        self.parsed.turn_open = false;
+        self.parsed.last_terminal_at = self.parsed.last_terminal_at.max(ended_ms);
+        let (Some(turn), Some(timestamp_ms)) = (&self.turn, ended_ms) else {
+            return;
+        };
+        let events = &self.parsed.native_events;
+        if body.trim().is_empty() || events.iter().any(|e| e.turn_id == *turn && e.kind == kind) {
+            return;
+        }
+        let event = crate::native_probe::NativeTurnEvent {
+            prompt_id: prompt_for_turn(&self.parsed, turn),
+            position: position as u64 + 1,
+            turn_id: turn.clone(),
+            kind: kind.into(),
+            body: crate::security::redact_output(&body),
+            timestamp_ms,
+            background: kind == "completion" && self.parsed.background.any(timestamp_ms),
+        };
+        self.parsed.native_events.retain(|e| e.turn_id != *turn);
+        self.parsed.native_events.push(event);
     }
 
     fn execution_activity(&mut self, record: &Value, position: usize, api_error: bool) {
@@ -1922,41 +1980,16 @@ fn native_pending_background(record: &Value) -> bool {
         })
 }
 
-fn finish(
-    parsed: &mut Parsed,
-    turn: &Option<String>,
-    position: usize,
-    record: &Value,
-    kind: &str,
-    body: String,
-) {
-    parsed.turn_open = false;
-    if let Some(ts) = millis(field(record, "timestamp")) {
-        parsed.last_terminal_at = Some(parsed.last_terminal_at.map_or(ts, |prev| prev.max(ts)));
-    }
-    if body.trim().is_empty() {
-        return;
-    }
-    let (Some(turn), Some(ts)) = (turn, millis(field(record, "timestamp"))) else {
-        return;
-    };
-    if parsed
-        .native_events
-        .iter()
-        .any(|e| e.turn_id == *turn && e.kind == kind)
-    {
-        return;
-    }
-    parsed.native_events.retain(|e| e.turn_id != *turn);
-    parsed
-        .native_events
-        .push(crate::native_probe::NativeTurnEvent {
-            prompt_id: prompt_for_turn(parsed, turn),
-            position: position as u64 + 1,
-            turn_id: turn.clone(),
-            kind: kind.into(),
-            body: crate::security::redact_output(&body),
-            timestamp_ms: ts,
-            background: false,
-        });
+/// The task a notification reports as ended. A monitor's own events carry no
+/// status; its output and summary may quote anything, so only the tags before
+/// them count.
+fn ended_task(notification: &str) -> Option<&str> {
+    let head = notification
+        .trim_start()
+        .strip_prefix("<task-notification>")?
+        .split("<summary>")
+        .next()?;
+    head.contains("<status>").then_some(())?;
+    let (_, rest) = head.split_once("<task-id>")?;
+    rest.split_once("</task-id>").map(|(id, _)| id.trim())
 }

@@ -112,6 +112,20 @@ pub(super) fn test_owner(id: Option<&str>, cwd: &Path) {
 }
 #[cfg(test)]
 pub(super) fn test_owner_with_status(id: Option<&str>, cwd: &Path, status: Option<&str>) {
+    test_owner_reporting(id, cwd, status, None);
+}
+/// A machine without any Claude process, whatever runs the tests.
+#[cfg(test)]
+pub(super) fn test_no_process() {
+    TEST_SNAPSHOT.with(|slot| *slot.borrow_mut() = Some(Snapshot::new(Some(vec![]), vec![])));
+}
+#[cfg(test)]
+pub(super) fn test_owner_reporting(
+    id: Option<&str>,
+    cwd: &Path,
+    status: Option<&str>,
+    status_updated_at: Option<i64>,
+) {
     let date = "Tue Oct 20 08:00:00 2026";
     invalidate_readonly_snapshot_cache();
     TEST_SNAPSHOT.with(|slot| {
@@ -138,7 +152,7 @@ pub(super) fn test_owner_with_status(id: Option<&str>, cwd: &Path, status: Optio
                     started_at: started_ms(date).unwrap() + 500,
                     pid_domain: domain.clone().unwrap(),
                     status: status.map(str::to_owned),
-                    status_updated_at: None,
+                    status_updated_at,
                     updated_at: None,
                     file_matches_pid: true,
                 }],

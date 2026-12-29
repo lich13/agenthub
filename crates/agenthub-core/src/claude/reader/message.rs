@@ -119,11 +119,9 @@ impl Parser {
             && self.questions.is_empty()
         {
             self.mark_final_answer();
-            finish(
-                &mut self.parsed,
-                &self.turn,
-                position,
+            self.finish(
                 record,
+                position,
                 "completion",
                 self.last_assistant_text.clone().unwrap_or_default(),
             );
@@ -147,15 +145,16 @@ impl Parser {
             // A wake-up carries its own native prompt identity, so its
             // continuation turn is a fresh completion instead of a
             // duplicate of the prompt it continues.
+            let origin = record.pointer("/origin/kind").and_then(Value::as_str);
             if !compact
                 && record["isMeta"] != true
                 && !uuid.is_empty()
                 && !field(record, "promptId").is_empty()
-                && record
-                    .pointer("/origin/kind")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| kind != "human")
+                && origin.is_some_and(|kind| kind != "human")
             {
+                if origin == Some("task-notification") {
+                    self.mark_waited();
+                }
                 self.begin_turn(key, record, position, field(record, "promptId"));
             }
             let body = user
@@ -225,6 +224,15 @@ impl Parser {
             );
             e.user_message = Some(user);
             self.push_event(e);
+        }
+    }
+
+    /// A finished task woke the session, so the turn before had left it running
+    /// even when its start or end is not in the transcript.
+    fn mark_waited(&mut self) {
+        for event in &mut self.parsed.native_events {
+            event.background |=
+                event.kind == "completion" && Some(&event.turn_id) == self.turn.as_ref();
         }
     }
 

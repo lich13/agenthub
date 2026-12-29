@@ -2,7 +2,7 @@
 //! first; the existing monitor owns retries.
 use agenthub_core::{
     claude::{self, hooks, ClaudePaths},
-    native_probe,
+    native_probe::BackgroundWork,
 };
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -24,10 +24,11 @@ pub(super) struct HookEvent {
     pub idle: bool,
     pub received_ms: i64,
     pub identity: Option<String>,
-    /// The turn left background work of its own running; its completion is
-    /// held until [`background_work`] says otherwise.
+    /// Whether the turn left background work of its own running; its
+    /// completion is then held until [`background_work`] says otherwise.
+    /// `None` when the payload does not list that work.
     #[serde(default)]
-    pub background: bool,
+    pub background: Option<bool>,
     /// The tool a reply or permission notice is about, as far as it names one.
     #[serde(default)]
     pub tool: Option<String>,
@@ -52,8 +53,17 @@ impl HookEvent {
 }
 
 /// The background work behind a held completion this hook reported.
-pub(super) fn background_work(_hook: &HookEvent) -> Result<native_probe::BackgroundWork> {
-    Ok(native_probe::BackgroundWork::Unknown)
+pub(super) fn background_work(hook: &HookEvent) -> Result<BackgroundWork> {
+    if !hook.path.try_exists()? {
+        return Ok(BackgroundWork::Superseded);
+    }
+    let context = context(hook)?;
+    let prompt = &context.prompts[hook.prompt_id.as_deref().unwrap_or("")];
+    Ok(context.background_work(
+        &prompt.turn_id,
+        hook.received_ms,
+        jiff::Timestamp::now().as_millisecond(),
+    ))
 }
 
 static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -100,14 +110,26 @@ fn permission_request(value: &Value) -> Option<String> {
 }
 
 /// The Stop payload lists in-flight background work so a hook can tell a
-/// finished session from one paused until background work wakes it. Delegated
-/// agents and workflows continue this thread; shells and monitors do not.
-fn stop_awaits_background(value: &Value) -> bool {
-    value["background_tasks"].as_array().is_some_and(|tasks| {
-        tasks
-            .iter()
-            .any(|task| matches!(task["type"].as_str().unwrap_or(""), "subagent" | "workflow"))
-    })
+/// finished session from one paused until background work wakes it.
+/// Delegated agents and workflows continue this thread, so the turn is not
+/// its end; `Some(true)` is work that merely runs on, such as a shell.
+enum StopWork {
+    Continues,
+    Listed(bool),
+    Unlisted,
+}
+
+fn stop_work(value: &Value) -> StopWork {
+    let Some(tasks) = value["background_tasks"].as_array() else {
+        return StopWork::Unlisted;
+    };
+    let delegated =
+        |task: &Value| matches!(task["type"].as_str().unwrap_or(""), "subagent" | "workflow");
+    if tasks.iter().any(delegated) {
+        StopWork::Continues
+    } else {
+        StopWork::Listed(!tasks.is_empty())
+    }
 }
 
 pub(super) fn parse(value: &Value) -> Result<Option<HookEvent>> {
@@ -158,9 +180,15 @@ pub(super) fn parse(value: &Value) -> Result<Option<HookEvent>> {
         ),
         _ => return Ok(None),
     };
-    if get("hook_event_name") == "Stop" && stop_awaits_background(value) {
-        return Ok(None);
-    }
+    let background = if get("hook_event_name") == "Stop" {
+        match stop_work(value) {
+            StopWork::Continues => return Ok(None),
+            StopWork::Listed(running) => Some(running),
+            StopWork::Unlisted => None,
+        }
+    } else {
+        None
+    };
     ensure!(
         !get("session_id").is_empty() && get("session_id").len() <= 256,
         "invalid hook identity"
@@ -198,7 +226,7 @@ pub(super) fn parse(value: &Value) -> Result<Option<HookEvent>> {
         body: super::notification_format::summary(&body),
         idle,
         received_ms: jiff::Timestamp::now().as_millisecond(),
-        background: false,
+        background,
         tool: (!tool.is_empty() && tool.len() <= 256).then(|| tool.into()),
     }))
 }
@@ -269,28 +297,23 @@ mod tests {
             subagent["agent_id"] = "agent-fixture".into();
             assert!(parse(&subagent).unwrap().is_none(), "{event}");
         }
-        for (tasks, terminal) in [
-            (serde_json::json!([]), true),
-            (
-                serde_json::json!([{"id":"b1","type":"shell","status":"running","description":"Fixture wait"}]),
-                true,
-            ),
-            (
-                serde_json::json!([{"id":"m1","type":"monitor","status":"running","description":"Fixture monitor"}]),
-                true,
-            ),
-            (
-                serde_json::json!([{"id":"a1","type":"subagent","status":"running","description":"Fixture agent","agent_type":"general-purpose"}]),
-                false,
-            ),
-            (
-                serde_json::json!([{"id":"b1","type":"shell","status":"running","description":"Fixture wait"},{"id":"w1","type":"workflow","status":"running","description":"Fixture workflow"}]),
-                false,
-            ),
-        ] {
+        let task = |kind: &str| serde_json::json!({"id":"t1","type":kind,"status":"running","description":"Fixture task"});
+        let stop = |tasks: Option<&[&str]>| {
             let mut stop = base("Stop");
-            stop["background_tasks"] = tasks.clone();
-            assert_eq!(parse(&stop).unwrap().is_some(), terminal, "{tasks}");
+            if let Some(tasks) = tasks {
+                stop["background_tasks"] = tasks.iter().map(|kind| task(kind)).collect();
+            }
+            parse(&stop).unwrap().map(|event| event.background)
+        };
+        // Delegated work continues the thread. Work of the session itself only
+        // delays the completion, and an unlisted state is looked up later.
+        assert_eq!(stop(None), Some(None));
+        assert_eq!(stop(Some(&[])), Some(Some(false)));
+        for kind in ["shell", "monitor", "MCP task", "future-kind"] {
+            assert_eq!(stop(Some(&[kind])), Some(Some(true)), "{kind}");
+        }
+        for tasks in [&["subagent"][..], &["shell", "workflow"]] {
+            assert_eq!(stop(Some(tasks)), None, "{tasks:?}");
         }
         // Only Stop carries the in-flight list; a failure stays a failure.
         let mut failure = base("StopFailure");
