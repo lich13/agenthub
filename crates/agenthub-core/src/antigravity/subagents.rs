@@ -117,6 +117,12 @@ struct StoreSubagentGraph {
 }
 
 impl StoreSubagentGraph {
+    fn add_spawned(&mut self, parent: &str, events: &[ProviderHistoryEvent]) {
+        for child in events.iter().flat_map(spawned_by_event) {
+            self.add_edge(parent.to_owned(), child);
+        }
+    }
+
     fn add_edge(&mut self, parent: String, child: String) {
         if parent.is_empty()
             || child.is_empty()
@@ -136,6 +142,26 @@ impl StoreSubagentGraph {
             kids.push(child);
         }
     }
+}
+
+fn event_tool(event: &ProviderHistoryEvent) -> &str {
+    event
+        .role
+        .as_deref()
+        .or(event.text.as_deref())
+        .unwrap_or("")
+}
+
+fn spawned_by_event(event: &ProviderHistoryEvent) -> BTreeSet<String> {
+    let mut spawned = BTreeSet::new();
+    if let Some(result) = event
+        .result
+        .as_ref()
+        .filter(|_| event_tool(event) == "invoke_subagent")
+    {
+        super::collect_spawned_subagent_ids(&Value::String(result.clone()), &mut spawned);
+    }
+    spawned
 }
 
 fn build_store_graph(
@@ -282,18 +308,7 @@ fn build_store_graph(
         }
     }
     if let Some((parent_id, events)) = extra_events {
-        for ev in events {
-            let tool = ev.role.as_deref().or(ev.text.as_deref()).unwrap_or("");
-            if tool == "invoke_subagent" {
-                let mut spawned = BTreeSet::new();
-                if let Some(res) = &ev.result {
-                    super::collect_spawned_subagent_ids(&Value::String(res.clone()), &mut spawned);
-                }
-                for cid in spawned {
-                    graph.add_edge(parent_id.to_owned(), cid);
-                }
-            }
-        }
+        graph.add_spawned(parent_id, events);
     }
 
     let mut visited = BTreeSet::new();
@@ -514,7 +529,6 @@ fn read_subagent_initial_delegation(store: &AntigravityPaths, child_id: &str) ->
 #[allow(clippy::too_many_arguments)]
 fn child_activity_in_store(
     store: &AntigravityPaths,
-    endpoint: Option<&(LiveRpc, Value)>,
     graph: &StoreSubagentGraph,
     sub_states: &BTreeMap<String, (bool, bool)>,
     child_id: &str,
@@ -592,7 +606,6 @@ fn child_activity_in_store(
                     _ if sidecar_killed || raw_killed => SubagentStatus::Interrupted,
                     _ => SubagentStatus::Completed,
                 };
-                let _ = endpoint;
                 (true, mapped, None)
             } else {
                 (
@@ -686,26 +699,11 @@ fn enrich_with_graph(
         if !matches!(ev.kind.as_str(), "tool_call" | "tool_result") {
             continue;
         }
-        let tool = ev.role.as_deref().or(ev.text.as_deref()).unwrap_or("");
-        if !matches!(
-            tool,
-            "invoke_subagent" | "send_message" | "manage_subagents"
-        ) {
-            continue;
-        }
-        let combined_result = ev.result.as_deref();
-        let args = parse_tool_args_json(ev.detail.as_deref());
-
-        match tool {
+        let args = || parse_tool_args_json(ev.detail.as_deref());
+        match event_tool(ev) {
             "invoke_subagent" => {
-                let hints = extract_invocation_hints(&args);
-                let mut spawned = BTreeSet::new();
-                if let Some(res) = combined_result {
-                    super::collect_spawned_subagent_ids(
-                        &Value::String(res.to_owned()),
-                        &mut spawned,
-                    );
-                }
+                let hints = extract_invocation_hints(&args());
+                let mut spawned = spawned_by_event(ev);
                 spawned.remove(focus_id);
                 let child_id = spawned.into_iter().next();
                 if let Some(ref cid) = child_id {
@@ -714,7 +712,7 @@ fn enrich_with_graph(
                         .or_insert_with(|| hints.clone());
                 }
                 let in_flight = child_id.is_none()
-                    && combined_result.is_none()
+                    && ev.result.is_none()
                     && matches!(ev.status.as_deref(), None | Some("running"));
                 anchor_actions.insert(
                     ev.id.clone(),
@@ -722,6 +720,7 @@ fn enrich_with_graph(
                 );
             }
             "send_message" => {
+                let args = args();
                 let recipient = first_str_field(&args, &["Recipient", "recipient"]);
                 let is_direct_child = recipient.as_deref().is_some_and(|cid| {
                     graph
@@ -746,6 +745,7 @@ fn enrich_with_graph(
                 );
             }
             "manage_subagents" => {
+                let args = args();
                 let action = first_str_field(&args, &["Action", "action"]).unwrap_or_default();
                 let target_child = args["ConversationIds"]
                     .as_array()
@@ -799,7 +799,6 @@ fn enrich_with_graph(
         }
         let agent = child_activity_in_store(
             store,
-            endpoint,
             graph,
             &sub_states,
             &cid,
@@ -814,76 +813,44 @@ fn enrich_with_graph(
 
     let mut updates: BTreeMap<String, SubagentActivity> = BTreeMap::new();
     for (event_id, (event_kind, child_id, call_hints, in_flight)) in &anchor_actions {
-        let view = if let Some(cid) = child_id.as_deref() {
-            if let Some(mut base) = resolved_children.get(cid).cloned() {
-                base.event_kind = Some(*event_kind);
-                base.event_id = Some(event_id.clone());
-                if call_hints.delegation.is_some() {
-                    base.delegation = call_hints.delegation.clone();
-                }
-                base
+        let resolved = child_id.as_ref().and_then(|cid| resolved_children.get(cid));
+        let view = if let Some(child) = resolved {
+            let mut view = child.clone();
+            view.event_kind = Some(*event_kind);
+            view.event_id = Some(event_id.clone());
+            if call_hints.delegation.is_some() {
+                view.delegation = call_hints.delegation.clone();
+            }
+            view
+        } else {
+            let (status, reason) = if *in_flight {
+                (SubagentStatus::Creating, "子智能体记录尚未就绪")
             } else {
                 collection.complete = false;
-                let name = call_hints
-                    .name
-                    .clone()
-                    .or_else(|| call_hints.delegation.as_deref().map(humanize_label))
-                    .or_else(|| call_hints.role.clone())
-                    .unwrap_or_else(|| cid.to_owned());
-                let role = call_hints.role.clone().filter(|r| r != &name);
-                SubagentActivity {
-                    event_kind: Some(*event_kind),
-                    event_id: Some(event_id.clone()),
-                    agent_id: None,
-                    name,
-                    role,
-                    status: SubagentStatus::Unknown,
-                    available: false,
-                    unavailable_reason: Some("子智能体记录缺失或关联无法确认".into()),
-                    delegation: call_hints.delegation.clone(),
-                }
-            }
-        } else if *in_flight {
+                (SubagentStatus::Unknown, "子智能体记录缺失或关联无法确认")
+            };
             let name = call_hints
                 .name
                 .clone()
                 .or_else(|| call_hints.delegation.as_deref().map(humanize_label))
                 .or_else(|| call_hints.role.clone())
+                .or_else(|| child_id.clone())
                 .unwrap_or_else(|| "子智能体".into());
-            let role = call_hints.role.clone().filter(|r| r != &name);
-            let pending = SubagentActivity {
+            let view = SubagentActivity {
                 event_kind: Some(*event_kind),
                 event_id: Some(event_id.clone()),
                 agent_id: None,
+                role: call_hints.role.clone().filter(|role| role != &name),
                 name,
-                role,
-                status: SubagentStatus::Creating,
+                status,
                 available: false,
-                unavailable_reason: Some("子智能体记录尚未就绪".into()),
+                unavailable_reason: Some(reason.into()),
                 delegation: call_hints.delegation.clone(),
             };
-            collection.agents.push(pending.clone());
-            pending
-        } else {
-            collection.complete = false;
-            let name = call_hints
-                .name
-                .clone()
-                .or_else(|| call_hints.delegation.as_deref().map(humanize_label))
-                .or_else(|| call_hints.role.clone())
-                .unwrap_or_else(|| "子智能体".into());
-            let role = call_hints.role.clone().filter(|r| r != &name);
-            SubagentActivity {
-                event_kind: Some(*event_kind),
-                event_id: Some(event_id.clone()),
-                agent_id: None,
-                name,
-                role,
-                status: SubagentStatus::Unknown,
-                available: false,
-                unavailable_reason: Some("子智能体记录缺失或关联无法确认".into()),
-                delegation: call_hints.delegation.clone(),
+            if *in_flight {
+                collection.agents.push(view.clone());
             }
+            view
         };
         let mut update_view = view.clone();
         update_view.delegation = None;
@@ -977,24 +944,14 @@ fn load_verified_subagent(
     let parent_hints =
         super::sessions::load_events_from_source(&store, &parent_id, endpoint.as_ref())
             .ok()
-            .and_then(|parent_snap| {
-                for ev in parent_snap.events.iter() {
-                    if ev.role.as_deref().or(ev.text.as_deref()) == Some("invoke_subagent") {
-                        let mut spawned = BTreeSet::new();
-                        if let Some(res) = &ev.result {
-                            super::collect_spawned_subagent_ids(
-                                &Value::String(res.clone()),
-                                &mut spawned,
-                            );
-                        }
-                        if spawned.contains(agent_id) {
-                            return Some(extract_invocation_hints(&parse_tool_args_json(
-                                ev.detail.as_deref(),
-                            )));
-                        }
-                    }
-                }
-                None
+            .and_then(|parent| {
+                let call = parent
+                    .events
+                    .iter()
+                    .find(|event| spawned_by_event(event).contains(agent_id))?;
+                Some(extract_invocation_hints(&parse_tool_args_json(
+                    call.detail.as_deref(),
+                )))
             });
 
     let now_ms = super::sessions::now_epoch_ms();
@@ -1007,7 +964,6 @@ fn load_verified_subagent(
         || ancestor_tree_locked(&store, &graph, agent_id);
     let agent_activity = child_activity_in_store(
         &store,
-        endpoint.as_ref(),
         &graph,
         &sub_states,
         agent_id,
@@ -1155,18 +1111,7 @@ pub(crate) fn subagent_detail(
     };
     let mut detail =
         paginate_provider_detail(loaded.child_summary.clone(), &loaded.snapshot, &inner_req)?;
-    for ev in loaded.snapshot.events.iter() {
-        let tool = ev.role.as_deref().or(ev.text.as_deref()).unwrap_or("");
-        if tool == "invoke_subagent" {
-            let mut spawned = BTreeSet::new();
-            if let Some(res) = &ev.result {
-                super::collect_spawned_subagent_ids(&Value::String(res.clone()), &mut spawned);
-            }
-            for cid in spawned {
-                loaded.graph.add_edge(agent_id.to_owned(), cid);
-            }
-        }
-    }
+    loaded.graph.add_spawned(agent_id, &loaded.snapshot.events);
     enrich_with_graph(
         &loaded.store,
         loaded.endpoint.as_ref(),
@@ -1215,7 +1160,6 @@ pub(crate) fn subagent_detail(
     detail.agent = Some(loaded.agent_activity.clone());
 
     verify_after_read(&loaded, &request.session_key, agent_id)?;
-    let _ = &loaded.graph;
     Ok(detail)
 }
 
