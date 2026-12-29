@@ -1545,10 +1545,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             )
             h += ProcessRowLayoutMetrics.compactRowHeight
             if cmdOpen {
-                let detail = cmd.sections.map { sec in
-                    sec.label.isEmpty ? sec.text : "\(sec.label)\n\(sec.text)"
-                }.joined(separator: "\n\n")
-                h += 6 + Self.measureMonospaceBoxHeight(text: detail.isEmpty ? "暂无输出" : detail, width: width)
+                h += 6 + Self.measureMonospaceBoxHeight(text: cmd.detailText, width: width)
             }
             if idx < commands.count - 1 {
                 h += 7

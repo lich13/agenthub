@@ -69,6 +69,54 @@ enum ConversationRowBuilder {
         ProcessGroupingEngine.uniqueStrings(group.stateAliases + group.commands.flatMap { [$0.id] + $0.sourceIds })
     }
 
+    private static func executionRow(_ group: ExecutionGroup) -> ConversationRowItem {
+        ConversationRowItem(
+            id: group.id,
+            timelineId: group.id,
+            timelineAliases: executionTimelineAliases(group),
+            kind: .executionGroup(group)
+        )
+    }
+
+    /// Process and tool groups look the same for every provider; `appendEntry` adds the rest.
+    private static func rows<Entry>(
+        from folded: [ProcessFoldItem<Entry>],
+        appendEntry: (Entry, inout [ConversationRowItem]) -> Void
+    ) -> [ConversationRowItem] {
+        var rows: [ConversationRowItem] = []
+        for item in folded {
+            switch item {
+            case let .process(proc):
+                rows.append(ConversationRowItem(
+                    id: proc.id,
+                    timelineId: proc.id,
+                    timelineAliases: proc.timelineAliases,
+                    kind: .processGroup(proc)
+                ))
+            case let .execution(group):
+                rows.append(executionRow(group))
+            case let .passthrough(entry):
+                appendEntry(entry, &rows)
+            }
+        }
+        return rows
+    }
+
+    private static func planKind(text: String?, status: String?, fallbackTitle: String) -> ConversationRowKind {
+        .plan(
+            markdown: visibleText(text) ?? "暂无计划内容",
+            statusText: ConversationViewModel.nativeStatusLabel(status),
+            fallbackTitle: fallbackTitle
+        )
+    }
+
+    /// Cleaned Markdown, or nil when nothing of it would be visible.
+    private static func visibleText(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let cleaned = VisibleMarkdownEngine.visibleMarkdown(text)
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : cleaned
+    }
+
     static func buildCodexRows(
         blocks: [MessageBlock],
         showAllHistory: Bool,
@@ -123,93 +171,73 @@ enum ConversationRowBuilder {
             }
         }
 
-        var rows: [ConversationRowItem] = []
-        for foldedItem in folded {
-            switch foldedItem {
-            case let .process(proc):
+        return rows(from: folded) { entry, rows in
+            guard case let .item(block, key, sourceIds) = entry else { return }
+            if let sub = block.subagent {
                 rows.append(ConversationRowItem(
-                    id: proc.id,
-                    timelineId: proc.id,
-                    timelineAliases: proc.timelineAliases,
-                    kind: .processGroup(proc)
+                    id: key,
+                    timelineId: block.id,
+                    timelineAliases: sourceIds,
+                    kind: .subagent(sub, supported: subagentsSupported)
                 ))
-            case let .execution(group):
+            } else if ConversationViewModel.isHistoryCollapsedBlock(block) {
+                let cKind = ConversationViewModel.historyCollapseKind(block)
+                let eyebrow = cKind == "tool" ? "工具活动" : (cKind == "action" ? "计划与提问" : "较早消息")
+                let label = block.summary ?? block.text ?? "较早消息已折叠"
                 rows.append(ConversationRowItem(
-                    id: group.id,
-                    timelineId: group.id,
-                    timelineAliases: executionTimelineAliases(group),
-                    kind: .executionGroup(group)
+                    id: key,
+                    timelineId: block.id,
+                    timelineAliases: block.collapsedIds ?? [],
+                    kind: .historyCollapse(eyebrow: eyebrow, label: label, expanded: showAllHistory)
                 ))
-            case let .passthrough(entry):
-                guard case let .item(block, key, sourceIds) = entry else { continue }
-                if let sub = block.subagent {
-                    rows.append(ConversationRowItem(
-                        id: key,
-                        timelineId: block.id,
-                        timelineAliases: sourceIds,
-                        kind: .subagent(sub, supported: subagentsSupported)
-                    ))
-                } else if ConversationViewModel.isHistoryCollapsedBlock(block) {
-                    let cKind = ConversationViewModel.historyCollapseKind(block)
-                    let eyebrow = cKind == "tool" ? "工具活动" : (cKind == "action" ? "计划与提问" : "较早消息")
-                    let label = block.summary ?? block.text ?? "较早消息已折叠"
-                    rows.append(ConversationRowItem(
-                        id: key,
-                        timelineId: block.id,
-                        timelineAliases: block.collapsedIds ?? [],
-                        kind: .historyCollapse(eyebrow: eyebrow, label: label, expanded: showAllHistory)
-                    ))
-                } else if ConversationViewModel.isPlanBlock(block) {
-                    let cleaned = VisibleMarkdownEngine.visibleMarkdown(
-                        (block.text ?? "").replacing(MarkdownPatterns.proposedPlanTag, with: "")
+            } else if ConversationViewModel.isPlanBlock(block) {
+                rows.append(ConversationRowItem(
+                    id: key,
+                    timelineId: block.id,
+                    timelineAliases: sourceIds,
+                    kind: planKind(
+                        text: block.text?.replacing(MarkdownPatterns.proposedPlanTag, with: ""),
+                        status: block.planStatus ?? block.status,
+                        fallbackTitle: planFallbackTitle
                     )
-                    let md = cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "暂无计划内容" : cleaned
-                    let statusText = ConversationViewModel.nativeStatusLabel(block.planStatus ?? block.status)
+                ))
+            } else if ConversationViewModel.isQuestionResultBlock(block) {
+                rows.append(ConversationRowItem(
+                    id: key,
+                    timelineId: block.id,
+                    timelineAliases: sourceIds,
+                    kind: .questionResult(
+                        statusText: ConversationViewModel.nativeStatusLabel(block.status ?? "completed"),
+                        questions: block.questions,
+                        answers: block.answers
+                    )
+                ))
+            } else if ConversationViewModel.isQuestionBlock(block) {
+                rows.append(ConversationRowItem(
+                    id: key,
+                    timelineId: block.id,
+                    timelineAliases: sourceIds,
+                    kind: .question(header: "", questions: block.questions)
+                ))
+            } else if block.role == "user", ConversationViewModel.shouldRenderConversationMessage(block) {
+                rows.append(ConversationRowItem(
+                    id: key,
+                    timelineId: block.id,
+                    timelineAliases: sourceIds,
+                    kind: .user(message: block.userMessage, rawText: block.text ?? "", attachmentsAsNamesOnly: false)
+                ))
+            } else if ConversationViewModel.shouldRenderConversationMessage(block) {
+                let md = ConversationViewModel.messageBlockText(block)
+                if !md.isEmpty {
                     rows.append(ConversationRowItem(
                         id: key,
                         timelineId: block.id,
                         timelineAliases: sourceIds,
-                        kind: .plan(markdown: md, statusText: statusText, fallbackTitle: planFallbackTitle)
+                        kind: .assistant(markdown: md, foldInstructions: true)
                     ))
-                } else if ConversationViewModel.isQuestionResultBlock(block) {
-                    rows.append(ConversationRowItem(
-                        id: key,
-                        timelineId: block.id,
-                        timelineAliases: sourceIds,
-                        kind: .questionResult(
-                            statusText: ConversationViewModel.nativeStatusLabel(block.status ?? "completed"),
-                            questions: block.questions,
-                            answers: block.answers
-                        )
-                    ))
-                } else if ConversationViewModel.isQuestionBlock(block) {
-                    rows.append(ConversationRowItem(
-                        id: key,
-                        timelineId: block.id,
-                        timelineAliases: sourceIds,
-                        kind: .question(header: "", questions: block.questions)
-                    ))
-                } else if block.role == "user", ConversationViewModel.shouldRenderConversationMessage(block) {
-                    rows.append(ConversationRowItem(
-                        id: key,
-                        timelineId: block.id,
-                        timelineAliases: sourceIds,
-                        kind: .user(message: block.userMessage, rawText: block.text ?? "", attachmentsAsNamesOnly: false)
-                    ))
-                } else if ConversationViewModel.shouldRenderConversationMessage(block) {
-                    let md = ConversationViewModel.messageBlockText(block)
-                    if !md.isEmpty {
-                        rows.append(ConversationRowItem(
-                            id: key,
-                            timelineId: block.id,
-                            timelineAliases: sourceIds,
-                            kind: .assistant(markdown: md, foldInstructions: true)
-                        ))
-                    }
                 }
             }
         }
-        return rows
     }
 
     static func buildClaudeRows(
@@ -251,70 +279,46 @@ enum ConversationRowBuilder {
             }
         }
 
-        var rows: [ConversationRowItem] = []
-        for foldedItem in folded {
-            switch foldedItem {
+        return rows(from: folded) { entry, rows in
+            switch entry {
             case let .process(proc):
+                let procIdAliases = proc.sourceIds.map { "claude-process[\(proc.turnId)][\($0)]" }
+                let innerCmdAliases = proc.entries.flatMap { sub -> [String] in
+                    switch sub {
+                    case let .item(_, key, sids): [key] + sids
+                    case let .metadata(m): [m.id] + m.sourceIds + m.sourceIds.map { "claude-metadata:\($0)" }
+                    case let .group(g): [g.id] + executionTimelineAliases(g)
+                    }
+                }
                 rows.append(ConversationRowItem(
                     id: proc.id,
                     timelineId: proc.id,
-                    timelineAliases: proc.timelineAliases,
-                    kind: .processGroup(proc)
+                    timelineAliases: ProcessGroupingEngine.uniqueStrings(proc.sourceIds + procIdAliases + innerCmdAliases),
+                    kind: .claudeProcessGroup(proc)
                 ))
-            case let .execution(group):
+            case let .metadata(meta):
                 rows.append(ConversationRowItem(
-                    id: group.id,
-                    timelineId: group.id,
-                    timelineAliases: executionTimelineAliases(group),
-                    kind: .executionGroup(group)
+                    id: meta.id,
+                    timelineId: meta.id,
+                    timelineAliases: ProcessGroupingEngine.uniqueStrings(
+                        meta.sourceIds + meta.sourceIds.map { "claude-metadata:\($0)" }
+                    ),
+                    kind: .claudeMetadataGroup(meta)
                 ))
-            case let .passthrough(entry):
-                switch entry {
-                case let .process(proc):
-                    let procIdAliases = proc.sourceIds.map { "claude-process[\(proc.turnId)][\($0)]" }
-                    let innerCmdAliases = proc.entries.flatMap { sub -> [String] in
-                        switch sub {
-                        case let .item(_, key, sids): [key] + sids
-                        case let .metadata(m): [m.id] + m.sourceIds + m.sourceIds.map { "claude-metadata:\($0)" }
-                        case let .group(g): [g.id] + executionTimelineAliases(g)
-                        }
-                    }
-                    rows.append(ConversationRowItem(
-                        id: proc.id,
-                        timelineId: proc.id,
-                        timelineAliases: ProcessGroupingEngine.uniqueStrings(proc.sourceIds + procIdAliases + innerCmdAliases),
-                        kind: .claudeProcessGroup(proc)
-                    ))
-                case let .metadata(meta):
-                    rows.append(ConversationRowItem(
-                        id: meta.id,
-                        timelineId: meta.id,
-                        timelineAliases: ProcessGroupingEngine.uniqueStrings(
-                            meta.sourceIds + meta.sourceIds.map { "claude-metadata:\($0)" }
-                        ),
-                        kind: .claudeMetadataGroup(meta)
-                    ))
-                case let .group(group):
-                    rows.append(ConversationRowItem(
-                        id: group.id,
-                        timelineId: group.id,
-                        timelineAliases: executionTimelineAliases(group),
-                        kind: .executionGroup(group)
-                    ))
-                case let .item(ev, key, sourceIds):
-                    appendSingleClaudeEventRow(
-                        ev: ev,
-                        key: key,
-                        sourceIds: sourceIds,
-                        recordedOnly: recordedOnly,
-                        attachmentsAsNamesOnly: attachmentsAsNamesOnly,
-                        fallbackTitle: fallbackTitle,
-                        into: &rows
-                    )
-                }
+            case let .group(group):
+                rows.append(executionRow(group))
+            case let .item(ev, key, sourceIds):
+                appendSingleClaudeEventRow(
+                    ev: ev,
+                    key: key,
+                    sourceIds: sourceIds,
+                    recordedOnly: recordedOnly,
+                    attachmentsAsNamesOnly: attachmentsAsNamesOnly,
+                    fallbackTitle: fallbackTitle,
+                    into: &rows
+                )
             }
         }
-        return rows
     }
 
     private static func appendSingleClaudeEventRow(
@@ -339,16 +343,14 @@ enum ConversationRowBuilder {
                 kind: .user(message: ev.userMessage, rawText: ev.text ?? "", attachmentsAsNamesOnly: attachmentsAsNamesOnly)
             ))
         } else if ev.kind == "plan" {
-            let cleaned = VisibleMarkdownEngine.visibleMarkdown(ev.text ?? "")
             rows.append(ConversationRowItem(
                 id: key,
                 timelineId: key,
                 timelineAliases: sourceIds,
-                kind: .plan(markdown: cleaned.isEmpty ? "暂无计划内容" : cleaned, statusText: ConversationViewModel.nativeStatusLabel(ev.status), fallbackTitle: fallbackTitle)
+                kind: planKind(text: ev.text, status: ev.status, fallbackTitle: fallbackTitle)
             ))
         } else if ev.kind == "thinking" {
-            let cleaned = VisibleMarkdownEngine.visibleMarkdown(ev.text ?? "")
-            if !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let cleaned = visibleText(ev.text) {
                 rows.append(ConversationRowItem(
                     id: key,
                     timelineId: key,
@@ -357,8 +359,7 @@ enum ConversationRowBuilder {
                 ))
             }
         } else if ev.kind.hasPrefix("assistant_message") || ev.role == "assistant" {
-            let cleaned = VisibleMarkdownEngine.visibleMarkdown(ev.text ?? "")
-            if !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let cleaned = visibleText(ev.text) {
                 rows.append(ConversationRowItem(
                     id: key,
                     timelineId: key,
@@ -397,50 +398,32 @@ enum ConversationRowBuilder {
             }
         }
 
-        var rows: [ConversationRowItem] = []
-        for foldedItem in folded {
-            switch foldedItem {
-            case let .process(proc):
-                rows.append(ConversationRowItem(id: proc.id, timelineId: proc.id, timelineAliases: proc.timelineAliases, kind: .processGroup(proc)))
-            case let .execution(group):
+        return rows(from: folded) { entry, rows in
+            guard case let .item(ev, key, sourceIds) = entry else { return }
+            let tid = ev.id ?? ev.userMessage?.id ?? key
+            if ev.kind == "user_message_chunk" || ev.kind == "user_message" {
                 rows.append(ConversationRowItem(
-                    id: group.id,
-                    timelineId: group.id,
-                    timelineAliases: executionTimelineAliases(group),
-                    kind: .executionGroup(group)
+                    id: key,
+                    timelineId: tid,
+                    timelineAliases: sourceIds,
+                    kind: .user(message: ev.userMessage, rawText: ev.text ?? "", attachmentsAsNamesOnly: false)
                 ))
-            case let .passthrough(entry):
-                guard case let .item(ev, key, sourceIds) = entry else { continue }
-                let tid = ev.id ?? ev.userMessage?.id ?? key
-                if ev.kind == "user_message_chunk" || ev.kind == "user_message" {
-                    rows.append(ConversationRowItem(
-                        id: key,
-                        timelineId: tid,
-                        timelineAliases: sourceIds,
-                        kind: .user(message: ev.userMessage, rawText: ev.text ?? "", attachmentsAsNamesOnly: false)
-                    ))
-                } else if ev.kind == "plan" {
-                    let cleaned = VisibleMarkdownEngine.visibleMarkdown(ev.text ?? ev.detail ?? "")
-                    rows.append(ConversationRowItem(
-                        id: key,
-                        timelineId: tid,
-                        timelineAliases: sourceIds,
-                        kind: .plan(markdown: cleaned.isEmpty ? "暂无计划内容" : cleaned, statusText: ConversationViewModel.nativeStatusLabel(ev.status), fallbackTitle: fallbackTitle)
-                    ))
-                } else if let text = ev.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let cleaned = VisibleMarkdownEngine.visibleMarkdown(text)
-                    if !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        rows.append(ConversationRowItem(
-                            id: key,
-                            timelineId: tid,
-                            timelineAliases: sourceIds,
-                            kind: .assistant(markdown: cleaned, foldInstructions: true)
-                        ))
-                    }
-                }
+            } else if ev.kind == "plan" {
+                rows.append(ConversationRowItem(
+                    id: key,
+                    timelineId: tid,
+                    timelineAliases: sourceIds,
+                    kind: planKind(text: ev.text ?? ev.detail, status: ev.status, fallbackTitle: fallbackTitle)
+                ))
+            } else if let cleaned = visibleText(ev.text) {
+                rows.append(ConversationRowItem(
+                    id: key,
+                    timelineId: tid,
+                    timelineAliases: sourceIds,
+                    kind: .assistant(markdown: cleaned, foldInstructions: true)
+                ))
             }
         }
-        return rows
     }
 
     static func buildProviderRows(
@@ -495,56 +478,38 @@ enum ConversationRowBuilder {
             }
         }
 
-        var rows: [ConversationRowItem] = []
-        for foldedItem in folded {
-            switch foldedItem {
-            case let .process(proc):
-                rows.append(ConversationRowItem(id: proc.id, timelineId: proc.id, timelineAliases: proc.timelineAliases, kind: .processGroup(proc)))
-            case let .execution(group):
+        return rows(from: folded) { entry, rows in
+            guard case let .item(ev, key, sourceIds) = entry else { return }
+            if let sub = ev.subagent {
                 rows.append(ConversationRowItem(
-                    id: group.id,
-                    timelineId: group.id,
-                    timelineAliases: executionTimelineAliases(group),
-                    kind: .executionGroup(group)
+                    id: key,
+                    timelineId: ev.id,
+                    timelineAliases: sourceIds,
+                    kind: .subagent(sub, supported: subagentsSupported)
                 ))
-            case let .passthrough(entry):
-                guard case let .item(ev, key, sourceIds) = entry else { continue }
-                if let sub = ev.subagent {
-                    rows.append(ConversationRowItem(
-                        id: key,
-                        timelineId: ev.id,
-                        timelineAliases: sourceIds,
-                        kind: .subagent(sub, supported: subagentsSupported)
-                    ))
-                } else if ev.kind == "user_message" {
-                    rows.append(ConversationRowItem(
-                        id: key,
-                        timelineId: ev.id,
-                        timelineAliases: sourceIds,
-                        kind: .user(message: ev.userMessage, rawText: ev.text ?? "", attachmentsAsNamesOnly: false)
-                    ))
-                } else if ev.kind == "plan" {
-                    let cleaned = VisibleMarkdownEngine.visibleMarkdown(ev.text ?? "")
-                    rows.append(ConversationRowItem(
-                        id: key,
-                        timelineId: ev.id,
-                        timelineAliases: sourceIds,
-                        kind: .plan(markdown: cleaned.isEmpty ? "暂无计划内容" : cleaned, statusText: ConversationViewModel.nativeStatusLabel(ev.status), fallbackTitle: providerLabel)
-                    ))
-                } else if let text = ev.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let cleaned = VisibleMarkdownEngine.visibleMarkdown(text)
-                    if !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        rows.append(ConversationRowItem(
-                            id: key,
-                            timelineId: ev.id,
-                            timelineAliases: sourceIds,
-                            kind: .assistant(markdown: cleaned, foldInstructions: ev.kind != "compaction" && ev.kind != "branch_summary")
-                        ))
-                    }
-                }
+            } else if ev.kind == "user_message" {
+                rows.append(ConversationRowItem(
+                    id: key,
+                    timelineId: ev.id,
+                    timelineAliases: sourceIds,
+                    kind: .user(message: ev.userMessage, rawText: ev.text ?? "", attachmentsAsNamesOnly: false)
+                ))
+            } else if ev.kind == "plan" {
+                rows.append(ConversationRowItem(
+                    id: key,
+                    timelineId: ev.id,
+                    timelineAliases: sourceIds,
+                    kind: planKind(text: ev.text, status: ev.status, fallbackTitle: providerLabel)
+                ))
+            } else if let cleaned = visibleText(ev.text) {
+                rows.append(ConversationRowItem(
+                    id: key,
+                    timelineId: ev.id,
+                    timelineAliases: sourceIds,
+                    kind: .assistant(markdown: cleaned, foldInstructions: ev.kind != "compaction" && ev.kind != "branch_summary")
+                ))
             }
         }
-        return rows
     }
 }
 

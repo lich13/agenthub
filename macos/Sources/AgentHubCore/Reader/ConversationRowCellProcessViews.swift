@@ -805,12 +805,9 @@ extension ConversationRowCellView {
             itemCol.addArrangedSubview(header)
 
             if cmdOpen {
-                let detail = cmd.sections.map { sec in
-                    sec.label.isEmpty ? sec.text : "\(sec.label)\n\(sec.text)"
-                }.joined(separator: "\n\n")
                 itemCol.addArrangedSubview(
                     makeMonospaceDetailBox(
-                        text: detail.isEmpty ? "暂无输出" : detail,
+                        text: cmd.detailText,
                         width: innerW,
                         palette: palette,
                         coordinator: coordinator
