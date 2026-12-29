@@ -86,7 +86,7 @@ private final class QuoteContainerView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = palette.surface.nsColor.cgColor
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = CornerRadius.control
         layer?.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
         let bar = NSView()
         bar.wantsLayer = true
@@ -264,12 +264,12 @@ extension ConversationRowCellView {
         let card = NSView()
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
-        card.layer?.cornerRadius = 10
+        card.layer?.cornerRadius = CornerRadius.control
         card.layer?.backgroundColor = palette.surface.nsColor.cgColor
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
 
-        let header = ReaderActionRowView(label: title, palette: palette, hoverFill: palette.hover.nsColor, cornerRadius: 6)
+        let header = ReaderActionRowView(label: title, palette: palette, hoverFill: palette.hover.nsColor, cornerRadius: CornerRadius.small)
         header.toggles(scopedKey, open: open, in: coordinator)
         let hStack = NSStackView()
         hStack.orientation = .horizontal
@@ -441,7 +441,7 @@ extension ConversationRowCellView {
         }
 
         let box = CodeBlockContainerView(copyButton: copyBtn)
-        box.layer?.cornerRadius = 12
+        box.layer?.cornerRadius = CornerRadius.panel
         box.layer?.backgroundColor = palette.codeBg.nsColor.cgColor
         box.layer?.borderWidth = 1
         box.layer?.borderColor = palette.borderSubtle.nsColor.cgColor

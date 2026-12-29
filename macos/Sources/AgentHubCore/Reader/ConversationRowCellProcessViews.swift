@@ -650,7 +650,7 @@ extension ConversationRowCellView {
         let box = CapsulePillBoxNSView()
         box.translatesAutoresizingMaskIntoConstraints = false
         box.wantsLayer = true
-        box.layer?.cornerRadius = 10
+        box.layer?.cornerRadius = CornerRadius.control
         box.layer?.backgroundColor = fill.cgColor
         box.layer?.borderWidth = 1
         box.layer?.borderColor = border.cgColor
@@ -838,7 +838,7 @@ extension ConversationRowCellView {
         let card = NSView()
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
-        card.layer?.cornerRadius = 10
+        card.layer?.cornerRadius = CornerRadius.control
         card.layer?.backgroundColor = palette.surface.nsColor.cgColor
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
@@ -888,7 +888,7 @@ extension ConversationRowCellView {
         scroll.drawsBackground = true
         scroll.backgroundColor = palette.codeBg.nsColor
         scroll.wantsLayer = true
-        scroll.layer?.cornerRadius = 10
+        scroll.layer?.cornerRadius = CornerRadius.control
         scroll.layer?.borderWidth = 1
         scroll.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
 

@@ -21,7 +21,7 @@ final class ReaderActionRowView: NSView {
         palette: DesignPalette,
         hoverFill: NSColor,
         restFill: NSColor = .clear,
-        cornerRadius: CGFloat = 8,
+        cornerRadius: CGFloat = CornerRadius.control,
         isEnabled: Bool = true
     ) {
         self.isEnabled = isEnabled
@@ -206,7 +206,7 @@ final class IconFeedbackActionButton: NSButton {
         bezelStyle = .regularSquare
         imagePosition = .imageOnly
         wantsLayer = true
-        layer?.cornerRadius = 8
+        layer?.cornerRadius = CornerRadius.control
         layer?.backgroundColor = baseBg.cgColor
         if let borderColor {
             layer?.borderWidth = 1

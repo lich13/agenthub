@@ -281,7 +281,7 @@ struct SubagentPanelView: View {
                         LucideIcon(.arrowLeft, size: 16)
                     }
                     .buttonStyle(IconButtonStyle(dimension: 30))
-                    .overlay(SubagentKeyTargetView(cornerRadius: 8, onActivate: { popAgent() }))
+                    .overlay(SubagentKeyTargetView(cornerRadius: CornerRadius.control, onActivate: { popAgent() }))
                     .accessibilityLabel("返回上一级")
                 }
 
@@ -310,7 +310,7 @@ struct SubagentPanelView: View {
                     LucideIcon(.x, size: 16)
                 }
                 .buttonStyle(IconButtonStyle(dimension: 30))
-                .overlay(SubagentKeyTargetView(cornerRadius: 8, onActivate: onClose))
+                .overlay(SubagentKeyTargetView(cornerRadius: CornerRadius.control, onActivate: onClose))
                 .accessibilityLabel("关闭子智能体面板")
             }
             .padding(.horizontal, 14)
@@ -351,7 +351,7 @@ struct SubagentPanelView: View {
                         }
                         .buttonStyle(PlainHitButtonStyle())
                         .overlay(
-                            SubagentKeyTargetView(cornerRadius: 6) { panelController.delegationExpanded.toggle() }
+                            SubagentKeyTargetView(cornerRadius: CornerRadius.small) { panelController.delegationExpanded.toggle() }
                                 .padding(.horizontal, -6)
                                 .padding(.vertical, -4)
                         )
@@ -484,14 +484,14 @@ struct SubagentPanelView: View {
                                     }
                                     .padding(10)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(RoundedRectangle(cornerRadius: 10).fill(palette.surface.color))
-                                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
+                                    .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.surface.color))
+                                    .overlay(RoundedRectangle(cornerRadius: CornerRadius.control).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(PlainHitButtonStyle())
                                 .disabled(!agent.available)
                                 .overlay(
-                                    SubagentKeyTargetView(enabled: agent.available, cornerRadius: 10) {
+                                    SubagentKeyTargetView(enabled: agent.available, cornerRadius: CornerRadius.control) {
                                         pushAgent(agent)
                                     }
                                 )

@@ -177,7 +177,7 @@ final class ConversationRowCellView: NSTableCellView {
         NSLayoutConstraint.activate(stackConstraints)
 
         let palette = coordinator.palette
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = CornerRadius.control
         layer?.backgroundColor = highlighted
             ? palette.accentBorder.nsColor.withAlphaComponent(0.28).cgColor
             : NSColor.clear.cgColor
@@ -292,7 +292,7 @@ final class ConversationRowCellView: NSTableCellView {
                         let key = coordinator.attachmentKey(messageId: messageId, attachmentId: att.id)
                         let thumbBtn = ActionButton(frame: NSRect(x: 0, y: 0, width: 96, height: 96))
                         thumbBtn.wantsLayer = true
-                        thumbBtn.layer?.cornerRadius = 12
+                        thumbBtn.layer?.cornerRadius = CornerRadius.panel
                         thumbBtn.layer?.masksToBounds = true
                         thumbBtn.layer?.backgroundColor = palette.surface.nsColor.cgColor
                         thumbBtn.layer?.borderWidth = 1
@@ -458,7 +458,7 @@ final class ConversationRowCellView: NSTableCellView {
                     let targetInnerW = min(availBubbleTextW, max(computedAnsW, qSingleWidth))
 
                     let qHeaderBox = ReaderActionRowView(
-                        label: trimmedQ, palette: palette, hoverFill: palette.hover.nsColor, cornerRadius: 6
+                        label: trimmedQ, palette: palette, hoverFill: palette.hover.nsColor, cornerRadius: CornerRadius.small
                     )
                     qHeaderBox.toggles(qKey, aliases: qAliases, open: qOpen, in: coordinator)
                     let qHeaderStack = NSStackView()
@@ -565,12 +565,12 @@ final class ConversationRowCellView: NSTableCellView {
         let card = NSView()
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
-        card.layer?.cornerRadius = 10
+        card.layer?.cornerRadius = CornerRadius.control
         card.layer?.backgroundColor = palette.surface.nsColor.cgColor
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
 
-        let header = ReaderActionRowView(label: "上下文", palette: palette, hoverFill: palette.hover.nsColor, cornerRadius: 6)
+        let header = ReaderActionRowView(label: "上下文", palette: palette, hoverFill: palette.hover.nsColor, cornerRadius: CornerRadius.small)
         header.toggles(stateKey, aliases: aliases, open: open, in: coordinator)
         let hStack = NSStackView()
         hStack.orientation = .horizontal
@@ -667,7 +667,7 @@ final class ConversationRowCellView: NSTableCellView {
         card.spacing = 8
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
-        card.layer?.cornerRadius = 12
+        card.layer?.cornerRadius = CornerRadius.panel
         card.layer?.backgroundColor = palette.surface.nsColor.cgColor
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderStrong.nsColor.cgColor
@@ -762,7 +762,7 @@ final class ConversationRowCellView: NSTableCellView {
 
         let planCard = NSView()
         planCard.wantsLayer = true
-        planCard.layer?.cornerRadius = 12
+        planCard.layer?.cornerRadius = CornerRadius.panel
         planCard.layer?.masksToBounds = true
         planCard.layer?.backgroundColor = palette.surface.nsColor.cgColor
         planCard.layer?.borderWidth = 1
@@ -875,7 +875,7 @@ final class ConversationRowCellView: NSTableCellView {
         let card = NSView()
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
-        card.layer?.cornerRadius = 12
+        card.layer?.cornerRadius = CornerRadius.panel
         card.layer?.backgroundColor = palette.surface.nsColor.cgColor
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
@@ -986,7 +986,7 @@ final class ConversationRowCellView: NSTableCellView {
                     let ansBox = NSView()
                     ansBox.translatesAutoresizingMaskIntoConstraints = false
                     ansBox.wantsLayer = true
-                    ansBox.layer?.cornerRadius = 10
+                    ansBox.layer?.cornerRadius = CornerRadius.control
                     ansBox.layer?.backgroundColor = palette.elevated.nsColor.cgColor
                     ansBox.layer?.borderWidth = 1
                     ansBox.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
@@ -1182,7 +1182,7 @@ final class ConversationRowCellView: NSTableCellView {
         let card = NSView()
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
-        card.layer?.cornerRadius = 12
+        card.layer?.cornerRadius = CornerRadius.panel
         card.layer?.backgroundColor = palette.surface.nsColor.cgColor
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
@@ -1210,7 +1210,7 @@ final class ConversationRowCellView: NSTableCellView {
         btn.font = DesignFonts.nsBodyFont(size: 13, weight: .medium)
         btn.contentTintColor = palette.textPrimary.nsColor
         btn.wantsLayer = true
-        btn.layer?.cornerRadius = 8
+        btn.layer?.cornerRadius = CornerRadius.control
         btn.layer?.backgroundColor = palette.elevated.nsColor.cgColor
         btn.layer?.borderWidth = 1
         btn.layer?.borderColor = palette.borderStrong.nsColor.cgColor

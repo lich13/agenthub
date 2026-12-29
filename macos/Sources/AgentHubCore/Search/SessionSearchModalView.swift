@@ -47,11 +47,11 @@ struct FloatingSearchPillButton: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                             .fill(palette.surface.color)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                             .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
                     )
             }
@@ -253,7 +253,7 @@ struct SessionSearchModalView: View {
                                         .padding(10)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .background(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                                 .fill((active ? palette.selected : palette.surface).color)
                                         )
                                         .contentShape(Rectangle())
@@ -302,11 +302,11 @@ struct SessionSearchModalView: View {
                 .padding(18)
                 .frame(width: modalWidth, height: modalHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                         .fill(palette.elevated.color)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                         .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                 )
                 .shadow(color: Color.black.opacity(0.24), radius: 16, x: 0, y: 6)

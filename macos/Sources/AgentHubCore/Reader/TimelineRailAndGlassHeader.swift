@@ -311,20 +311,20 @@ struct TimelinePreviewCardView: View {
         .padding(.trailing, 10)
         .frame(maxWidth: maxWidth, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                 .fill(palette.elevated.color)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                 .strokeBorder(palette.borderStrong.color, lineWidth: 1)
         )
         .overlay(alignment: .leading) {
             Rectangle()
                 .fill(palette.accent.color)
                 .frame(width: 3)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous))
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous))
         .shadow(color: Color.black.opacity(0.14), radius: 8, x: 0, y: 2)
     }
 }
@@ -751,8 +751,8 @@ struct WorkspaceStageHeaderView<TrailingContent: View>: View {
                         )
                         .frame(height: 32)
                         .padding(.horizontal, 8)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(palette.elevated.color))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderStrong.color, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.elevated.color))
+                        .overlay(RoundedRectangle(cornerRadius: CornerRadius.control).strokeBorder(palette.borderStrong.color, lineWidth: 1))
 
                         Button {
                             Task { await submitInlineRename() }
@@ -1026,15 +1026,15 @@ struct ImagePreviewModalView: View {
                     .resizable()
                     .scaledToFit()
                     .frame(maxWidth: 880, maxHeight: 620)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous))
             }
             .padding(18)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                     .fill(palette.elevated.color)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                     .strokeBorder(palette.borderStrong.color, lineWidth: 1)
             )
             .padding(32)
