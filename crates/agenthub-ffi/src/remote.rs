@@ -45,6 +45,7 @@ type ConnectionAttempt = Arc<tokio::sync::OnceCell<Result<Arc<ssh::Client>, Stri
 struct ConnectionState {
     prefs: Preferences,
     writes: usize,
+    finished_writes: u64,
     changing: bool,
     client: Option<Arc<ssh::Client>>,
     connecting: Option<ConnectionAttempt>,
@@ -113,6 +114,10 @@ impl RemoteConnections {
     pub(crate) fn is_current(&self, revision: u64) -> bool {
         let state = self.state.lock().expect("connection");
         !state.closed && !state.changing && state.prefs.revision == revision
+    }
+
+    pub(crate) fn finished_writes(&self) -> u64 {
+        self.state.lock().expect("connection").finished_writes
     }
 
     fn stage_persist(&self, prefs: &Preferences) -> Result<tempfile::NamedTempFile, String> {
@@ -346,7 +351,9 @@ impl Drop for ChangeGuard {
 struct WriteGuard(Arc<Mutex<ConnectionState>>);
 impl Drop for WriteGuard {
     fn drop(&mut self) {
-        self.0.lock().expect("connection").writes -= 1;
+        let mut state = self.0.lock().expect("connection");
+        state.writes -= 1;
+        state.finished_writes += 1;
     }
 }
 

@@ -3,7 +3,6 @@ use anyhow::{Context, Result};
 use std::{
     collections::HashSet,
     ffi::OsString,
-    future::Future,
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
@@ -47,15 +46,6 @@ impl JobRunner {
         }
     }
 
-    pub fn start_process_job(
-        &self,
-        kind: &str,
-        title: &str,
-        command: ProcessCommand,
-    ) -> Result<String> {
-        self.start_process_job_inner(kind, title, command, None)
-    }
-
     pub fn start_exclusive_process_job(
         &self,
         kind: &str,
@@ -63,55 +53,29 @@ impl JobRunner {
         command: ProcessCommand,
         group: &str,
     ) -> Result<String> {
-        self.start_process_job_inner(kind, title, command, Some(group))
-    }
-
-    fn start_process_job_inner(
-        &self,
-        kind: &str,
-        title: &str,
-        command: ProcessCommand,
-        exclusive_group: Option<&str>,
-    ) -> Result<String> {
-        if let Some(group) = exclusive_group {
-            let mut running = self.running.lock().expect("running jobs");
-            if running.contains(group) {
-                anyhow::bail!("exclusive job already running: {group}");
-            }
-            running.insert(group.to_string());
+        if !self
+            .running
+            .lock()
+            .expect("running jobs")
+            .insert(group.to_string())
+        {
+            anyhow::bail!("exclusive job already running: {group}");
         }
         let id = Uuid::new_v4().to_string();
         if let Err(err) = self.db.create_job(&id, kind, title) {
-            if let Some(key) = exclusive_group {
-                self.running.lock().expect("running jobs").remove(key);
-            }
+            self.running.lock().expect("running jobs").remove(group);
             return Err(err);
         }
         let db = self.db.clone();
         let running = self.running.clone();
         let id_for_task = id.clone();
-        let exclusive_group = exclusive_group.map(str::to_string);
-        let fail_db = db.clone();
-        let fail_running = running.clone();
-        let fail_id = id.clone();
-        let fail_group = exclusive_group.clone();
-        spawn_job_task(
-            async move {
-                let result = run_process_command(&db, &id_for_task, &command).await;
-                if let Err(err) = result {
-                    finalize_failed_job(&db, &id_for_task, &err.to_string());
-                }
-                if let Some(group) = exclusive_group.as_deref() {
-                    running.lock().expect("running jobs").remove(group);
-                }
-            },
-            move |err_msg| {
-                finalize_failed_job(&fail_db, &fail_id, &err_msg);
-                if let Some(group) = fail_group.as_deref() {
-                    fail_running.lock().expect("running jobs").remove(group);
-                }
-            },
-        );
+        let group = group.to_string();
+        tokio::spawn(async move {
+            if let Err(err) = run_process_command(&db, &id_for_task, &command).await {
+                finalize_failed_job(&db, &id_for_task, &err.to_string());
+            }
+            running.lock().expect("running jobs").remove(&group);
+        });
         Ok(id)
     }
 }
@@ -166,65 +130,6 @@ async fn run_process_command(
     };
     db.finish_job(job_id, status_text, code, None)?;
     Ok(status_text)
-}
-
-fn spawn_job_task<F, E>(future: F, on_fallback_error: E)
-where
-    F: Future<Output = ()> + Send + 'static,
-    E: FnOnce(String) + Send + 'static,
-{
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(future);
-        return;
-    }
-
-    spawn_fallback_job_with_builders(
-        |f| {
-            std::thread::Builder::new()
-                .name("agenthub-job-runtime".to_string())
-                .spawn(f)
-                .map(|_| ())
-        },
-        || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-        },
-        future,
-        on_fallback_error,
-    );
-}
-
-fn spawn_fallback_job_with_builders<F, S, R, E>(
-    spawn_thread: S,
-    build_runtime: R,
-    future: F,
-    on_fallback_error: E,
-) where
-    F: Future<Output = ()> + Send + 'static,
-    S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
-    R: FnOnce() -> std::io::Result<tokio::runtime::Runtime> + Send + 'static,
-    E: FnOnce(String) + Send + 'static,
-{
-    let error_slot = Arc::new(Mutex::new(Some(on_fallback_error)));
-    let thread_error_slot = Arc::clone(&error_slot);
-    let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || match build_runtime() {
-        Ok(runtime) => runtime.block_on(future),
-        Err(err) => {
-            let msg = format!("failed to start AgentHub job runtime: {err}");
-            eprintln!("{msg}");
-            if let Some(cb) = thread_error_slot.lock().expect("job error slot").take() {
-                cb(msg);
-            }
-        }
-    });
-    if let Err(err) = spawn_thread(task) {
-        let msg = format!("failed to spawn AgentHub job runtime thread: {err}");
-        eprintln!("{msg}");
-        if let Some(cb) = error_slot.lock().expect("job error slot").take() {
-            cb(msg);
-        }
-    }
 }
 
 fn flush_job_output(db: &PanelDb, job_id: &str, output: &mut String) -> Result<()> {
@@ -292,8 +197,7 @@ where
 mod tests {
     use super::JobRunner;
     use crate::db::PanelDb;
-    use std::{fs, thread, time::Duration};
-    use uuid::Uuid;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn split_utf8_sensitive_lines_and_unterminated_tail_are_preserved() {
@@ -437,113 +341,5 @@ mod tests {
         })
         .await
         .expect("job completes and releases its group");
-    }
-
-    #[test]
-    fn shell_jobs_start_without_current_tokio_runtime() {
-        let db_path =
-            std::env::temp_dir().join(format!("agenthub-job-runner-{}.sqlite", Uuid::new_v4()));
-        let db = PanelDb::open_with_secret_box(
-            &db_path,
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
-        let runner = JobRunner::new(db.clone());
-
-        let job_id = runner
-            .start_exclusive_process_job(
-                "probe_bark_test",
-                "Probe Bark test",
-                super::ProcessCommand::new("true", std::iter::empty::<&str>()),
-                "probe:bark-test",
-            )
-            .unwrap();
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let job = db.job(&job_id).unwrap().expect("job exists");
-            if job.status == "succeeded" {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                panic!(
-                    "timed out waiting for job {job_id}, last status {}",
-                    job.status
-                );
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-
-        drop(runner);
-        drop(db);
-        let _ = fs::remove_file(&db_path);
-        let _ = fs::remove_file(db_path.with_extension("sqlite-wal"));
-        let _ = fs::remove_file(db_path.with_extension("sqlite-shm"));
-    }
-
-    #[test]
-    fn fallback_spawn_and_runtime_failures_mark_job_failed_and_release_exclusive_group() {
-        let db = PanelDb::open_with_secret_box(
-            ":memory:",
-            crate::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-        )
-        .unwrap();
-        let runner = JobRunner::new(db.clone());
-
-        // 1. Thread spawn failure marks job failed and clears running group without panicking.
-        let group = "probe_bark";
-        runner.running.lock().unwrap().insert(group.to_string());
-        db.create_job("job-spawn-fail", "probe_bark_test", "Bark test")
-            .unwrap();
-        {
-            let fail_db = db.clone();
-            let fail_running = runner.running.clone();
-            super::spawn_fallback_job_with_builders(
-                |_task| Err(std::io::Error::other("os thread limit reached")),
-                || unreachable!(),
-                async {},
-                move |msg| {
-                    super::finalize_failed_job(&fail_db, "job-spawn-fail", &msg);
-                    fail_running.lock().unwrap().remove(group);
-                },
-            );
-        }
-        let failed_spawn = db.job("job-spawn-fail").unwrap().unwrap();
-        assert_eq!(failed_spawn.status, "failed");
-        assert!(failed_spawn
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("os thread limit reached"));
-        assert!(runner.running.lock().unwrap().is_empty());
-
-        // 2. Runtime builder failure inside fallback thread also marks job failed and releases group.
-        runner.running.lock().unwrap().insert(group.to_string());
-        db.create_job("job-rt-fail", "probe_bark_test", "Bark test")
-            .unwrap();
-        {
-            let fail_db = db.clone();
-            let fail_running = runner.running.clone();
-            super::spawn_fallback_job_with_builders(
-                |task| {
-                    std::thread::spawn(task).join().unwrap();
-                    Ok(())
-                },
-                || Err(std::io::Error::other("kqueue fd exhausted")),
-                async {},
-                move |msg| {
-                    super::finalize_failed_job(&fail_db, "job-rt-fail", &msg);
-                    fail_running.lock().unwrap().remove(group);
-                },
-            );
-        }
-        let failed_rt = db.job("job-rt-fail").unwrap().unwrap();
-        assert_eq!(failed_rt.status, "failed");
-        assert!(failed_rt
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("kqueue fd exhausted"));
-        assert!(runner.running.lock().unwrap().is_empty());
     }
 }

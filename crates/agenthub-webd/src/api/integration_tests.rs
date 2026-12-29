@@ -470,16 +470,7 @@ async fn probe_status_reports_the_resolved_codex_home() {
     assert!(status["flavor"].as_str().is_some());
     assert!(status["hook_status"].as_str().is_some());
     assert_eq!(status["codex_home"], codex_home.to_string_lossy().as_ref());
-    assert_eq!(
-        status["configured_codex_home"],
-        codex_home.to_string_lossy().as_ref()
-    );
-    assert_eq!(
-        status["resolved_codex_home"],
-        codex_home.to_string_lossy().as_ref()
-    );
     assert_eq!(status["codex_home_source"], "configured");
-    assert_eq!(status["logs_db_source"], "configured");
     assert!(status["discovery_warnings"].as_array().unwrap().is_empty());
     fs::remove_dir_all(dir).unwrap();
 }
@@ -508,9 +499,7 @@ async fn probe_status_route_caches_initial_snapshot_and_throttles_background_ref
     assert_eq!(second_status["snapshot_status"], "cached");
     assert_eq!(second_status["is_refreshing"], false);
     assert!(second_status["snapshot_age_seconds"].as_i64().unwrap() < 2);
-    assert!(second_status["running_threads"].as_array().is_some());
-    assert!(second_status["reply_needed_threads"].as_array().is_some());
-    assert!(second_status["recoverable_threads"].as_array().is_some());
+    assert!(second_status["active_sessions"].as_array().is_some());
 
     state
         .probe_status_cache
@@ -687,7 +676,7 @@ async fn probe_settings_rejects_invalid_server_url_before_storing_device_key() {
     let status = request_rpc_status(
         app,
         "probe.settings.save",
-        r#"{"settings":{"notifications":{"server_url":"http://example.com","device_key":"secret-device"}}}"#)
+        r#"{"settings":{"probe":{"notifications":{"server_url":"http://example.com","device_key":"secret-device"}}}}"#)
     .await;
 
     assert!(status.is_err());
@@ -747,8 +736,7 @@ async fn probe_settings_patch_rejects_missing_config_file() {
 }
 
 #[tokio::test]
-async fn github_ci_rpc_and_single_notification_switch_patches_work_for_nested_and_top_level_inputs()
-{
+async fn github_ci_rpc_and_single_notification_switch_patches_work() {
     let (state, _dir, config_path) = rpc_test_state_with_config_file();
     let _config_env = AsyncEnvGuard::set_config(&config_path).await;
     let cached = request_rpc_json(
@@ -766,30 +754,20 @@ async fn github_ci_rpc_and_single_notification_switch_patches_work_for_nested_an
     assert_eq!(initial["repositories"], json!([]));
     assert!(initial.get("token").is_none());
     for field in ["notify_github_ci", "notify_grokbot"] {
-        for nested in [true, false] {
-            for enabled in [true, false] {
-                let notifications = json!({(field):enabled});
-                let settings = if nested {
-                    json!({"probe":{"enabled":true,"notifications":notifications}})
-                } else {
-                    json!({"probe":{"enabled":true},"notifications":notifications})
-                };
-                let saved = request_rpc_json(
-                    state.clone(),
-                    "probe.settings.save",
-                    &json!({"settings":settings}).to_string(),
-                )
-                .await;
-                assert_eq!(
-                    saved["notifications"][field], enabled,
-                    "{field}, nested={nested}"
-                );
-                if field == "notify_github_ci" {
-                    let status =
-                        request_rpc_json(state.clone(), "github.ci.status", r#"{"refresh":true}"#)
-                            .await;
-                    assert_eq!(status["enabled"], enabled);
-                }
+        for enabled in [true, false] {
+            let settings = json!({"probe":{"enabled":true,"notifications":{(field):enabled}}});
+            let saved = request_rpc_json(
+                state.clone(),
+                "probe.settings.save",
+                &json!({"settings":settings}).to_string(),
+            )
+            .await;
+            assert_eq!(saved["notifications"][field], enabled, "{field}");
+            if field == "notify_github_ci" {
+                let status =
+                    request_rpc_json(state.clone(), "github.ci.status", r#"{"refresh":true}"#)
+                        .await;
+                assert_eq!(status["enabled"], enabled);
             }
         }
     }
@@ -817,7 +795,6 @@ async fn probe_settings_patch_refreshes_runtime_config_snapshots() {
     assert_eq!(settings["codex"]["host_label"], "fresh-host");
 
     let status = request_rpc_json(app.clone(), "probe.status", "{}").await;
-    assert_eq!(status["poll_seconds"], 33);
     assert_eq!(status["host_label"], "fresh-host");
 
     assert_eq!(

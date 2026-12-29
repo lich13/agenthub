@@ -59,7 +59,7 @@ fn run(id: u64, status: &str, conclusion: Option<&str>, attempt: u64, time: i64)
     }
 }
 #[test]
-fn baseline_running_completion_restart_rerun_and_disable() {
+fn baseline_running_completion_restart_rerun_and_reenable() {
     let db = Database::new();
     let mut state = Stored::default();
     let time = 1_800_000_000_000;
@@ -69,8 +69,9 @@ fn baseline_running_completion_restart_rerun_and_disable() {
         vec![
             run(1, "completed", Some("success"), 1, time - 1000),
             run(2, "in_progress", None, 1, time),
+            // Finished while the first scan was running.
+            run(3, "completed", Some("success"), 1, time + 500),
         ],
-        true,
         true,
         time,
     );
@@ -81,27 +82,19 @@ fn baseline_running_completion_restart_rerun_and_disable() {
         run(1, "completed", Some("success"), 1, time - 1000),
         run(2, "completed", Some("failure"), 1, time + 1000),
     ];
-    reconcile(
-        &mut state,
-        account(),
-        complete.clone(),
-        true,
-        false,
-        time + 2000,
-    );
+    reconcile(&mut state, account(), complete.clone(), false, time + 2000);
     assert_eq!(state.pending.len(), 1);
     assert_eq!(state.pending[0].run.id, 2);
     save(&db.db, &state).unwrap();
     let key = state.pending[0].key();
     acknowledge(&db.db, std::slice::from_ref(&key)).unwrap();
     let mut state = load(&db.db).unwrap();
-    reconcile(&mut state, account(), complete, true, false, time + 3000);
+    reconcile(&mut state, account(), complete, false, time + 3000);
     assert!(state.pending.is_empty());
     reconcile(
         &mut state,
         account(),
         vec![run(2, "completed", Some("success"), 2, time + 4000)],
-        true,
         false,
         time + 4000,
     );
@@ -111,7 +104,6 @@ fn baseline_running_completion_restart_rerun_and_disable() {
         &mut state,
         account(),
         vec![run(2, "in_progress", None, 3, time + 5000)],
-        true,
         false,
         time + 5000,
     );
@@ -120,39 +112,11 @@ fn baseline_running_completion_restart_rerun_and_disable() {
         &mut state,
         account(),
         vec![run(2, "completed", Some("success"), 3, time + 6000)],
-        false,
-        false,
-        time + 6000,
-    );
-    assert!(state.pending.is_empty());
-    reconcile(
-        &mut state,
-        account(),
-        vec![run(2, "completed", Some("success"), 3, time + 6000)],
-        true,
         true,
         time + 7000,
     );
     assert!(state.pending.is_empty());
 }
-#[test]
-fn initial_scan_skips_all_completed_runs() {
-    let time = now();
-    let mut state = Stored::default();
-    reconcile(
-        &mut state,
-        account(),
-        vec![
-            run(1, "completed", Some("success"), 1, time - 1000),
-            run(2, "completed", Some("success"), 1, time + 1000),
-        ],
-        true,
-        true,
-        time,
-    );
-    assert!(state.pending.is_empty());
-}
-
 #[test]
 fn only_success_failure_timeout_notify_and_history_is_bounded() {
     let time = 1_800_000_000_000;
@@ -174,13 +138,13 @@ fn only_success_failure_timeout_notify_and_history_is_bounded() {
     .enumerate()
     .map(|(i, c)| run(i as u64, "completed", Some(c), 1, time + 1000))
     .collect();
-    reconcile(&mut state, account(), runs, true, false, time + 2000);
+    reconcile(&mut state, account(), runs, false, time + 2000);
     assert_eq!(state.pending.len(), 3);
     let mut runs = (0..1100)
         .map(|i| run(i as u64, "completed", Some("success"), 1, time - 1000))
         .collect::<Vec<_>>();
     runs.push(run(9000, "in_progress", None, 1, time - 10000));
-    reconcile(&mut state, account(), runs, true, true, time);
+    reconcile(&mut state, account(), runs, true, time);
     assert_eq!(state.snapshot.runs.len(), 1101);
     assert!(state.snapshot.runs.iter().any(|r| r.id == 9000));
 }
@@ -288,14 +252,12 @@ fn saving_disable_and_reenable_resets_the_baseline_before_next_poll() {
         account(),
         vec![run(1, "in_progress", None, 1, time)],
         true,
-        true,
         time,
     );
     reconcile(
         &mut state,
         account(),
         vec![run(1, "completed", Some("success"), 1, time + 1)],
-        true,
         false,
         time + 1,
     );
@@ -387,6 +349,7 @@ impl Server {
         let mut m = Monitor::new().unwrap();
         m.api = self.url.clone();
         m.token = zeroize::Zeroizing::new("fixture-only".into());
+        m.hosts_file = None;
         m
     }
 }
@@ -423,12 +386,12 @@ async fn reads_owned_private_and_fork_repository_pages_with_conditional_requests
         json!({"workflow_runs":[]}),
     );
     let mut state = Stored::default();
-    monitor.scan(&mut state, true, time).await.unwrap();
+    monitor.scan(&mut state, time).await.unwrap();
     state.snapshot.last_scan_ms = time;
     assert_eq!(state.snapshot.repositories.len(), 2);
     assert!(state.pending.is_empty());
     server.reply(path, 304, json!(null), "");
-    monitor.scan(&mut state, true, time + 1000).await.unwrap();
+    monitor.scan(&mut state, time + 1000).await.unwrap();
     assert!(state.pending.is_empty());
     assert!(server
         .requests
@@ -466,14 +429,14 @@ async fn account_switch_rebaselines_and_rate_limit_keeps_unvisited_repositories(
         json!({"workflow_runs":[run(2,"in_progress",None,1,time)]}),
     );
     let mut state = Stored::default();
-    monitor.scan(&mut state, true, time).await.unwrap();
+    monitor.scan(&mut state, time).await.unwrap();
     server.reply(
         "/repos/fixture/repo/actions/runs?per_page=10",
         429,
         json!({}),
         "Retry-After: 90\r\n",
     );
-    assert!(monitor.scan(&mut state, true, now()).await.is_err());
+    assert!(monitor.scan(&mut state, now()).await.is_err());
     assert!(monitor.retry_at > now() + 80000);
     assert_eq!(state.snapshot.runs.len(), 2);
     server.set("/user", json!({"id":2,"login":"changed"}));
@@ -482,7 +445,7 @@ async fn account_switch_rebaselines_and_rate_limit_keeps_unvisited_repositories(
         json!({"workflow_runs":[run(1,"completed",Some("success"),1,time+1000)]}),
     );
     monitor.retry_at = 0;
-    monitor.scan(&mut state, true, time + 2000).await.unwrap();
+    monitor.scan(&mut state, time + 2000).await.unwrap();
     assert_eq!(state.snapshot.account.unwrap().id, 2);
     assert!(state.pending.is_empty());
 }
@@ -646,13 +609,10 @@ async fn repository_refresh_removes_only_obsolete_run_cache_entries() {
     );
     let mut monitor = server.monitor();
     let mut state = Stored::default();
-    monitor.scan(&mut state, false, now()).await.unwrap();
+    monitor.scan(&mut state, now()).await.unwrap();
     assert_eq!(monitor.cache.len(), 3);
     server.set("/user/repos?affiliation=owner&per_page=100", json!([]));
-    monitor
-        .scan(&mut state, false, now() + 600001)
-        .await
-        .unwrap();
+    monitor.scan(&mut state, now() + 600001).await.unwrap();
     assert_eq!(monitor.cache.len(), 2);
     assert!(monitor
         .cache
@@ -791,7 +751,6 @@ async fn bot_runs_and_repository_filters_suppress_pending_events_without_storm_o
         account(),
         cached.clone(),
         &config,
-        true,
         false,
         time + 2000,
     );
@@ -803,15 +762,7 @@ async fn bot_runs_and_repository_filters_suppress_pending_events_without_storm_o
     // Turning off filter_bots on subsequent poll must not trigger a historical storm for run 1
     // because run 1 was already recorded as completed in state.snapshot.runs.
     config.probe.notifications.github_ci_filter_bots = false;
-    reconcile_with_config(
-        &mut state,
-        account(),
-        cached,
-        &config,
-        true,
-        false,
-        time + 3000,
-    );
+    reconcile_with_config(&mut state, account(), cached, &config, false, time + 3000);
     assert_eq!(state.pending.len(), 1);
     assert_eq!(state.pending[0].run.id, 2);
 
@@ -865,7 +816,7 @@ async fn subset_repository_filter_polls_only_selected_repos_and_baselines_newly_
     let mut monitor = server.monitor();
     let mut state = Stored::default();
     monitor
-        .scan_with_config(&mut state, &config, true, time)
+        .scan_with_config(&mut state, &config, time)
         .await
         .unwrap();
 
@@ -902,7 +853,7 @@ async fn subset_repository_filter_polls_only_selected_repos_and_baselines_newly_
         "",
     );
     assert!(monitor
-        .scan_with_config(&mut state, &expanded_config, true, time + 1000)
+        .scan_with_config(&mut state, &expanded_config, time + 1000)
         .await
         .is_err());
     save(&fixture.db, &state).unwrap();
@@ -916,7 +867,7 @@ async fn subset_repository_filter_polls_only_selected_repos_and_baselines_newly_
     );
     state = load(&fixture.db).unwrap();
     monitor
-        .scan_with_config(&mut state, &expanded_config, true, time + 2000)
+        .scan_with_config(&mut state, &expanded_config, time + 2000)
         .await
         .unwrap();
     assert!(server
@@ -938,7 +889,7 @@ async fn subset_repository_filter_polls_only_selected_repos_and_baselines_newly_
     other_finished.repository_name = "fixture/other".into();
     server.set(other_runs_path, json!({"workflow_runs": [other_finished]}));
     monitor
-        .scan_with_config(&mut state, &expanded_config, true, time + 4000)
+        .scan_with_config(&mut state, &expanded_config, time + 4000)
         .await
         .unwrap();
     assert_eq!(state.pending.len(), 1);
@@ -954,7 +905,7 @@ async fn subset_repository_filter_polls_only_selected_repos_and_baselines_newly_
     settings_changed(&fixture.db, &config, &expanded_config).unwrap();
     state = load(&fixture.db).unwrap();
     monitor
-        .scan_with_config(&mut state, &expanded_config, true, time + 5000)
+        .scan_with_config(&mut state, &expanded_config, time + 5000)
         .await
         .unwrap();
     assert!(state.pending.is_empty());
@@ -998,7 +949,7 @@ async fn a_failed_repository_cannot_borrow_another_repositories_observation_afte
         server.set(good, json!({"workflow_runs":[]}));
         server.set(failed, json!({"workflow_runs":[bot.clone()]}));
         monitor
-            .scan_with_config(&mut state, &config, true, time)
+            .scan_with_config(&mut state, &config, time)
             .await
             .unwrap();
         state.snapshot.bot_baseline_ms = time + 2000;
@@ -1014,7 +965,7 @@ async fn a_failed_repository_cannot_borrow_another_repositories_observation_afte
             },
         );
         assert!(monitor
-            .scan_with_config(&mut state, &config, true, time + 3000)
+            .scan_with_config(&mut state, &config, time + 3000)
             .await
             .is_err());
         state.snapshot.last_scan_ms = time + 3000;
@@ -1030,7 +981,7 @@ async fn a_failed_repository_cannot_borrow_another_repositories_observation_afte
             .to_string());
         server.set(failed, json!({"workflow_runs":[bot]}));
         monitor
-            .scan_with_config(&mut state, &config, true, time + 4000)
+            .scan_with_config(&mut state, &config, time + 4000)
             .await
             .unwrap();
         assert!(state.pending.is_empty());
@@ -1171,6 +1122,88 @@ async fn due_repositories_use_five_or_sixty_seconds_and_reuse_credentials_and_30
 }
 
 #[tokio::test]
+async fn gh_credentials_are_reread_only_when_they_may_have_changed() {
+    let fixture = Database::new();
+    let server = Server::new().await;
+    let mut config = Config::current_defaults().unwrap();
+    config.probe.notifications.notify_github_ci = true;
+    server.set("/user", json!(account()));
+    server.set("/user/repos?affiliation=owner&per_page=100", json!([]));
+    let hosts = fixture.root.join("hosts.yml");
+    std::fs::write(&hosts, "github.com:\n    user: fixture\n").unwrap();
+    let mut monitor = server.monitor();
+    monitor.hosts_file = Some(hosts.clone());
+    monitor.token.clear();
+    let gh_reads = std::sync::atomic::AtomicUsize::new(0);
+    // Runs the due account check and reports whether it asked gh, and how
+    // often it asked GitHub who the account is.
+    async fn check(
+        monitor: &mut Monitor,
+        fixture: &Database,
+        server: &Server,
+        config: &Config,
+        gh_reads: &std::sync::atomic::AtomicUsize,
+        token: &str,
+    ) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        monitor.credentials_due_ms = 0;
+        monitor.next_poll_ms = 0;
+        gh_reads.store(0, Relaxed);
+        server.requests.lock().unwrap().clear();
+        monitor
+            .tick_with_token(&fixture.db, &|| Ok(config.clone()), async {
+                gh_reads.fetch_add(1, Relaxed);
+                Ok(token.into())
+            })
+            .await
+            .unwrap();
+        let requests = server.requests.lock().unwrap();
+        let accounts = requests.iter().filter(|r| r.starts_with("GET /user "));
+        (gh_reads.load(Relaxed), accounts.count())
+    }
+    macro_rules! check {
+        ($token:expr) => {
+            check(&mut monitor, &fixture, &server, &config, &gh_reads, $token).await
+        };
+    }
+    assert_eq!(check!("first"), (1, 1));
+    // The account is still verified, with the credential already in memory.
+    assert_eq!(check!("unused"), (0, 1));
+    assert_eq!(*monitor.token, "first");
+
+    // `gh auth switch` only changes the active user when a keyring holds the
+    // tokens.
+    std::fs::write(&hosts, "github.com:\n    user: changed\n").unwrap();
+    server.set("/user", json!({"id":2,"login":"changed"}));
+    assert_eq!(check!("second"), (1, 1));
+    assert_eq!(*monitor.token, "second");
+    let stored = load(&fixture.db).unwrap();
+    assert_eq!(stored.snapshot.account.unwrap().id, 2);
+
+    // A manual refresh and the periodic full read always ask gh.
+    fixture
+        .db
+        .set_setting(REFRESH, &(now() + 1).to_string())
+        .unwrap();
+    assert_eq!(check!("second"), (1, 1));
+    assert_eq!(check!("second"), (0, 1));
+    monitor.token_due_ms = now() - 1;
+    assert_eq!(check!("second"), (1, 1));
+
+    // A rejected credential is replaced within the same check.
+    server.reply("/user", 401, json!({}), "");
+    assert_eq!(check!("third"), (1, 2));
+    assert_eq!(*monitor.token, "third");
+    server.set("/user", json!({"id":2,"login":"changed"}));
+    assert_eq!(check!("fourth"), (1, 1));
+
+    // Without a readable account file there is nothing to compare.
+    std::fs::remove_file(&hosts).unwrap();
+    assert_eq!(check!("fourth"), (1, 1));
+    assert_eq!(check!("fourth"), (1, 1));
+}
+
+#[tokio::test]
 async fn failed_account_refresh_waits_for_credentials_and_does_not_use_stale_identity() {
     let fixture = Database::new();
     let server = Server::new().await;
@@ -1233,7 +1266,6 @@ async fn credential_failure_after_restart_and_short_account_limit_retry_verify_a
             &mut state,
             account(),
             vec![run(1, "in_progress", None, 1, now())],
-            true,
             true,
             now(),
         );
@@ -1392,7 +1424,6 @@ fn source_bot_cutoff_survives_restart_and_suppresses_unseen_history() {
         account(),
         vec![run(1, "in_progress", None, 1, time)],
         true,
-        true,
         time,
     );
     save(&fixture.db, &state).unwrap();
@@ -1410,7 +1441,6 @@ fn source_bot_cutoff_survives_restart_and_suppresses_unseen_history() {
         account(),
         vec![old, new],
         &after,
-        true,
         false,
         cutoff + 2,
     );
@@ -1438,14 +1468,12 @@ async fn acknowledgement_during_scan_is_not_reinserted() {
         account(),
         vec![run(1, "in_progress", None, 1, time)],
         true,
-        true,
         time,
     );
     reconcile(
         &mut state,
         account(),
         vec![run(1, "completed", Some("success"), 1, time + 1000)],
-        true,
         false,
         time + 1000,
     );
@@ -1486,7 +1514,6 @@ fn whole_second_completions_use_observations_from_the_current_source_baseline() 
             vec![running.clone()],
             &config,
             true,
-            true,
             second + 100,
         );
         state
@@ -1509,7 +1536,6 @@ fn whole_second_completions_use_observations_from_the_current_source_baseline() 
             account(),
             vec![finished.clone(), unseen],
             &config,
-            true,
             false,
             second + 800,
         );
@@ -1521,7 +1547,6 @@ fn whole_second_completions_use_observations_from_the_current_source_baseline() 
             account(),
             vec![finished.clone()],
             &config,
-            true,
             false,
             second + 900,
         );
@@ -1542,7 +1567,6 @@ fn whole_second_completions_use_observations_from_the_current_source_baseline() 
             account(),
             vec![finished],
             &config,
-            true,
             false,
             second + 950,
         );
@@ -1683,7 +1707,6 @@ fn bot_toggle_same_second_requires_the_same_observed_unfinished_attempt() {
             vec![old],
             &config,
             true,
-            true,
             second - 10000,
         );
         state.snapshot.last_scan_ms = second - 5000;
@@ -1701,7 +1724,6 @@ fn bot_toggle_same_second_requires_the_same_observed_unfinished_attempt() {
             account(),
             vec![finished, unseen],
             &config,
-            true,
             false,
             second + 1000,
         );

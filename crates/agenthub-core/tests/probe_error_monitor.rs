@@ -299,6 +299,70 @@ fn probe_error_monitor_first_scan_and_replaced_database_only_establish_baseline(
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Codex keeps a bounded number of rows per thread, so the row the cursor
+/// points at can disappear between two scans of the same database.
+#[test]
+fn probe_error_monitor_resumes_after_codex_trims_the_cursor_row() {
+    let root = temp_dir("turn-error-trimmed");
+    let logs = root.join("logs_2.sqlite");
+    let conn = create_logs_db(&logs);
+    let info = |ts| insert_log(&conn, ts, "codex_core::other", Some(THREAD_ID), "info");
+    for ts in [100, 101] {
+        info(ts);
+    }
+    let baseline = scan_codex_turn_errors(&logs, None, 100).unwrap();
+    insert_log(
+        &conn,
+        102,
+        "codex_core::session::turn",
+        Some(THREAD_ID),
+        CAPACITY_BODY,
+    );
+    info(103);
+
+    // Older rows of a quieter partition survive.
+    conn.execute("DELETE FROM logs WHERE id=2", []).unwrap();
+    let resumed = scan_codex_turn_errors(&logs, Some(&baseline.cursor), 100).unwrap();
+    assert!(!resumed.baseline_only);
+    assert_eq!(resumed.rows_seen, 2);
+    assert_eq!(resumed.incidents.len(), 1);
+
+    // Every row up to the cursor is gone.
+    conn.execute("DELETE FROM logs WHERE id<=2", []).unwrap();
+    let resumed = scan_codex_turn_errors(&logs, Some(&baseline.cursor), 100).unwrap();
+    assert_eq!(resumed.incidents.len(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A rebuilt database can take over the path, inode and id range of the old
+/// one; its rows are then younger than the cursor although their ids are not.
+#[test]
+fn probe_error_monitor_only_baselines_a_rebuilt_database_that_outgrew_the_cursor() {
+    let root = temp_dir("turn-error-rebuilt");
+    let logs = root.join("logs_2.sqlite");
+    let conn = create_logs_db(&logs);
+    insert_log(&conn, 100, "codex_core::other", Some(THREAD_ID), "info");
+    insert_log(&conn, 101, "codex_core::other", Some(THREAD_ID), "info");
+    let baseline = scan_codex_turn_errors(&logs, None, 100).unwrap();
+
+    conn.execute_batch("DELETE FROM logs; DELETE FROM sqlite_sequence;")
+        .unwrap();
+    for ts in 1_000..1_005 {
+        insert_log(
+            &conn,
+            ts,
+            "codex_core::session::turn",
+            Some(THREAD_ID),
+            CAPACITY_BODY,
+        );
+    }
+    let rebuilt = scan_codex_turn_errors(&logs, Some(&baseline.cursor), 100).unwrap();
+    assert!(rebuilt.baseline_only);
+    assert!(rebuilt.incidents.is_empty());
+    assert_eq!((rebuilt.cursor.ts, rebuilt.cursor.id), (1_004, 5));
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn probe_error_monitor_incident_claim_is_permanent_and_deduplicated() {
     let root = temp_dir("turn-error-dedupe");

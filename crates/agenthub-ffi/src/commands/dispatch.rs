@@ -123,8 +123,8 @@ desktop_actions! { ctx, state, args;
         probe::desktop_github_ci_status(state, request).map_err(Error::msg)
     }),
     PROBE_STATUS => async {
-        let refresh = args.all::<ProbeStatusRequest>()?.refresh.unwrap_or(false);
-        encode(&probe::desktop_probe_status_with_options(state, refresh).await?)
+        args.all::<ProbeStatusRequest>()?;
+        encode(&probe::desktop_probe_status_with_state(state).await?)
     },
     PROBE_SETTINGS_GET => blocking(state, Ok(()), |state, ()| {
         settings::probe_settings_with_state(state)

@@ -95,10 +95,19 @@ async fn typed_probe_status_includes_real_thread_buckets() {
 
     let status = desktop_probe_status_with_state(&state).await.unwrap();
 
-    assert_eq!(status.running_count, 1);
-    assert_eq!(status.running_threads[0].id, "running-thread");
-    assert_eq!(status.reply_needed_count, 1);
-    assert_eq!(status.reply_needed_threads[0].id, "reply-thread");
+    let codex = status
+        .active_sessions
+        .iter()
+        .filter(|session| session.provider == "codex")
+        .map(|session| (session.bucket.as_str(), session.id.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        codex,
+        [
+            ("running", "running-thread"),
+            ("reply_needed", "reply-thread")
+        ]
+    );
 }
 
 #[tokio::test]

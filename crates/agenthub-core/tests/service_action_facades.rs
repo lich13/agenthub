@@ -43,25 +43,21 @@ fn probe_and_update_actions_expose_shared_rpc_names() {
 
 #[test]
 fn probe_actions_parse_string_aliases_and_plan_fixed_jobs_in_core() {
-    let _platform = PlatformPaths::linux_server();
-
+    let probe_action = |name: &str| serde_json::from_value::<ProbeAction>(serde_json::json!(name));
+    assert_eq!(probe_action("barkTest").unwrap(), ProbeAction::BarkTest);
     assert_eq!(
-        "barkTest".parse::<ProbeAction>().unwrap(),
-        ProbeAction::BarkTest
-    );
-    assert_eq!(
-        "installHooks".parse::<ProbeAction>().unwrap(),
+        probe_action("installHooks").unwrap(),
         ProbeAction::InstallHooks
     );
     assert_eq!(
-        "removeHooks".parse::<ProbeAction>().unwrap(),
+        probe_action("removeHooks").unwrap(),
         ProbeAction::RemoveHooks
     );
     assert_eq!(
-        "hooks-remove".parse::<ProbeAction>().unwrap(),
+        probe_action("hooks-remove").unwrap(),
         ProbeAction::RemoveHooks
     );
-    assert!("unknown".parse::<ProbeAction>().is_err());
+    assert!(probe_action("unknown").is_err());
 
     let bark = plan_probe_action(ProbeAction::BarkTest).unwrap();
     assert_eq!(bark.action, ProbeAction::BarkTest);
@@ -70,10 +66,10 @@ fn probe_actions_parse_string_aliases_and_plan_fixed_jobs_in_core() {
         bark.job.args,
         vec!["probe".to_string(), "bark-test".to_string()]
     );
-    assert_eq!(bark.job.exclusive_group.as_deref(), Some("probe_bark"));
+    assert_eq!(bark.job.exclusive_group, "probe_bark");
 
-    assert!("logsDbDryRun".parse::<ProbeAction>().is_err());
-    assert!("logs-db-execute".parse::<ProbeAction>().is_err());
+    assert!(probe_action("logsDbDryRun").is_err());
+    assert!(probe_action("logs-db-execute").is_err());
 }
 
 #[test]

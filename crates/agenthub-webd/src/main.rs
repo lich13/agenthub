@@ -306,7 +306,7 @@ async fn run_probe_command(
                 "{}",
                 serde_json::to_string_pretty(
                     &ProbeRuntime::new(config.clone(), platform.clone())
-                        .status_with_db(&db, false)
+                        .status_with_db(&db)
                         .await?
                 )?
             );

@@ -6,10 +6,9 @@ use agenthub_core::{
     platform::PlatformPaths,
     services::{
         settings::{
-            build_settings_view, merge_probe_notification_patch, normalize_bark_device_key,
-            normalize_probe_settings_patch, plan_probe_settings_save, ProbeNotificationsSavePatch,
-            ProbeSecretState, ProbeSettingsSavePatch, ProbeSettingsSaveRequest,
-            PROBE_BARK_DEVICE_KEY_SETTING,
+            build_settings_view, normalize_probe_settings_patch, plan_probe_settings_save,
+            ProbeNotificationsSavePatch, ProbeSecretState, ProbeSettingsSavePatch,
+            ProbeSettingsSaveRequest, PROBE_BARK_DEVICE_KEY_SETTING,
         },
         system::{require_capability, system_capabilities_for_surface, Capability},
         use_cases::AgentHubUseCases,
@@ -78,16 +77,6 @@ fn macos_linux_maintenance_capabilities_are_rejected_by_gate_and_matrix() {
 }
 
 #[test]
-fn bark_device_key_is_trimmed_and_empty_values_are_ignored() {
-    assert_eq!(
-        normalize_bark_device_key(Some("  bark-key-123  ".to_string())),
-        Some("bark-key-123".to_string())
-    );
-    assert_eq!(normalize_bark_device_key(Some(" \n\t ".to_string())), None);
-    assert_eq!(normalize_bark_device_key(None), None);
-}
-
-#[test]
 fn settings_view_reports_secret_state_without_returning_secret() {
     let mut config = Config::linux_defaults();
     config.probe.notifications.enabled = true;
@@ -101,7 +90,6 @@ fn settings_view_reports_secret_state_without_returning_secret() {
         "https://bark.example.com"
     );
     assert!(view.notifications.device_key_configured);
-    assert!(view.notifications.device_key.is_none());
     assert!(!serialized.contains("bark-key-123"));
     assert!(!serialized.contains("device_key\":\""));
 }
@@ -121,7 +109,6 @@ fn probe_settings_get_facade_is_shared_and_redacts_bark_secret() {
     let serialized = serde_json::to_string(&plan).unwrap();
 
     assert!(plan.notifications.device_key_configured);
-    assert!(plan.notifications.device_key.is_none());
     assert!(!serialized.contains("secret-bark-key"));
     assert!(!serialized.contains("device_key\":\""));
 
@@ -155,10 +142,7 @@ fn probe_settings_patch_validation_rejects_bad_url_and_clamps_numeric_ranges() {
             ..Default::default()
         }),
         observability: Some(ProbeObservabilityConfigPatch {
-            event_retention_days: Some(4),
-            hook_event_max_lines: Some(1),
-            hook_cooldown_max_lines: Some(50_000),
-            log_max_bytes: Some(1),
+            event_retention_days: Some(0),
         }),
         ..Default::default()
     };
@@ -172,134 +156,19 @@ fn probe_settings_patch_validation_rejects_bad_url_and_clamps_numeric_ranges() {
         Some("http://127.0.0.1:8080")
     );
     assert_eq!(notifications.group.as_deref(), Some("AgentHub"));
-    let observability = normalized.observability.unwrap();
-    assert_eq!(observability.hook_event_max_lines, Some(10));
-    assert_eq!(observability.hook_cooldown_max_lines, Some(10_000));
-    assert_eq!(observability.log_max_bytes, Some(4_096));
-}
+    assert_eq!(
+        normalized.observability.unwrap().event_retention_days,
+        Some(1)
+    );
 
-#[test]
-fn probe_settings_patch_clamps_log_max_bytes_at_shared_frontend_boundary() {
-    let over_max = normalize_probe_settings_patch(ProbeSettingsPatch {
+    let other_end = normalize_probe_settings_patch(ProbeSettingsPatch {
         poll_seconds: Some(3_601),
         recent_limit: Some(0),
-        observability: Some(ProbeObservabilityConfigPatch {
-            event_retention_days: Some(4),
-            log_max_bytes: Some(8_388_609),
-            ..Default::default()
-        }),
         ..Default::default()
     })
     .unwrap();
-
-    assert_eq!(over_max.poll_seconds, Some(3_600));
-    assert_eq!(over_max.recent_limit, Some(1));
-    assert_eq!(
-        over_max.observability.unwrap().log_max_bytes,
-        Some(8_388_608)
-    );
-
-    let at_max = normalize_probe_settings_patch(ProbeSettingsPatch {
-        observability: Some(ProbeObservabilityConfigPatch {
-            event_retention_days: Some(4),
-            log_max_bytes: Some(8_388_608),
-            ..Default::default()
-        }),
-        ..Default::default()
-    })
-    .unwrap();
-
-    assert_eq!(at_max.observability.unwrap().log_max_bytes, Some(8_388_608));
-}
-
-#[test]
-fn notification_patch_merge_preserves_existing_fields_when_source_omits_them() {
-    let mut target = ProbeNotificationsConfigPatch {
-        enabled: Some(true),
-        server_url: Some("https://api.day.app".to_string()),
-        group: Some("Ops".to_string()),
-        ..Default::default()
-    };
-
-    merge_probe_notification_patch(
-        &mut target,
-        ProbeNotificationsConfigPatch {
-            sound: Some(Some("alarm".to_string())),
-            group: Some("  ".to_string()),
-            ..Default::default()
-        },
-    );
-    let normalized = normalize_probe_settings_patch(ProbeSettingsPatch {
-        notifications: Some(target),
-        ..Default::default()
-    })
-    .unwrap()
-    .notifications
-    .unwrap();
-
-    assert_eq!(normalized.enabled, Some(true));
-    assert_eq!(
-        normalized.server_url.as_deref(),
-        Some("https://api.day.app")
-    );
-    assert_eq!(normalized.sound, Some(Some("alarm".to_string())));
-    assert_eq!(normalized.group.as_deref(), Some("AgentHub"));
-}
-
-#[test]
-fn probe_settings_save_request_normalizes_bark_key_and_merges_notification_patches() {
-    let request: ProbeSettingsSaveRequest = serde_json::from_value(serde_json::json!({
-        "probe": {
-            "notifications": {
-                "enabled": true,
-                "server_url": "  https://bark.example.com  ",
-                "device_key": " nested-key ",
-                "notify_completion": true
-            }
-        },
-        "notifications": {
-            "group": " Ops ",
-            "device_key": " top-key "
-        }
-    }))
-    .unwrap();
-
-    let normalized = request.normalize().unwrap();
-
-    assert_eq!(normalized.bark_device_key.as_deref(), Some("top-key"));
-    let notifications = normalized
-        .config_patch
-        .probe
-        .unwrap()
-        .notifications
-        .unwrap();
-    assert_eq!(notifications.enabled, Some(true));
-    assert_eq!(
-        notifications.server_url.as_deref(),
-        Some("https://bark.example.com")
-    );
-    assert_eq!(notifications.group.as_deref(), Some("Ops"));
-    assert_eq!(notifications.notify_completion, Some(true));
-}
-
-#[test]
-fn probe_settings_save_request_keeps_nested_bark_key_when_top_level_is_blank() {
-    let request: ProbeSettingsSaveRequest = serde_json::from_value(serde_json::json!({
-        "probe": {
-            "notifications": {
-                "device_key": " nested-key "
-            }
-        },
-        "notifications": {
-            "device_key": "  "
-        }
-    }))
-    .unwrap();
-
-    let normalized = request.normalize().unwrap();
-
-    assert_eq!(normalized.bark_device_key.as_deref(), Some("nested-key"));
-    assert!(normalized.config_patch.probe.is_none());
+    assert_eq!(other_end.poll_seconds, Some(3_600));
+    assert_eq!(other_end.recent_limit, Some(1));
 }
 
 #[test]
@@ -353,11 +222,9 @@ fn local_notification_switches_default_off_and_round_trip_through_settings_and_t
         values.insert(field.into(), serde_json::Value::Bool(true));
     }
     let patch: ProbeNotificationsConfigPatch = serde_json::from_value(values.into()).unwrap();
-    let mut merged = ProbeNotificationsConfigPatch::default();
-    merge_probe_notification_patch(&mut merged, patch);
     let file_patch = ProbeConfigFilePatch {
         probe: Some(ProbeSettingsPatch {
-            notifications: Some(merged),
+            notifications: Some(patch),
             ..Default::default()
         }),
         ..Default::default()

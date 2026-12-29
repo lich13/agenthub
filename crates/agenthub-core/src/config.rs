@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 use std::{
     env, fs,
     net::IpAddr,
@@ -35,123 +36,79 @@ pub struct CodexConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ProbeConfig {
-    #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_probe_poll_seconds")]
     pub poll_seconds: u64,
-    #[serde(default = "default_probe_recent_limit")]
     pub recent_limit: usize,
-    #[serde(default)]
     pub hooks: ProbeHooksConfig,
-    #[serde(default)]
     pub notifications: ProbeNotificationsConfig,
-    #[serde(default)]
     pub observability: ProbeObservabilityConfig,
-    #[serde(default)]
     pub error_monitor: ProbeErrorMonitorConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ProbeErrorMonitorConfig {
-    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ProbeHooksConfig {
-    #[serde(default = "default_true")]
     pub manage_stop_hook: bool,
     /// Lets the Codex Stop hook drop the account marker from the thread it just finished.
-    #[serde(default)]
     pub clear_account_scope: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ProbeNotificationsConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default = "default_bark_server_url")]
     pub server_url: String,
-    #[serde(default)]
     pub sound: Option<String>,
-    #[serde(default = "default_probe_notification_group")]
     pub group: String,
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default = "default_true")]
     pub notify_completion: bool,
-    #[serde(default = "default_true")]
     pub notify_reply_needed: bool,
-    #[serde(default = "default_true")]
     pub notify_recoverable: bool,
-    #[serde(default = "default_true")]
     pub notify_codex: bool,
-    #[serde(default = "default_true")]
     pub notify_grok: bool,
-    #[serde(default)]
     pub notify_grokbot: bool,
-    #[serde(default)]
     pub notify_github_ci: bool,
-    #[serde(default)]
     pub github_ci_repositories: Vec<String>,
-    #[serde(default = "default_true")]
     pub github_ci_filter_bots: bool,
-    #[serde(default = "default_true")]
     pub notify_grok_completion: bool,
-    #[serde(default = "default_true")]
     pub notify_grok_failure: bool,
-    #[serde(default = "default_true")]
     pub notify_grok_reply_needed: bool,
-    #[serde(default = "default_true")]
     pub notify_claude: bool,
-    #[serde(default = "default_true")]
     pub notify_claude_completion: bool,
-    #[serde(default = "default_true")]
     pub notify_claude_failure: bool,
-    #[serde(default = "default_true")]
     pub notify_claude_reply_needed: bool,
-    #[serde(default)]
     pub notify_antigravity: bool,
-    #[serde(default)]
     pub notify_antigravity_completion: bool,
-    #[serde(default)]
     pub notify_antigravity_failure: bool,
-    #[serde(default)]
     pub notify_antigravity_reply_needed: bool,
-    #[serde(default)]
     pub notify_antigravity_authorization: bool,
-    #[serde(default)]
     pub notify_dsh: bool,
-    #[serde(default)]
     pub notify_dsh_completion: bool,
-    #[serde(default)]
     pub notify_dsh_failure: bool,
-    #[serde(default)]
     pub notify_dsh_reply_needed: bool,
-    #[serde(default)]
     pub notify_dsh_authorization: bool,
-    #[serde(default)]
     pub notify_pi: bool,
-    #[serde(default)]
     pub notify_pi_completion: bool,
-    #[serde(default)]
     pub notify_pi_failure: bool,
-    #[serde(default)]
     pub notify_pi_reply_needed: bool,
-    #[serde(default)]
     pub notify_pi_authorization: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ProbeObservabilityConfig {
-    #[serde(default = "default_event_retention_days")]
     pub event_retention_days: u32,
-    #[serde(default = "default_hook_event_max_lines")]
+    // Unused, but the v2.1.40 and v2.1.41 Apps cannot decode settings without these three.
     pub hook_event_max_lines: usize,
-    #[serde(default = "default_hook_cooldown_max_lines")]
     pub hook_cooldown_max_lines: usize,
-    #[serde(default = "default_log_max_bytes")]
     pub log_max_bytes: usize,
 }
 
@@ -163,7 +120,11 @@ pub struct ProbeConfigFilePatch {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodexProbeConfigPatch {
-    #[serde(default, deserialize_with = "deserialize_optional_string_field")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string_field",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub home: Option<Option<String>>,
     pub workspace: Option<String>,
     pub host_label: Option<String>,
@@ -244,57 +205,22 @@ pub struct ProbeNotificationsConfigPatch {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProbeObservabilityConfigPatch {
     pub event_retention_days: Option<u32>,
-    pub hook_event_max_lines: Option<usize>,
-    pub hook_cooldown_max_lines: Option<usize>,
-    pub log_max_bytes: Option<usize>,
 }
 
 fn default_codex_home() -> PathBuf {
     PathBuf::from("auto")
 }
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_probe_poll_seconds() -> u64 {
-    15
-}
-
-fn default_probe_recent_limit() -> usize {
-    50
-}
-
-fn default_bark_server_url() -> String {
-    "https://api.day.app".to_string()
-}
-
 fn default_probe_notification_group() -> String {
     "AgentHub".to_string()
-}
-
-fn default_hook_event_max_lines() -> usize {
-    500
-}
-
-fn default_hook_cooldown_max_lines() -> usize {
-    1_000
-}
-
-fn default_log_max_bytes() -> usize {
-    5 * 1024 * 1024
-}
-
-fn default_event_retention_days() -> u32 {
-    2
 }
 
 impl Default for ProbeConfig {
     fn default() -> Self {
         Self {
-            enabled: default_true(),
-            poll_seconds: default_probe_poll_seconds(),
-            recent_limit: default_probe_recent_limit(),
+            enabled: true,
+            poll_seconds: 15,
+            recent_limit: 50,
             hooks: ProbeHooksConfig::default(),
             notifications: ProbeNotificationsConfig::default(),
             observability: ProbeObservabilityConfig::default(),
@@ -316,7 +242,7 @@ impl Default for ProbeNotificationsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            server_url: default_bark_server_url(),
+            server_url: "https://api.day.app".to_string(),
             sound: None,
             group: default_probe_notification_group(),
             url: None,
@@ -358,10 +284,10 @@ impl Default for ProbeNotificationsConfig {
 impl Default for ProbeObservabilityConfig {
     fn default() -> Self {
         Self {
-            event_retention_days: default_event_retention_days(),
-            hook_event_max_lines: default_hook_event_max_lines(),
-            hook_cooldown_max_lines: default_hook_cooldown_max_lines(),
-            log_max_bytes: default_log_max_bytes(),
+            event_retention_days: 2,
+            hook_event_max_lines: 500,
+            hook_cooldown_max_lines: 1_000,
+            log_max_bytes: 5 * 1024 * 1024,
         }
     }
 }
@@ -649,11 +575,6 @@ impl ProbeConfig {
         );
         self.observability.event_retention_days =
             self.observability.event_retention_days.clamp(1, 3_650);
-        self.observability.hook_event_max_lines =
-            self.observability.hook_event_max_lines.clamp(10, 10_000);
-        self.observability.hook_cooldown_max_lines =
-            self.observability.hook_cooldown_max_lines.clamp(10, 10_000);
-        self.observability.log_max_bytes = self.observability.log_max_bytes.clamp(4_096, 8_388_608);
     }
 }
 
@@ -783,243 +704,119 @@ where
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
-fn non_auto_string(value: Option<&str>) -> Option<&str> {
-    value.and_then(|value| {
-        let trimmed = value.trim();
-        (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto")).then_some(value)
-    })
+/// Writes the fields a patch carries and leaves everything else in the file as it is.
+pub fn patch_probe_config_toml(text: &str, patch: &ProbeConfigFilePatch) -> Result<String> {
+    let mut document: toml_edit::DocumentMut = text.parse()?;
+    if let JsonValue::Object(sections) = serde_json::to_value(patch)? {
+        for (section, values) in &sections {
+            patch_toml_section(&mut document, section, values)?;
+        }
+    }
+    Ok(document.to_string())
 }
 
-pub fn patch_probe_config_toml(text: &str, patch: &ProbeConfigFilePatch) -> Result<String> {
-    let mut editor = TomlPatchEditor::new(text)?;
-    if let Some(codex) = patch.codex.as_ref() {
-        if let Some(home) = codex.home.as_ref() {
-            match non_auto_string(home.as_deref()) {
-                Some(value) => editor.set_string("codex", "home", Some(value))?,
-                None => editor.remove_key("codex", "home")?,
+fn patch_toml_section(
+    document: &mut toml_edit::DocumentMut,
+    section: &str,
+    values: &JsonValue,
+) -> Result<()> {
+    let JsonValue::Object(values) = values else {
+        return Ok(());
+    };
+    for (key, value) in values {
+        let value = match value {
+            JsonValue::Bool(value) => toml_edit::Value::from(*value),
+            JsonValue::Number(value) => {
+                toml_edit::Value::from(value.as_i64().context("配置数值超出范围")?)
             }
-        }
-        editor.set_string("codex", "workspace", codex.workspace.as_deref())?;
-        editor.set_string("codex", "host_label", codex.host_label.as_deref())?;
+            JsonValue::Array(items) => {
+                toml_edit::Value::Array(items.iter().filter_map(JsonValue::as_str).collect())
+            }
+            JsonValue::String(value) if !clears_toml_key(key, value) => {
+                toml_edit::Value::from(value.trim())
+            }
+            JsonValue::Null | JsonValue::String(_) => {
+                if clears_toml_key(key, "") {
+                    if let Some(table) = toml_section(document, section, false)? {
+                        table.remove(key);
+                    }
+                }
+                continue;
+            }
+            JsonValue::Object(_) => continue,
+        };
+        let table = toml_section(document, section, true)?.expect("created table");
+        set_toml_value(table, key, value);
     }
-    if let Some(probe) = patch.probe.as_ref() {
-        editor.set_bool("probe", "enabled", probe.enabled)?;
-        editor.set_u64("probe", "poll_seconds", probe.poll_seconds)?;
-        editor.set_usize("probe", "recent_limit", probe.recent_limit)?;
-        if let Some(hooks) = probe.hooks.as_ref() {
-            editor.set_bool("probe.hooks", "manage_stop_hook", hooks.manage_stop_hook)?;
-            editor.set_bool(
-                "probe.hooks",
-                "clear_account_scope",
-                hooks.clear_account_scope,
-            )?;
-        }
-        if let Some(error_monitor) = probe.error_monitor.as_ref() {
-            editor.set_bool("probe.error_monitor", "enabled", error_monitor.enabled)?;
-        }
-        if let Some(notifications) = probe.notifications.as_ref() {
-            editor.set_bool(
-                "probe.notifications",
-                "notify_codex",
-                notifications.notify_codex,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_grok",
-                notifications.notify_grok,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_grokbot",
-                notifications.notify_grokbot,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_github_ci",
-                notifications.notify_github_ci,
-            )?;
-            editor.set_string_array(
-                "probe.notifications",
-                "github_ci_repositories",
-                notifications.github_ci_repositories.as_deref(),
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "github_ci_filter_bots",
-                notifications.github_ci_filter_bots,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_grok_completion",
-                notifications.notify_grok_completion,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_grok_failure",
-                notifications.notify_grok_failure,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_grok_reply_needed",
-                notifications.notify_grok_reply_needed,
-            )?;
+    // Scalars first: a table created for a nested section alone is written without its own header.
+    for (key, value) in values {
+        patch_toml_section(document, &format!("{section}.{key}"), value)?;
+    }
+    Ok(())
+}
 
-            editor.set_bool(
-                "probe.notifications",
-                "notify_claude",
-                notifications.notify_claude,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_claude_completion",
-                notifications.notify_claude_completion,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_claude_failure",
-                notifications.notify_claude_failure,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_claude_reply_needed",
-                notifications.notify_claude_reply_needed,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_antigravity",
-                notifications.notify_antigravity,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_antigravity_completion",
-                notifications.notify_antigravity_completion,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_antigravity_failure",
-                notifications.notify_antigravity_failure,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_antigravity_reply_needed",
-                notifications.notify_antigravity_reply_needed,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_antigravity_authorization",
-                notifications.notify_antigravity_authorization,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_dsh",
-                notifications.notify_dsh,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_dsh_completion",
-                notifications.notify_dsh_completion,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_dsh_failure",
-                notifications.notify_dsh_failure,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_dsh_reply_needed",
-                notifications.notify_dsh_reply_needed,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_dsh_authorization",
-                notifications.notify_dsh_authorization,
-            )?;
-            editor.set_bool("probe.notifications", "notify_pi", notifications.notify_pi)?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_pi_completion",
-                notifications.notify_pi_completion,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_pi_failure",
-                notifications.notify_pi_failure,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_pi_reply_needed",
-                notifications.notify_pi_reply_needed,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_pi_authorization",
-                notifications.notify_pi_authorization,
-            )?;
-            editor.set_bool("probe.notifications", "enabled", notifications.enabled)?;
-            editor.set_string(
-                "probe.notifications",
-                "server_url",
-                notifications.server_url.as_deref(),
-            )?;
-            if let Some(value) = notifications.sound.as_ref() {
-                if let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-                    editor.set_string("probe.notifications", "sound", Some(value))?;
-                } else {
-                    editor.remove_key("probe.notifications", "sound")?;
-                }
-            }
-            editor.set_string(
-                "probe.notifications",
-                "group",
-                notifications.group.as_deref(),
-            )?;
-            if let Some(value) = notifications.url.as_ref() {
-                if let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-                    editor.set_string("probe.notifications", "url", Some(value))?;
-                } else {
-                    editor.remove_key("probe.notifications", "url")?;
-                }
-            }
-            editor.set_bool(
-                "probe.notifications",
-                "notify_completion",
-                notifications.notify_completion,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_reply_needed",
-                notifications.notify_reply_needed,
-            )?;
-            editor.set_bool(
-                "probe.notifications",
-                "notify_recoverable",
-                notifications.notify_recoverable,
-            )?;
-        }
-        if let Some(observability) = probe.observability.as_ref() {
-            editor.set_u32(
-                "probe.observability",
-                "event_retention_days",
-                observability.event_retention_days,
-            )?;
-            editor.set_usize(
-                "probe.observability",
-                "hook_event_max_lines",
-                observability.hook_event_max_lines,
-            )?;
-            editor.set_usize(
-                "probe.observability",
-                "hook_cooldown_max_lines",
-                observability.hook_cooldown_max_lines,
-            )?;
-            editor.set_usize(
-                "probe.observability",
-                "log_max_bytes",
-                observability.log_max_bytes,
-            )?;
-        }
+/// These keys are dropped from the file instead of holding an empty value.
+fn clears_toml_key(key: &str, value: &str) -> bool {
+    let value = value.trim();
+    match key {
+        "home" => value.is_empty() || value.eq_ignore_ascii_case("auto"),
+        "sound" | "url" => value.is_empty(),
+        _ => false,
     }
-    Ok(editor.finish())
+}
+
+fn toml_section<'a>(
+    document: &'a mut toml_edit::DocumentMut,
+    section: &str,
+    create: bool,
+) -> Result<Option<&'a mut dyn toml_edit::TableLike>> {
+    let mut item = document.as_item_mut();
+    let mut parts = section.split('.').peekable();
+    while let Some(part) = parts.next() {
+        let table = item.as_table_like_mut().context("配置项不是 TOML 表")?;
+        if !table.contains_key(part) {
+            if !create {
+                return Ok(None);
+            }
+            let mut child = toml_edit::Table::new();
+            child.set_implicit(parts.peek().is_some());
+            table.insert(part, toml_edit::Item::Table(child));
+        }
+        item = table.get_mut(part).expect("existing table entry");
+    }
+    Ok(Some(
+        item.as_table_like_mut().context("配置项不是 TOML 表")?,
+    ))
+}
+
+/// Keeps the original spelling of an unchanged value, and the comments around a changed one.
+fn set_toml_value(table: &mut dyn toml_edit::TableLike, key: &str, mut value: toml_edit::Value) {
+    if let Some(old) = table.get(key).and_then(toml_edit::Item::as_value) {
+        let same = match (old.as_array(), value.as_array()) {
+            (Some(old), Some(new)) => {
+                old.len() == new.len()
+                    && old
+                        .iter()
+                        .zip(new.iter())
+                        .all(|(old, new)| old.as_str().is_some() && old.as_str() == new.as_str())
+            }
+            (None, None) => {
+                (old.as_str(), old.as_bool(), old.as_integer())
+                    == (value.as_str(), value.as_bool(), value.as_integer())
+            }
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        *value.decor_mut() = old.decor().clone();
+    }
+    // Updating the existing Item preserves the original key spelling and decoration.
+    if let Some(item) = table.get_mut(key) {
+        *item = toml_edit::Item::Value(value);
+    } else {
+        table.insert(key, toml_edit::Item::Value(value));
+    }
 }
 
 /// Replace the actual configuration file without exposing a truncated TOML document.
@@ -1064,140 +861,6 @@ fn write_atomic(path: &Path, updated: &[u8], permissions: Option<fs::Permissions
         },
         || Ok(()),
     )
-}
-
-struct TomlPatchEditor {
-    document: toml_edit::DocumentMut,
-}
-
-impl TomlPatchEditor {
-    fn new(text: &str) -> Result<Self> {
-        Ok(Self {
-            document: text.parse()?,
-        })
-    }
-
-    fn finish(self) -> String {
-        self.document.to_string()
-    }
-
-    fn table(
-        &mut self,
-        section: &str,
-        create: bool,
-    ) -> Result<Option<&mut dyn toml_edit::TableLike>> {
-        let mut item = self.document.as_item_mut();
-        let mut parts = section.split('.').peekable();
-        while let Some(part) = parts.next() {
-            let table = item.as_table_like_mut().context("配置项不是 TOML 表")?;
-            if !table.contains_key(part) {
-                if !create {
-                    return Ok(None);
-                }
-                let mut child = toml_edit::Table::new();
-                child.set_implicit(parts.peek().is_some());
-                table.insert(part, toml_edit::Item::Table(child));
-            }
-            item = table.get_mut(part).expect("existing table entry");
-        }
-        Ok(Some(
-            item.as_table_like_mut().context("配置项不是 TOML 表")?,
-        ))
-    }
-
-    fn set_value(
-        &mut self,
-        section: &str,
-        key: &str,
-        value: Option<toml_edit::Value>,
-    ) -> Result<()> {
-        let Some(mut value) = value else {
-            return Ok(());
-        };
-        let table = self.table(section, true)?.expect("created table");
-        if let Some(old) = table.get(key).and_then(toml_edit::Item::as_value) {
-            let same = match (old, &value) {
-                (toml_edit::Value::String(a), toml_edit::Value::String(b)) => {
-                    a.value() == b.value()
-                }
-                (toml_edit::Value::Boolean(a), toml_edit::Value::Boolean(b)) => {
-                    a.value() == b.value()
-                }
-                (toml_edit::Value::Integer(a), toml_edit::Value::Integer(b)) => {
-                    a.value() == b.value()
-                }
-                (toml_edit::Value::Array(a), toml_edit::Value::Array(b)) => {
-                    a.len() == b.len()
-                        && a.iter()
-                            .zip(b.iter())
-                            .all(|(a, b)| a.as_str().is_some() && a.as_str() == b.as_str())
-                }
-                _ => false,
-            };
-            if same {
-                return Ok(());
-            }
-            *value.decor_mut() = old.decor().clone();
-        }
-        // Updating the existing Item preserves the original key spelling and decoration.
-        if let Some(item) = table.get_mut(key) {
-            *item = toml_edit::Item::Value(value);
-        } else {
-            table.insert(key, toml_edit::Item::Value(value));
-        }
-        Ok(())
-    }
-    fn set_string(&mut self, section: &str, key: &str, value: Option<&str>) -> Result<()> {
-        self.set_value(section, key, value.map(toml_edit::Value::from))
-    }
-    fn set_string_array(
-        &mut self,
-        section: &str,
-        key: &str,
-        value: Option<&[String]>,
-    ) -> Result<()> {
-        self.set_value(
-            section,
-            key,
-            value.map(|items| toml_edit::Value::Array(items.iter().map(String::as_str).collect())),
-        )
-    }
-    fn set_bool(&mut self, section: &str, key: &str, value: Option<bool>) -> Result<()> {
-        self.set_value(section, key, value.map(toml_edit::Value::from))
-    }
-    fn set_u32(&mut self, section: &str, key: &str, value: Option<u32>) -> Result<()> {
-        self.set_value(
-            section,
-            key,
-            value.map(|value| toml_edit::Value::from(i64::from(value))),
-        )
-    }
-    fn set_u64(&mut self, section: &str, key: &str, value: Option<u64>) -> Result<()> {
-        self.set_value(
-            section,
-            key,
-            value
-                .map(i64::try_from)
-                .transpose()?
-                .map(toml_edit::Value::from),
-        )
-    }
-    fn set_usize(&mut self, section: &str, key: &str, value: Option<usize>) -> Result<()> {
-        self.set_value(
-            section,
-            key,
-            value
-                .map(i64::try_from)
-                .transpose()?
-                .map(toml_edit::Value::from),
-        )
-    }
-    fn remove_key(&mut self, section: &str, key: &str) -> Result<()> {
-        if let Some(table) = self.table(section, false)? {
-            table.remove(key);
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1324,15 +987,6 @@ mod tests {
     }
 
     #[test]
-    fn default_config_matches_mac_app_probe_runtime_defaults() {
-        let config = Config::current_defaults().unwrap();
-
-        assert_eq!(config.probe.observability.hook_event_max_lines, 500);
-        assert_eq!(config.probe.observability.hook_cooldown_max_lines, 1_000);
-        assert_eq!(config.probe.observability.log_max_bytes, 5 * 1024 * 1024);
-    }
-
-    #[test]
     fn probe_notification_server_url_requires_https_except_loopback_http() {
         let mut config = Config::current_defaults().unwrap();
         config.probe.notifications.server_url = "http://example.com".to_string();
@@ -1444,31 +1098,50 @@ group = "old"
     }
 
     #[test]
-    fn probe_patch_recognizes_commented_and_quoted_table_boundaries() {
-        for input in [
-            "[probe] # target\nenabled = true\n[probe.notifications]\nenabled = true\n",
-            "[\"probe\"] # target\nenabled = true\n[probe.notifications]\nenabled = true\n",
-            "[ probe ]\nenabled = true\n[probe.notifications]\nenabled = true\n",
-            "[probe]\n\"enabled\" = true # keep\n[probe.notifications]\nenabled = true\n",
-            "[custom]\nnote = \"\"\"\n[probe]\nenabled = true\n\"\"\"\n[probe]\nenabled = true\n[probe.notifications]\nenabled = true\n",
-            "[probe]\npoll_seconds = 15\n[probe.notifications] # next table\nenabled = true\n",
-            "[probe] # target\npoll_seconds = 15\n[\"custom#table\"] # next table\nenabled = true\n",
-            "[probe]\npoll_seconds = 15\n['custom#table'] # next table\nenabled = true\n",
-            "[probe] # target\n[\"custom\\\"#table\"] # next table\nenabled = true\n",
-            "[probe]\n[[\"custom#array\"]] # next table\nenabled = true\n",
-        ] {
-            let output = super::patch_probe_config_toml(input, &ProbeConfigFilePatch {
-                probe: Some(ProbeSettingsPatch { enabled: Some(false), ..Default::default() }),
-                ..Default::default()
-            }).unwrap();
-            let actual: toml::Value = toml::from_str(&output).unwrap();
-            let mut expected: toml::Value = toml::from_str(input).unwrap();
-            expected["probe"].as_table_mut().unwrap().insert("enabled".into(), toml::Value::Boolean(false));
-            assert_eq!(actual, expected, "{input}");
-            for line in input.lines().filter(|line| line.trim_start().starts_with('[') && line.contains('#')) {
-                assert!(output.contains(line), "commented headers are preserved");
+    fn a_patch_writes_every_field_into_an_empty_config_and_leaves_the_rest_alone() {
+        fn flip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Bool(value) => *value = !*value,
+                serde_json::Value::Number(value) => {
+                    *value = (value.as_i64().unwrap() + 1).into();
+                }
+                serde_json::Value::Null => *value = "chosen".into(),
+                serde_json::Value::String(value) => value.push('x'),
+                serde_json::Value::Array(items) => items.push("owner/repo".into()),
+                serde_json::Value::Object(fields) => fields.values_mut().for_each(flip),
             }
         }
+        let mut expected = serde_json::to_value(super::ProbeConfig::default()).unwrap();
+        flip(&mut expected);
+        for unused in [
+            "hook_event_max_lines",
+            "hook_cooldown_max_lines",
+            "log_max_bytes",
+        ] {
+            expected["observability"][unused] =
+                serde_json::to_value(super::ProbeObservabilityConfig::default()).unwrap()[unused]
+                    .clone();
+        }
+        let patch = ProbeConfigFilePatch {
+            probe: Some(serde_json::from_value(expected.clone()).unwrap()),
+            ..Default::default()
+        };
+        let text = super::patch_probe_config_toml("", &patch).unwrap();
+        let written: super::ProbeConfig = toml::from_str::<toml::Value>(&text).unwrap()["probe"]
+            .clone()
+            .try_into()
+            .unwrap();
+        assert_eq!(serde_json::to_value(written).unwrap(), expected);
+        assert_eq!(super::patch_probe_config_toml(&text, &patch).unwrap(), text);
+        let empty = ProbeConfigFilePatch {
+            codex: Some(Default::default()),
+            probe: Some(ProbeSettingsPatch {
+                notifications: Some(Default::default()),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(super::patch_probe_config_toml(&text, &empty).unwrap(), text);
+        assert_eq!(super::patch_probe_config_toml("", &empty).unwrap(), "");
     }
 
     #[test]

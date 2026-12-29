@@ -181,7 +181,9 @@ fn saved_ssh_preferences_and_write_guard_blocks_machine_change() {
     connection.state.lock().unwrap().writes += 1;
     let guard = WriteGuard(connection.state.clone());
     assert!(connection.begin_change(0).is_err());
+    assert_eq!(connection.finished_writes(), 0);
     drop(guard);
+    assert_eq!(connection.finished_writes(), 1);
     let mut prefs = Preferences::default();
     prefs.machines.push(RemoteMachineSummary {
         id: "fixture".into(),
