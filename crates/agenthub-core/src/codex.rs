@@ -44,9 +44,9 @@ pub(crate) use rollout_events::{
 };
 pub use rollout_events::{
     is_macos_network_volume_path, rollout_completion_last_agent_message,
-    rollout_completion_last_agent_message_selection, rollout_hook_stop_message_selection,
-    rollout_pending_feedback, rollout_request_user_input_state, thread_detail_page_from_summary,
-    AssistantFeedback, CorruptRollout, RolloutMessageSelection, RolloutRequestUserInputState,
+    rollout_hook_stop_message_selection, rollout_pending_feedback,
+    rollout_request_user_input_state, thread_detail_page_from_summary, AssistantFeedback,
+    CorruptRollout, RolloutMessageSelection, RolloutRequestUserInputState,
 };
 #[cfg(test)]
 use rollout_events::{

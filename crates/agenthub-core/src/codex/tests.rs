@@ -1478,8 +1478,7 @@ fn rollout_completion_does_not_fallback_to_old_turn_when_current_turn_has_no_bod
     )
     .unwrap();
 
-    let message =
-        super::rollout_completion_last_agent_message_selection(&path, Some("turn-live")).unwrap();
+    let message = super::rollout_hook_stop_message_selection(&path, Some("turn-live")).unwrap();
 
     assert!(
         message.is_none(),
@@ -1513,10 +1512,9 @@ fn rollout_completion_associates_unscoped_final_answer_with_current_turn_context
     )
     .unwrap();
 
-    let selection =
-        super::rollout_completion_last_agent_message_selection(&path, Some("turn-live"))
-            .unwrap()
-            .unwrap();
+    let selection = super::rollout_hook_stop_message_selection(&path, Some("turn-live"))
+        .unwrap()
+        .unwrap();
 
     assert_eq!(selection.source, "task_complete.last_agent_message");
     assert_eq!(selection.message, final_answer);
@@ -3907,10 +3905,10 @@ fn compressed_rollout_supports_questions_completion_feedback_and_header_fallback
     );
 
     // 3. Completion selection on .jsonl.zst
-    let sel = super::rollout_completion_last_agent_message_selection(&zst_path, Some("turn-q"))
+    let sel = super::rollout_hook_stop_message_selection(&zst_path, Some("turn-q"))
         .unwrap()
         .unwrap();
-    assert_eq!(sel.strategy, "unresolved_async_question");
+    assert_eq!(sel.source, "request_user_input");
 
     // 4. Plain-feedback turn on .jsonl.zst (no interactive tools in turn-fb)
     let fb_lines = [

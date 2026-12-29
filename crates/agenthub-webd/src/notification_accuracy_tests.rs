@@ -119,19 +119,6 @@ fn hook_stop_accuracy_keeps_control_payload_suppression_without_transcript() {
 }
 
 #[test]
-fn notify_completion_accuracy_requires_verified_final_body() {
-    let fixture = Fixture::new(&[]);
-    let input =
-        notify_completion_context(&fixture.config, Some(&fixture.payload("main")), None, None)
-            .unwrap();
-    let event = build_probe_event(&fixture.config, input);
-    assert_eq!(
-        event.suppression_reason.as_deref(),
-        Some("unconfirmed_final_body")
-    );
-}
-
-#[test]
 fn notification_accuracy_unreadable_identity_never_allows_notifications_or_recovery() {
     let fixture = Fixture::new(&[]);
     fs::write(
@@ -171,7 +158,7 @@ async fn hook_stop_accuracy_fixture_turns_deliver_only_exact_terminal_answers() 
         let input = hook_stop_event_input(&fixture.config, Some(&payload), None, None, "hook-stop")
             .unwrap();
         let event = build_probe_event(&fixture.config, input);
-        assert_eq!(event.payload["body_selected_turn_id"], turn);
+        assert_eq!(event.payload["turn_id"], turn);
         let (outcome, bark) =
             record_probe_event_with_bark(&|| Ok(fixture.config.clone()), &db, event)
                 .await
@@ -226,7 +213,7 @@ async fn hook_stop_accuracy_fixture_final_body_reaches_bark_with_current_title()
     let payload: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(payload["body"], final_body);
     assert_eq!(payload["title"], "Codex｜完成｜Current native title");
-    assert_eq!(event.payload["body_selected_turn_id"], "root-turn");
+    assert_eq!(event.payload["turn_id"], "root-turn");
     let (_, duplicate) = record_probe_event_with_bark(&|| Ok(fixture.config.clone()), &db, event)
         .await
         .unwrap();

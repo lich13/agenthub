@@ -6,12 +6,13 @@ pub use activity::*;
 use message_builder::{compact_chat_history, MessageBlockBuilder, PendingToolCall};
 pub use pagination::*;
 
+use crate::file_stamp::FileStamp;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Seek, SeekFrom},
     path::Path,
     sync::Arc,
 };

@@ -86,12 +86,6 @@ pub(super) enum ProbeCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    NotifyCompletion {
-        #[arg(long)]
-        thread_id: Option<String>,
-        #[arg(long)]
-        turn_id: Option<String>,
-    },
     BarkTest,
     #[command(hide = true)]
     MonitorErrors,

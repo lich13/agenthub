@@ -58,7 +58,6 @@ fn rollout_accuracy_screenshot_1147_selects_final_despite_internal_turn_metadata
         .unwrap();
     assert_eq!(selection.message, final_answer);
     assert_eq!(selection.selected_turn_id.as_deref(), Some("root-turn"));
-    assert_eq!(selection.selected_line, Some(4));
 }
 
 #[test]

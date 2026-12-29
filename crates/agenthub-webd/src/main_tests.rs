@@ -992,9 +992,9 @@ fn hook_request_user_input_memory_context_with_transcript_or_invalid_field_fails
     );
 
     for transcript_path in [json!("/tmp/user-rollout.jsonl"), json!(42)] {
-        let event_input = hook_request_user_input_event_input(
+        let question = hook_question(
             &config,
-            json!({
+            &json!({
                 "cwd": memory_root,
                 "hook_event_name": "PreToolUse",
                 "session_id": "thread-user-question",
@@ -1012,78 +1012,8 @@ fn hook_request_user_input_memory_context_with_transcript_or_invalid_field_fails
             }),
         )
         .unwrap();
-        let event = build_probe_event(&config, event_input);
-        assert_ne!(
-            event.suppression_reason.as_deref(),
-            Some("internal_memory_consolidation")
-        );
-        assert!(event.bark_body.contains("Choose a mode?"));
+        assert!(question.is_some());
     }
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn hook_request_user_input_suppresses_memory_context_without_db_dedupe_or_bark() {
-    let dir = temp_test_dir("agenthub-memory-pre-tool-use-suppression");
-    let codex_home = dir.join(".codex");
-    let memory_root = codex_home.join("memories");
-    fs::create_dir_all(codex_home.join("sessions")).unwrap();
-    fs::create_dir_all(&memory_root).unwrap();
-    let db = PanelDb::open_with_secret_box(
-        dir.join("panel.sqlite"),
-        agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-    )
-    .unwrap();
-    db.set_secret_setting_bytes("probe_bark_device_key", b"super-secret-device")
-        .unwrap();
-    let mut config = test_config(codex_home);
-    config.probe.notifications.enabled = true;
-    config.probe.notifications.notify_reply_needed = true;
-    config.probe.notifications.server_url = "http://127.0.0.1:9".to_string();
-    let event_input = hook_request_user_input_event_input(
-        &config,
-        json!({
-            "cwd": memory_root,
-            "hook_event_name": "PreToolUse",
-            "session_id": "thread-memory-question",
-            "turn_id": "turn-memory-question",
-            "tool_name": "request_user_input",
-            "tool_use_id": "call-memory-question",
-            "tool_input": {
-                "questions": [{
-                    "id": "memory",
-                    "question": "Internal memory question?",
-                    "options": [{"label": "Continue"}]
-                }]
-            },
-            "transcript_path": null
-        }),
-    )
-    .unwrap();
-    let event = build_probe_event(&config, event_input);
-
-    assert_eq!(
-        event.suppression_reason.as_deref(),
-        Some("internal_memory_consolidation")
-    );
-    let (outcome, bark) = record_probe_event_with_bark(&|| Ok(config.clone()), &db, event)
-        .await
-        .unwrap();
-    assert!(!outcome.recorded);
-    assert!(!outcome.duplicate);
-    assert_eq!(
-        bark.reason.as_deref(),
-        Some("internal_memory_consolidation")
-    );
-    assert_eq!(bark.request_count, 0);
-    assert!(db.list_probe_events(10).unwrap().is_empty());
-    let conn = Connection::open(db.path()).unwrap();
-    assert_eq!(
-        conn.query_row("SELECT COUNT(*) FROM probe_dedupe", [], |row| row
-            .get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1427,7 +1357,7 @@ async fn passive_reply_needed_scan_uses_sent_marker_while_hook_window_stays_shor
 }
 
 #[tokio::test]
-async fn notify_completion_uses_completion_bark_switch() {
+async fn hook_stop_uses_completion_bark_switch() {
     let (mut config, _identity) =
         notification_accuracy_tests::test_notification_config(&["thread-a"]);
     config.probe.notifications.enabled = true;
@@ -1439,7 +1369,14 @@ async fn notify_completion_uses_completion_bark_switch() {
     .unwrap();
     let event = build_probe_event(
         &config,
-        ProbeEventInput::notify_completion(Some("thread-a"), Some("turn-a")),
+        ProbeEventInput::hook_stop_with_context(
+            Some("thread-a"),
+            Some("turn-a"),
+            None,
+            None,
+            Some("完成正文"),
+            "hook-stop",
+        ),
     );
 
     let (_outcome, bark) = record_probe_event_with_bark(&|| Ok(config.clone()), &db, event)
@@ -1454,123 +1391,10 @@ async fn notify_completion_uses_completion_bark_switch() {
 }
 
 #[tokio::test]
-async fn notify_completion_uses_complete_last_agent_message_from_rollout_without_storing_body() {
-    let (mut config, _identity) =
-        notification_accuracy_tests::test_notification_config(&["thread-complete"]);
-    config.probe.notifications.enabled = false;
-    let db = PanelDb::open_with_secret_box(
-        ":memory:",
-        agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-    )
-    .unwrap();
-    let dir = temp_test_dir("agenthub-notify-completion-rollout");
-    fs::create_dir_all(&dir).unwrap();
-    let transcript = dir.join("rollout.jsonl");
-    let final_message = format!(
-        "最终反馈第一行\n{}\nAuthorization: Bearer secret-token\n末尾唯一完整反馈",
-        "完整正文".repeat(900)
-    );
-    fs::write(
-        &transcript,
-        [
-            json!({"type":"response_item","turn_id":"turn-complete","payload":{"type":"message","role":"assistant","content":[{"text":"short assistant fallback"}]}}).to_string(),
-            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-complete","last_agent_message":final_message}}).to_string(),
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-
-    let context = notify_completion_context(
-        &config,
-        Some(&json!({
-            "thread_id": "thread-complete",
-            "turn_id": "turn-complete",
-            "transcript_path": transcript,
-        })),
-        None,
-        None,
-    )
-    .unwrap();
-    let event = build_probe_event(&config, context);
-    let (_outcome, _bark) =
-        record_probe_event_with_bark(&|| Ok(config.clone()), &db, event.clone())
-            .await
-            .unwrap();
-
-    assert_eq!(event.kind, "completion");
-    assert!(event.bark_body.contains("最终反馈第一行"));
-    assert!(event.bark_body.contains("完整正文完整正文"));
-    assert!(event.bark_body.contains("末尾唯一完整反馈"));
-    assert!(!event.bark_body.contains("secret-token"));
-    assert!(!event.bark_body.contains("[truncated]"));
-    assert!(!event.bark_body.contains("最后反馈："));
-    assert!(event.payload["bark"].get("body").is_none());
-    assert_eq!(
-        event.payload["body_source"],
-        "task_complete.last_agent_message"
-    );
-    let stored = db.list_probe_events(10).unwrap();
-    let stored_json = serde_json::to_string(&stored[0]).unwrap();
-    assert!(!stored_json.contains("末尾唯一完整反馈"));
-    assert!(!stored_json.contains("secret-token"));
-    assert_eq!(
-        stored[0].payload["body_summary"],
-        event.payload["body_summary"]
-    );
-    assert_eq!(
-        stored[0].payload["body_sha256"],
-        event.payload["body_sha256"]
-    );
-    assert!(stored[0].payload["bark"].get("body").is_none());
-
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn notify_completion_prefers_transcript_final_message_over_stale_stdin_message() {
-    let (config, _identity) =
-        notification_accuracy_tests::test_notification_config(&["thread-complete"]);
-    let dir = temp_test_dir("agenthub-notify-completion-stale-stdin");
-    fs::create_dir_all(&dir).unwrap();
-    let transcript = dir.join("rollout.jsonl");
-    fs::write(
-        &transcript,
-        [
-            json!({"type":"response_item","turn_id":"turn-complete","payload":{"type":"message","role":"assistant","content":[{"text":"上一条 assistant fallback"}]}}).to_string(),
-            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-complete","last_agent_message":"最后一条 final message"}}).to_string(),
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-
-    let context = notify_completion_context(
-        &config,
-        Some(&json!({
-            "thread_id": "thread-complete",
-            "turn_id": "turn-complete",
-            "transcript_path": transcript,
-            "last_assistant_message": "上一条旧消息"
-        })),
-        None,
-        None,
-    )
-    .unwrap();
-    let event = build_probe_event(&config, context);
-
-    assert!(event.bark_body.contains("最后一条 final message"));
-    assert!(!event.bark_body.contains("上一条旧消息"));
-    assert_eq!(
-        event.payload["body_source"],
-        "task_complete.last_agent_message"
-    );
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn notify_completion_waits_for_later_final_message_and_records_selection_diagnostics() {
+async fn hook_stop_waits_for_a_later_final_message() {
     let (config, _identity) =
         notification_accuracy_tests::test_notification_config(&["thread-live"]);
-    let dir = temp_test_dir("agenthub-notify-completion-waits-final");
+    let dir = temp_test_dir("agenthub-hook-stop-waits-final");
     fs::create_dir_all(&dir).unwrap();
     let transcript = dir.join("rollout.jsonl");
     fs::write(
@@ -1605,7 +1429,7 @@ async fn notify_completion_waits_for_later_final_message_and_records_selection_d
         .unwrap();
     });
 
-    let context = notify_completion_context(
+    let input = hook_stop_event_input(
         &config,
         Some(&json!({
             "thread_id": "thread-live",
@@ -1615,10 +1439,11 @@ async fn notify_completion_waits_for_later_final_message_and_records_selection_d
         })),
         None,
         None,
+        "hook-stop",
     )
     .unwrap();
     writer.join().unwrap();
-    let event = build_probe_event(&config, context);
+    let event = build_probe_event(&config, input);
 
     assert!(event.bark_body.contains("最终完成正文唯一标记"));
     assert!(!event.bark_body.contains("过早 stdin 正文"));
@@ -1627,71 +1452,7 @@ async fn notify_completion_waits_for_later_final_message_and_records_selection_d
         event.payload["body_source"],
         "task_complete.last_agent_message"
     );
-    assert_eq!(event.payload["body_selected_turn_id"], "turn-live");
-    assert!(event.payload["body_selected_line"].as_u64().unwrap() >= 4);
-    assert_eq!(event.payload["transcript_stabilized"], true);
-    assert!(
-        event.payload["transcript_size_after"].as_u64().unwrap()
-            > event.payload["transcript_size_before"].as_u64().unwrap()
-    );
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn notify_completion_uses_full_raw_assistant_message_when_task_complete_body_is_missing() {
-    let (mut config, _identity) =
-        notification_accuracy_tests::test_notification_config(&["thread-complete"]);
-    config.probe.notifications.enabled = false;
-    let db = PanelDb::open_with_secret_box(
-        ":memory:",
-        agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-    )
-    .unwrap();
-    let dir = temp_test_dir("agenthub-notify-completion-raw-assistant");
-    fs::create_dir_all(&dir).unwrap();
-    let transcript = dir.join("rollout.jsonl");
-    let final_message = format!(
-        "助手完整回复开头\n{}\n助手完整回复末尾唯一标记",
-        "没有完成字段也不能截断".repeat(900)
-    );
-    fs::write(
-        &transcript,
-        [
-            json!({"type":"response_item","turn_id":"turn-complete","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"text":final_message}]}}).to_string(),
-            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-complete","last_agent_message":null}}).to_string(),
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-
-    let context = notify_completion_context(
-        &config,
-        Some(&json!({
-            "thread_id": "thread-complete",
-            "turn_id": "turn-complete",
-            "transcript_path": transcript,
-        })),
-        None,
-        None,
-    )
-    .unwrap();
-    let event = build_probe_event(&config, context);
-    let (_outcome, _bark) =
-        record_probe_event_with_bark(&|| Ok(config.clone()), &db, event.clone())
-            .await
-            .unwrap();
-
-    assert_eq!(event.kind, "completion");
-    assert_eq!(event.payload["body_source"], "last_assistant_message");
-    assert!(event.bark_body.contains("助手完整回复开头"));
-    assert!(event.bark_body.contains("助手完整回复末尾唯一标记"));
-    assert!(!event.bark_body.contains("[truncated]"));
-    assert!(event.payload["body_length"].as_u64().unwrap() > 4000);
-    let stored = db.list_probe_events(10).unwrap();
-    assert!(!serde_json::to_string(&stored[0])
-        .unwrap()
-        .contains("助手完整回复末尾唯一标记"));
-
+    assert_eq!(event.payload["turn_id"], "turn-live");
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1732,85 +1493,6 @@ async fn hook_stop_uses_cli_turn_id_when_payload_turn_id_is_missing() {
     assert!(!event.bark_body.contains("上一轮完成正文"));
     assert!(!event.bark_body.contains("payload 早期正文"));
     assert_eq!(event.payload["turn_id"], "turn-cli");
-    assert_eq!(event.payload["body_selected_turn_id"], "turn-cli");
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn notify_completion_context_keeps_unresolved_plan_as_reply_needed() {
-    let (config, _identity) =
-        notification_accuracy_tests::test_notification_config(&["thread-plan"]);
-    let dir = temp_test_dir("agenthub-notify-completion-plan-pending");
-    fs::create_dir_all(&dir).unwrap();
-    let transcript = dir.join("rollout.jsonl");
-    fs::write(
-        &transcript,
-        [
-            json!({"type":"response_item","turn_id":"turn-plan","payload":{"type":"message","role":"assistant","content":[{"text":"<proposed_plan>\n# 待确认计划\n- 检查\n</proposed_plan>"}]}}).to_string(),
-            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-plan","last_agent_message":"计划等待确认。"}}).to_string(),
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-
-    let context = notify_completion_context(
-        &config,
-        Some(&json!({
-            "thread_id": "thread-plan",
-            "turn_id": "turn-plan",
-            "transcript_path": transcript,
-        })),
-        None,
-        None,
-    )
-    .unwrap();
-    let event = build_probe_event(&config, context);
-
-    assert_eq!(event.kind, "reply-needed");
-    assert_eq!(event.event_type, "reply_needed");
-    assert_eq!(event.payload["body_source"], "proposed_plan");
-    assert_eq!(event.bark_body, "# 待确认计划\n- 检查");
-
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn notify_completion_context_keeps_unresolved_question_as_reply_needed() {
-    let (config, _identity) =
-        notification_accuracy_tests::test_notification_config(&["thread-choice"]);
-    let dir = temp_test_dir("agenthub-notify-completion-question-pending");
-    fs::create_dir_all(&dir).unwrap();
-    let transcript = dir.join("rollout.jsonl");
-    fs::write(
-        &transcript,
-        [
-            json!({"type":"RequestUserInput","turn_id":"turn-choice","item_id":"choice-1","questions":[{"id":"choice","question":"继续吗？","options":[{"label":"继续"},{"label":"停止"}]}]}).to_string(),
-            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-choice","last_agent_message":"问题等待选择。"}}).to_string(),
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-
-    let context = notify_completion_context(
-        &config,
-        Some(&json!({
-            "thread_id": "thread-choice",
-            "turn_id": "turn-choice",
-            "transcript_path": transcript,
-        })),
-        None,
-        None,
-    )
-    .unwrap();
-    let event = build_probe_event(&config, context);
-
-    assert_eq!(event.kind, "reply-needed");
-    assert_eq!(event.event_type, "reply_needed");
-    assert_eq!(event.payload["body_source"], "request_user_input");
-    assert!(event.bark_body.contains("问题 1：继续吗？"));
-    assert!(event.bark_body.contains("选项 1：继续"));
-    assert!(event.bark_body.contains("选项 2：停止"));
-
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2406,14 +2088,15 @@ async fn bark_delivery_sends_one_bounded_summary_without_ids_or_chunks() {
     let full_body = format!("开头\n{}\n末尾唯一完整反馈", "完整正文".repeat(900));
     let event = build_probe_event(
         &config,
-        ProbeEventInput::notify_completion_with_context(
+        ProbeEventInput::hook_stop_with_context(
             Some("thread-long"),
             Some("turn-long"),
             Some("thread-long"),
             None,
             Some(&full_body),
-            Some("task_complete.last_agent_message"),
+            "hook-stop",
         )
+        .with_body_source(Some("task_complete.last_agent_message"))
         .with_thread_title(Some("真实长正文线程")),
     );
     assert_eq!(event.bark_title, "线程正常完成：真实长正文线程");
@@ -2472,14 +2155,15 @@ async fn record_probe_event_stores_body_metadata_but_not_full_bark_body_or_token
     );
     let event = build_probe_event(
         &config,
-        ProbeEventInput::notify_completion_with_context(
+        ProbeEventInput::hook_stop_with_context(
             Some("thread-safe-store"),
             Some("turn-safe-store"),
             Some("thread-safe-store"),
             None,
             Some(&full_body),
-            Some("task_complete.last_agent_message"),
+            "completion",
         )
+        .with_body_source(Some("task_complete.last_agent_message"))
         .with_thread_title(Some("安全存储线程")),
     );
 

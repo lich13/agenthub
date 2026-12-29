@@ -28,9 +28,8 @@ mod tests;
 
 use agenthub_core::{
     codex::{
-        resolve_codex_paths, rollout_completion_last_agent_message_selection,
-        rollout_hook_stop_message_selection, rollout_request_user_input_state, PendingElicitation,
-        RolloutMessageSelection, RolloutRequestUserInputState,
+        resolve_codex_paths, rollout_hook_stop_message_selection, rollout_request_user_input_state,
+        PendingElicitation, RolloutMessageSelection, RolloutRequestUserInputState,
     },
     config::Config,
     db::{NewProbeErrorIncident, NewProbeEvent, PanelDb, ProbeErrorIncident},
@@ -47,7 +46,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use state::AppState;
 use std::{
-    collections::BTreeMap,
     env, fs,
     io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
@@ -379,24 +377,6 @@ async fn run_probe_command(
                 serde_json::to_string_pretty(
                     &remove_probe_hooks(config, Some(config_path), dry_run).await?
                 )?
-            );
-        }
-        ProbeCommand::NotifyCompletion { thread_id, turn_id } => {
-            let stdin_payload = read_optional_stdin_json()?;
-            let input = notify_completion_context(
-                config,
-                stdin_payload.as_ref(),
-                thread_id.as_deref(),
-                turn_id.as_deref(),
-            )?;
-            let event = build_probe_event(config, input);
-            let (outcome, bark) = record_probe_event_with_bark(&load_config, &db, event).await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "probe_event": outcome,
-                    "bark": bark,
-                }))?
             );
         }
         ProbeCommand::BarkTest => {
@@ -1215,20 +1195,14 @@ fn mark_unfinished_turn(config: &Config, event: &mut agenthub_core::probe::Probe
     let Some(thread_id) = event.thread_id.as_deref() else {
         return;
     };
-    let turn_id = event.turn_id.clone().or_else(|| {
-        event.payload["body_selected_turn_id"]
-            .as_str()
-            .map(str::to_owned)
-    });
     let paths = resolve_codex_paths(&config.codex.home).codex_paths();
     let Ok(Some(ended_ms)) =
-        agenthub_core::codex::unfinished_turn_ended_ms(&paths, thread_id, turn_id.as_deref())
+        agenthub_core::codex::unfinished_turn_ended_ms(&paths, thread_id, event.turn_id.as_deref())
     else {
         return;
     };
     event.payload[notification_delivery::CODEX_BACKGROUND_FIELD] = json!(true);
     event.payload["notification_source_ms"] = json!(ended_ms);
-    event.turn_id = turn_id;
 }
 
 fn passive_unresolved_action_sent(db: &PanelDb, key: Option<&str>) -> Result<bool> {
@@ -1614,22 +1588,7 @@ async fn deliver_probe_error_incidents(
             .ok()
             .flatten()
             .unwrap_or_else(|| "未命名线程".to_string());
-        let mut diagnostics = BTreeMap::new();
-        diagnostics.insert(
-            "error_classification".to_string(),
-            json!(incident.classification),
-        );
-        diagnostics.insert("error_sha256".to_string(), json!(incident.error_sha256));
-        diagnostics.insert("source_log_ts".to_string(), json!(incident.source_ts));
-        diagnostics.insert(
-            "source_log_ts_nanos".to_string(),
-            json!(incident.source_ts_nanos),
-        );
-        diagnostics.insert(
-            "source_log_row_id".to_string(),
-            json!(incident.source_row_id),
-        );
-        let event = build_probe_event(
+        let mut event = build_probe_event(
             config,
             ProbeEventInput::hook_stop_with_context(
                 Some(&incident.thread_id),
@@ -1641,9 +1600,9 @@ async fn deliver_probe_error_incidents(
             )
             .with_thread_title(Some(&title))
             .with_body_source(Some("turn_error"))
-            .with_body_selection_diagnostics(diagnostics)
             .with_error_monitor_source(),
         );
+        event.payload["source_log_ts"] = json!(incident.source_ts);
         let (outcome, bark) =
             record_probe_event_with_bark_timeout(load_config, db, event, Duration::from_secs(3))
                 .await?;

@@ -287,10 +287,12 @@ async fn failed_delivery_is_persisted_without_claiming_success_or_retrying_on_re
 #[test]
 fn hook_accepts_async_title_string_options_and_free_text_questions() {
     let payload = json!({"hook_event_name":"PreToolUse","session_id":"main","turn_id":"turn-a","tool_name":"request_user_input_async","tool_use_id":"call-a","tool_input":{"questions":[{"title":"请确认。","options":["通过","失败"]},{"title":"请补充信息。"}]}});
-    assert!(crate::validate_hook_request_user_input_payload(&payload).is_ok());
+    let (config, _identity) =
+        crate::notification_accuracy_tests::test_notification_config(&["main"]);
+    assert!(crate::hook_question(&config, &payload).unwrap().is_some());
     let mut invalid = payload;
     invalid["tool_input"]["questions"][1]["title"] = json!("");
-    assert!(crate::validate_hook_request_user_input_payload(&invalid).is_err());
+    assert!(crate::hook_question(&config, &invalid).is_err());
 }
 
 #[tokio::test]

@@ -41,17 +41,13 @@ struct PendingHookStopAction {
     message: String,
     source: &'static str,
     turn_id: Option<String>,
-    line: usize,
 }
 
 #[derive(Debug, Clone)]
 pub struct RolloutMessageSelection {
     pub message: String,
     pub source: String,
-    pub strategy: String,
     pub selected_turn_id: Option<String>,
-    pub selected_line: Option<usize>,
-    pub candidate_count: usize,
 }
 
 /// Unified-exec commands the thread still runs, across turns. World state only records
@@ -540,14 +536,8 @@ fn with_scan<R>(
     )
 }
 
+/// The turn's pending question or plan, else its final reply.
 pub fn rollout_hook_stop_message_selection(
-    path: &Path,
-    turn_id: Option<&str>,
-) -> Result<Option<RolloutMessageSelection>> {
-    select_rollout_message(path, turn_id)
-}
-
-fn select_rollout_message(
     path: &Path,
     turn_id: Option<&str>,
 ) -> Result<Option<RolloutMessageSelection>> {
@@ -565,7 +555,6 @@ fn select_rollout_message_inner(
     let mut latest_assistant = None;
     let mut latest_unresolved_action: Option<PendingHookStopAction> = None;
     let mut latest_task_complete = None;
-    let mut candidate_count = 0usize;
     let mut current_turn_id: Option<String> = None;
     let mut async_questions = super::super::user_input::AsyncQuestionTracker::default();
     let mut line = String::new();
@@ -591,7 +580,6 @@ fn select_rollout_message_inner(
         if !matches_turn_scope {
             continue;
         }
-        let mut event_added_candidate = false;
         if let Some(plan) = plan_text_from_event(&value) {
             let (action_turn_id, action_item_id) = plan_marker_for_event(&None, &value)
                 .unwrap_or_else(|| (event_turn_id(&value), event_item_id(&value)));
@@ -603,9 +591,7 @@ fn select_rollout_message_inner(
                 message: plan,
                 source: "proposed_plan",
                 turn_id: action_turn_id.or_else(|| effective_turn_id.clone()),
-                line: line_number,
             });
-            event_added_candidate = true;
         }
         if let Some(elicitation) = parse_pending_elicitation(&value).filter(|_| {
             !super::super::user_input::question_tool(&value)
@@ -622,9 +608,7 @@ fn select_rollout_message_inner(
                 message: request_user_input_hook_message(&value),
                 source: "request_user_input",
                 turn_id: elicitation_turn_id.or_else(|| effective_turn_id.clone()),
-                line: line_number,
             });
-            event_added_candidate = true;
         }
         if let Some(message) = parse_raw_message_event(&value) {
             if message.role == "assistant" && !message.text.trim().is_empty() {
@@ -643,7 +627,6 @@ fn select_rollout_message_inner(
                         message: extract_proposed_plan_text(&message.text).unwrap_or(message.text),
                         source: "proposed_plan",
                         turn_id: effective_turn_id.clone(),
-                        line: line_number,
                     };
                     if should_replace_pending_hook_stop_action(
                         latest_unresolved_action.as_ref(),
@@ -651,17 +634,12 @@ fn select_rollout_message_inner(
                     ) {
                         latest_unresolved_action = Some(pending_plan);
                     }
-                    event_added_candidate = true;
                 } else if is_final_assistant_message(&value) {
                     latest_assistant = Some(RolloutMessageSelection {
                         message: message.text,
                         source: source.to_string(),
-                        strategy: source.to_string(),
                         selected_turn_id: effective_turn_id.clone(),
-                        selected_line: Some(line_number),
-                        candidate_count: 0,
                     });
-                    event_added_candidate = true;
                 }
             }
         }
@@ -672,9 +650,6 @@ fn select_rollout_message_inner(
             latest_unresolved_action = None;
         }
         if rollout_event_type(&value) != "task_complete" {
-            if event_added_candidate {
-                candidate_count += 1;
-            }
             continue;
         }
         let payload = value.get("payload").unwrap_or(&value);
@@ -683,21 +658,13 @@ fn select_rollout_message_inner(
             .or_else(|| payload.get("last_agent_message"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|message| !message.is_empty())
-            .map(str::to_string);
-        if last_agent_message.is_some() {
-            latest_task_complete = last_agent_message.map(|message| RolloutMessageSelection {
-                message,
+            .filter(|message| !message.is_empty());
+        if let Some(message) = last_agent_message {
+            latest_task_complete = Some(RolloutMessageSelection {
+                message: message.to_string(),
                 source: "task_complete.last_agent_message".to_string(),
-                strategy: "task_complete.last_agent_message".to_string(),
-                selected_turn_id: effective_turn_id.clone(),
-                selected_line: Some(line_number),
-                candidate_count: 0,
+                selected_turn_id: effective_turn_id,
             });
-            event_added_candidate = true;
-        }
-        if event_added_candidate {
-            candidate_count += 1;
         }
     }
     if let Some(call) = async_questions
@@ -707,27 +674,17 @@ fn select_rollout_message_inner(
         return Ok(call.pending().map(|pending| RolloutMessageSelection {
             message: crate::services::probe::format_probe_pending_elicitation(&pending),
             source: "request_user_input".to_string(),
-            strategy: "unresolved_async_question".to_string(),
             selected_turn_id: Some(call.turn_id.clone()),
-            selected_line: Some(call.line),
-            candidate_count: candidate_count + 1,
         }));
     }
-    let selection = latest_unresolved_action
+    Ok(latest_unresolved_action
         .map(|pending| RolloutMessageSelection {
             message: pending.message,
             source: pending.source.to_string(),
-            strategy: pending.source.to_string(),
             selected_turn_id: pending.turn_id,
-            selected_line: Some(pending.line),
-            candidate_count: 0,
         })
         .or(latest_task_complete)
-        .or(latest_assistant);
-    Ok(selection.map(|mut selection| {
-        selection.candidate_count = candidate_count;
-        selection
-    }))
+        .or(latest_assistant))
 }
 
 fn should_replace_pending_hook_stop_action(
@@ -758,17 +715,7 @@ pub fn rollout_completion_last_agent_message(
     path: &Path,
     turn_id: Option<&str>,
 ) -> Result<Option<String>> {
-    Ok(
-        rollout_completion_last_agent_message_selection(path, turn_id)?
-            .map(|selection| selection.message),
-    )
-}
-
-pub fn rollout_completion_last_agent_message_selection(
-    path: &Path,
-    turn_id: Option<&str>,
-) -> Result<Option<RolloutMessageSelection>> {
-    select_rollout_message(path, turn_id)
+    Ok(rollout_hook_stop_message_selection(path, turn_id)?.map(|selection| selection.message))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -892,106 +839,46 @@ impl PendingFeedbackScanState {
     }
 }
 
-/// Only a complete, latest terminal turn can wait for ordinary-language feedback.
-/// Bounded tail reads also make polling large sessions inexpensive.
-pub fn rollout_pending_feedback(path: &Path) -> Result<Option<AssistantFeedback>> {
+/// Reading only the last `max_bytes` keeps polling a large session cheap. A compressed
+/// rollout cannot seek and is read whole.
+fn open_tail(path: &Path, max_bytes: u64) -> Result<Box<dyn BufRead>> {
     if crate::codex::rollout_file::is_compressed(path) {
-        let metadata = fs::metadata(path)?;
-        let mut reader = std::io::BufReader::new(crate::codex::rollout_file::open_reader(path)?);
-        let mut state = PendingFeedbackScanState::default();
-        let mut buf = Vec::new();
-        let mut saw_any = false;
-        loop {
-            buf.clear();
-            let read = std::io::BufRead::read_until(&mut reader, b'\n', &mut buf)?;
-            if read == 0 {
-                break;
-            }
-            saw_any = true;
-            let Some(line) = buf.strip_suffix(b"\n") else {
-                return Ok(None);
-            };
-            if !state.feed_line(line) {
-                return Ok(None);
-            }
-        }
-        if !saw_any {
-            return Ok(None);
-        }
-        let after = fs::metadata(path)?;
-        if metadata.len() != after.len() || metadata.modified()? != after.modified()? {
-            return Ok(None);
-        }
-        return Ok(state.finish());
+        let reader = crate::codex::rollout_file::open_reader(path)?;
+        return Ok(Box::new(BufReader::new(reader)));
     }
-
     let mut file = File::open(path)?;
-    let metadata = file.metadata()?;
-    let size = metadata.len();
-    let start = size.saturating_sub(2 * 1024 * 1024);
+    let start = file.metadata()?.len().saturating_sub(max_bytes);
     file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    if !bytes.ends_with(b"\n") {
-        return Ok(None);
-    }
+    let mut reader = BufReader::new(file);
     if start > 0 {
-        let Some(end) = bytes.iter().position(|b| *b == b'\n') else {
-            return Ok(None);
-        };
-        bytes.drain(..=end);
+        reader.skip_until(b'\n')?;
     }
+    Ok(Box::new(reader))
+}
+
+/// Only a complete, latest terminal turn can wait for ordinary-language feedback.
+pub fn rollout_pending_feedback(path: &Path) -> Result<Option<AssistantFeedback>> {
+    let before = FileStamp::of_followed(path);
+    let mut reader = open_tail(path, 2 * 1024 * 1024)?;
     let mut state = PendingFeedbackScanState::default();
-    for raw_line in bytes.split(|&b| b == b'\n') {
-        if !state.feed_line(raw_line) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let complete = line.strip_suffix(b"\n");
+        if !complete.is_some_and(|line| state.feed_line(line)) {
             return Ok(None);
         }
     }
-    let after = fs::metadata(path)?;
-    if metadata.len() != after.len() || metadata.modified()? != after.modified()? {
+    if FileStamp::of_followed(path) != before {
         return Ok(None);
     }
     Ok(state.finish())
 }
 
-enum RequestUserInputLineStep {
-    Continue,
-    ReturnAsync,
-    ReturnResolved,
-}
-
-fn step_request_user_input_line(
-    line: &str,
-    turn_id: &str,
-    call_id: &str,
-    found_call: &mut bool,
-    turn_context: &mut Option<String>,
-) -> RequestUserInputLineStep {
-    let Ok(mut value) = serde_json::from_str::<Value>(line) else {
-        return RequestUserInputLineStep::Continue;
-    };
-    normalize_canonical_turn(&mut value, turn_context);
-    if !*found_call {
-        if is_request_user_input(&value)
-            && event_turn_id(&value).as_deref() == Some(turn_id)
-            && event_call_id(&value).as_deref() == Some(call_id)
-        {
-            if super::super::user_input::question_tool(&value)
-                .is_some_and(super::super::is_async_question_tool)
-            {
-                return RequestUserInputLineStep::ReturnAsync;
-            }
-            *found_call = true;
-        }
-        return RequestUserInputLineStep::Continue;
-    }
-    if request_user_input_resolution_matches(&value, turn_id, call_id) {
-        return RequestUserInputLineStep::ReturnResolved;
-    }
-    RequestUserInputLineStep::Continue
-}
-
-fn resolve_async_question_call_state(
+fn async_question_state(
     path: &Path,
     turn_id: &str,
     call_id: &str,
@@ -999,14 +886,13 @@ fn resolve_async_question_call_state(
     Ok(super::super::rollout_async_questions(path)?
         .iter()
         .find(|call| call.turn_id == turn_id && call.call_id == call_id)
-        .map(|call| {
+        .map_or(RolloutRequestUserInputState::Missing, |call| {
             if call.pending().is_some() {
                 RolloutRequestUserInputState::Pending
             } else {
                 RolloutRequestUserInputState::Resolved
             }
-        })
-        .unwrap_or(RolloutRequestUserInputState::Missing))
+        }))
 }
 
 pub fn rollout_request_user_input_state(
@@ -1019,98 +905,45 @@ pub fn rollout_request_user_input_state(
     if turn_id.is_empty() || call_id.is_empty() {
         return Ok(RolloutRequestUserInputState::Missing);
     }
-
+    let Ok(mut reader) = open_tail(path, REQUEST_USER_INPUT_TAIL_MAX_BYTES) else {
+        return Ok(RolloutRequestUserInputState::Missing);
+    };
     let mut found_call = false;
     let mut turn_context = None;
-    if crate::codex::rollout_file::is_compressed(path) {
-        let Ok(reader) = crate::codex::rollout_file::open_reader(path) else {
-            return Ok(RolloutRequestUserInputState::Missing);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return Ok(RolloutRequestUserInputState::Missing),
+        }
+        let Ok(mut value) = serde_json::from_slice::<Value>(&line) else {
+            continue;
         };
-        let mut reader = std::io::BufReader::new(reader);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match std::io::BufRead::read_line(&mut reader, &mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => return Ok(RolloutRequestUserInputState::Missing),
+        normalize_canonical_turn(&mut value, &mut turn_context);
+        if found_call {
+            if request_user_input_resolution_matches(&value, turn_id, call_id) {
+                return Ok(RolloutRequestUserInputState::Resolved);
             }
-            match step_request_user_input_line(
-                &line,
-                turn_id,
-                call_id,
-                &mut found_call,
-                &mut turn_context,
-            ) {
-                RequestUserInputLineStep::Continue => {}
-                RequestUserInputLineStep::ReturnAsync => {
-                    return resolve_async_question_call_state(path, turn_id, call_id);
-                }
-                RequestUserInputLineStep::ReturnResolved => {
-                    return Ok(RolloutRequestUserInputState::Resolved);
-                }
-            }
-        }
-    } else {
-        let Ok(mut file) = File::open(path) else {
-            return Ok(RolloutRequestUserInputState::Missing);
-        };
-        let Ok(size) = file.metadata().map(|metadata| metadata.len()) else {
-            return Ok(RolloutRequestUserInputState::Missing);
-        };
-        let start = size.saturating_sub(REQUEST_USER_INPUT_TAIL_MAX_BYTES);
-        if file.seek(SeekFrom::Start(start)).is_err() {
-            return Ok(RolloutRequestUserInputState::Missing);
-        }
-        let mut tail =
-            Vec::with_capacity((size - start).min(REQUEST_USER_INPUT_TAIL_MAX_BYTES) as usize);
-        if file.read_to_end(&mut tail).is_err() {
-            return Ok(RolloutRequestUserInputState::Missing);
-        }
-        if start > 0 {
-            let Some(first_newline) = tail.iter().position(|byte| *byte == b'\n') else {
-                return Ok(RolloutRequestUserInputState::Missing);
-            };
-            tail.drain(..=first_newline);
-        }
-
-        for line in String::from_utf8_lossy(&tail).lines() {
-            match step_request_user_input_line(
-                line,
-                turn_id,
-                call_id,
-                &mut found_call,
-                &mut turn_context,
-            ) {
-                RequestUserInputLineStep::Continue => {}
-                RequestUserInputLineStep::ReturnAsync => {
-                    return resolve_async_question_call_state(path, turn_id, call_id);
-                }
-                RequestUserInputLineStep::ReturnResolved => {
-                    return Ok(RolloutRequestUserInputState::Resolved);
-                }
-            }
-        }
-    }
-
-    if !found_call {
-        if let Some(call) = super::super::rollout_async_questions(path)
-            .unwrap_or_default()
-            .iter()
-            .find(|call| call.turn_id == turn_id && call.call_id == call_id)
+        } else if is_request_user_input(&value)
+            && event_turn_id(&value).as_deref() == Some(turn_id)
+            && event_call_id(&value).as_deref() == Some(call_id)
         {
-            return Ok(if call.pending().is_some() {
-                RolloutRequestUserInputState::Pending
-            } else {
-                RolloutRequestUserInputState::Resolved
-            });
+            if super::super::user_input::question_tool(&value)
+                .is_some_and(super::super::is_async_question_tool)
+            {
+                return async_question_state(path, turn_id, call_id);
+            }
+            found_call = true;
         }
     }
-    Ok(if found_call {
-        RolloutRequestUserInputState::Pending
-    } else {
-        RolloutRequestUserInputState::Missing
-    })
+    if found_call {
+        return Ok(RolloutRequestUserInputState::Pending);
+    }
+    // An asynchronous question may have been asked before the tail.
+    Ok(async_question_state(path, turn_id, call_id)
+        .unwrap_or(RolloutRequestUserInputState::Missing))
 }
 
 pub(super) fn request_user_input_resolution_matches(
@@ -1179,7 +1012,7 @@ mod streaming_tests {
     use super::*;
 
     #[test]
-    fn streaming_selection_preserves_lines_scope_and_propagates_late_read_errors() {
+    fn streaming_selection_keeps_its_turn_scope_and_propagates_late_read_errors() {
         let rows = [
             serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"old"}}).to_string(),
             serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"old","last_agent_message":"old answer"}}).to_string(),
@@ -1191,8 +1024,6 @@ mod streaming_tests {
             .unwrap()
             .unwrap();
         assert_eq!(selection.message, "new answer");
-        assert_eq!(selection.selected_line, Some(6));
-        assert_eq!(selection.candidate_count, 1);
         assert_eq!(
             select_rollout_message_inner(rows.as_bytes(), Some("old"))
                 .unwrap()
