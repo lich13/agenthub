@@ -80,7 +80,7 @@ fn probe_runtime(state: &AppState) -> anyhow::Result<ProbeRuntime> {
 
 async fn probe_status_cached_value(state: AppState, force_refresh: bool) -> Value {
     if force_refresh {
-        let value = probe_status_fresh_value(state.clone(), true).await;
+        let value = probe_status_fresh_value(state.clone()).await;
         store_probe_status_snapshot(&state, value.clone());
         return probe_service::probe_status_snapshot_view(
             value,
@@ -107,7 +107,7 @@ async fn probe_status_cached_value(state: AppState, force_refresh: bool) -> Valu
         );
     }
 
-    let value = probe_status_fresh_value(state.clone(), false).await;
+    let value = probe_status_fresh_value(state.clone()).await;
     store_probe_status_snapshot(&state, value.clone());
     probe_service::probe_status_snapshot_view(
         value,
@@ -117,11 +117,9 @@ async fn probe_status_cached_value(state: AppState, force_refresh: bool) -> Valu
     )
 }
 
-async fn probe_status_fresh_value(state: AppState, force_refresh: bool) -> Value {
+async fn probe_status_fresh_value(state: AppState) -> Value {
     match async {
-        let status = probe_runtime(&state)?
-            .status_with_db(&state.db, force_refresh)
-            .await?;
+        let status = probe_runtime(&state)?.status_with_db(&state.db).await?;
         Ok::<_, anyhow::Error>(json!(status))
     }
     .await
@@ -172,7 +170,7 @@ pub(crate) fn spawn_probe_status_refresh(state: AppState) {
         cache.refreshing = true;
     }
     tokio::spawn(async move {
-        let value = probe_status_fresh_value(state.clone(), false).await;
+        let value = probe_status_fresh_value(state.clone()).await;
         store_probe_status_snapshot(&state, value);
     });
 }

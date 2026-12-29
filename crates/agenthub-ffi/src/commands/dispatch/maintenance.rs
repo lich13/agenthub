@@ -42,9 +42,9 @@ pub(super) async fn probe_status(
     ctx: DispatchContext<'_>,
     args_json: &str,
 ) -> Result<String, String> {
-    let args: ProbeStatusRequest = parse_args(args_json)?;
+    let _: ProbeStatusRequest = parse_args(args_json)?;
     encode(
-        probe_service::desktop_probe_status_with_options(ctx.state, args.refresh.unwrap_or(false))
+        probe_service::desktop_probe_status_with_state(ctx.state)
             .await
             .map_err(|e| e.to_string()),
     )

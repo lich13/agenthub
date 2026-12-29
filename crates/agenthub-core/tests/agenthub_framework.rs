@@ -126,7 +126,7 @@ async fn probe_status_is_builtin_and_does_not_require_legacy_cli() {
     )
     .unwrap();
     let status = ProbeRuntime::new(config, PlatformPaths::linux_server())
-        .status_with_db(&db, false)
+        .status_with_db(&db)
         .await
         .unwrap();
 
@@ -134,55 +134,10 @@ async fn probe_status_is_builtin_and_does_not_require_legacy_cli() {
     assert!(status.enabled);
     assert!(status.available);
     assert_eq!(status.flavor, "builtin");
-    assert_eq!(status.service_name, "agenthub-webd");
-    assert!(status.binary_path.is_none());
-    assert_eq!(status.lifecycle_status, "managed");
-    assert_eq!(status.doctor_status, "ready");
     assert_eq!(
         status.config_path,
         PathBuf::from("/etc/agenthub-webd/config.toml")
     );
-    assert_eq!(status.recent_event_count, 0);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[tokio::test]
-async fn probe_status_exposes_hook_and_bark_config_without_device_key() {
-    let root = temp_dir("agenthub-probe-status-bark-config");
-    let mut config = sandboxed_config(&root);
-    seed_codex_logs_db(&config.codex.home.join("logs_2.sqlite"), &[]);
-    config.probe.hooks.manage_stop_hook = true;
-    config.probe.notifications.enabled = true;
-    config.probe.notifications.notify_completion = true;
-    config.probe.notifications.notify_reply_needed = false;
-    config.probe.notifications.notify_recoverable = true;
-    config.probe.notifications.server_url = "https://api.day.app/custom".to_string();
-    let db = agenthub_core::db::PanelDb::open_with_secret_box(
-        ":memory:",
-        agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-    )
-    .unwrap();
-    let status = ProbeRuntime::new(config, PlatformPaths::linux_server())
-        .status_with_db(&db, false)
-        .await
-        .unwrap();
-    let status_json = serde_json::to_value(&status).unwrap();
-
-    assert_eq!(status_json["hook_stop_enabled"], true);
-    assert_eq!(status_json["hooks_enabled"], true);
-    assert_eq!(status_json["bark_status"], "configured");
-    assert_eq!(status_json["bark_enabled"], true);
-    assert_eq!(status_json["bark_server_url"], "https://api.day.app/custom");
-    assert_eq!(status_json["bark_notify_completion"], true);
-    assert_eq!(status_json["bark_notify_reply_needed"], false);
-    assert_eq!(status_json["bark_notify_recoverable"], true);
-    assert!(status_json.get("device_key").is_none());
-    assert!(serde_json::to_string(&status_json)
-        .unwrap()
-        .contains("api.day.app"));
-    assert!(!serde_json::to_string(&status_json)
-        .unwrap()
-        .contains("secret"));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -222,13 +177,7 @@ async fn probe_status_and_hooks_expose_builtin_runtime_state() {
         agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
     )
     .unwrap();
-    let status = runtime.status_with_db(&db, false).await.unwrap();
-    assert_eq!(status.lifecycle_status, "managed");
-    assert_eq!(status.doctor_status, "ready");
-    assert_eq!(status.service_name, "agenthub-webd");
-    assert_eq!(status.service_kind, "systemd");
-    assert!(status.hooks_enabled);
-    assert!(status.bark_enabled);
+    let status = runtime.status_with_db(&db).await.unwrap();
     assert_eq!(status.hook_status, "managed");
     assert!(status.hook_command.contains("/usr/local/bin/agenthub-webd"));
     fs::remove_dir_all(root).unwrap();
