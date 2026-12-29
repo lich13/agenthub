@@ -336,7 +336,7 @@ async fn save_enable_then_immediate_question_survives_first_poll_and_stale_sourc
             .unwrap(),
         baseline
     );
-    run_with_threads(&|| Config::load(&path), &fixture.db, None)
+    run_with_loader(&|| Config::load(&path), &fixture.db)
         .await
         .unwrap();
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
@@ -351,7 +351,7 @@ async fn save_enable_then_immediate_question_survives_first_poll_and_stale_sourc
         None
     );
     fixture.config = save(true);
-    run_with_threads(&|| Config::load(&path), &fixture.db, None)
+    run_with_loader(&|| Config::load(&path), &fixture.db)
         .await
         .unwrap();
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);

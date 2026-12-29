@@ -2940,22 +2940,12 @@ async fn question_monitors_sync_channels_from_fresh_config_without_wiping_newly_
         )
         .unwrap());
 
-    crate::async_question_monitor::run_with_threads_and_fresh_loader(
-        &tick_loader,
-        &fresh_loader,
-        &db,
-        Some(&[]),
-    )
-    .await
-    .unwrap();
-    crate::question_monitor::run_with_threads_and_fresh_loader(
-        &tick_loader,
-        &fresh_loader,
-        &db,
-        Some(&[]),
-    )
-    .await
-    .unwrap();
+    crate::async_question_monitor::run_with_threads(&tick_loader, &fresh_loader, &db, &[])
+        .await
+        .unwrap();
+    crate::question_monitor::run_with_threads(&tick_loader, &fresh_loader, &db, &[])
+        .await
+        .unwrap();
 
     let conn = Connection::open(db.path()).unwrap();
     let (status, has_cipher, has_nonce): (String, bool, bool) = conn

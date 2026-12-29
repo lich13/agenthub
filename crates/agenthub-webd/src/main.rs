@@ -436,31 +436,58 @@ async fn install_probe_hooks(
             )?)
         })
         .await?;
-    if !dry_run && !config.probe.hooks.manage_stop_hook {
-        if let Some(path) = config_path.filter(|p| p.exists()) {
-            let before = read_optional_text(path)?;
-            let patched = agenthub_core::config::patch_probe_config_toml(
-                &before,
-                &agenthub_core::config::ProbeConfigFilePatch {
-                    codex: None,
-                    probe: Some(agenthub_core::config::ProbeSettingsPatch {
-                        hooks: Some(agenthub_core::config::ProbeHooksConfigPatch {
-                            manage_stop_hook: Some(true),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
-                },
-            )?;
-            if patched != before {
-                agenthub_core::config::write_config_atomic(path, &patched)
-                    .with_context(|| format!("write probe config {}", path.display()))?;
-                out["changed"] = json!(true);
-                out["probe_config_changed"] = json!(true);
-            }
-        }
+    if !dry_run && !config.probe.hooks.manage_stop_hook && set_manage_stop_hook(config_path, true)?
+    {
+        out["changed"] = json!(true);
+        out["probe_config_changed"] = json!(true);
     }
     Ok(out)
+}
+
+fn set_manage_stop_hook(config_path: Option<&Path>, enabled: bool) -> Result<bool> {
+    let Some(path) = config_path.filter(|path| path.exists()) else {
+        return Ok(false);
+    };
+    let before = read_optional_text(path)?;
+    let patched = agenthub_core::config::patch_probe_config_toml(
+        &before,
+        &agenthub_core::config::ProbeConfigFilePatch {
+            codex: None,
+            probe: Some(agenthub_core::config::ProbeSettingsPatch {
+                hooks: Some(agenthub_core::config::ProbeHooksConfigPatch {
+                    manage_stop_hook: Some(enabled),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        },
+    )?;
+    if patched == before {
+        return Ok(false);
+    }
+    agenthub_core::config::write_config_atomic(path, &patched)
+        .with_context(|| format!("write probe config {}", path.display()))?;
+    Ok(true)
+}
+
+/// Replaces one of Codex's own files and returns the copy kept of the previous one.
+fn replace_codex_file(path: &Path, extension: &str, content: &[u8]) -> Result<Option<PathBuf>> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let backup = path.exists().then(|| {
+        path.with_extension(format!(
+            "{extension}.agenthub-probe-bak-{}",
+            jiff::Timestamp::now().strftime("%Y%m%d%H%M%S")
+        ))
+    });
+    if let Some(backup) = &backup {
+        fs::copy(path, backup)
+            .with_context(|| format!("back up {} to {}", path.display(), backup.display()))?;
+    }
+    agenthub_core::config::write_bytes_atomic_preserving_permissions(path, content)
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(backup)
 }
 
 async fn remove_probe_hooks(
@@ -478,68 +505,17 @@ async fn remove_probe_hooks(
     let config_before = read_optional_text(&codex_config_path)?;
     let codex_config_after = prune_codex_hook_state_toml(&config_before)?;
     let codex_config_changed = codex_config_after != config_before;
-    let stamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S");
-    let backup_path = hooks_path.with_extension(format!("json.agenthub-probe-bak-{stamp}"));
-    let codex_config_backup_path =
-        codex_config_path.with_extension(format!("toml.agenthub-probe-bak-{stamp}"));
-    let mut hooks_backed_up = false;
-    let mut codex_config_backed_up = false;
-    if hooks_json_changed && !dry_run {
-        fs::copy(&hooks_path, &backup_path).with_context(|| {
-            format!(
-                "backup hooks {} to {}",
-                hooks_path.display(),
-                backup_path.display()
-            )
-        })?;
-        hooks_backed_up = true;
-        agenthub_core::config::write_bytes_atomic_preserving_permissions(
-            &hooks_path,
-            &serde_json::to_vec_pretty(&root)?,
-        )
-        .with_context(|| format!("write hooks {}", hooks_path.display()))?;
-    }
-    if codex_config_changed && !dry_run {
-        if codex_config_path.exists() {
-            fs::copy(&codex_config_path, &codex_config_backup_path).with_context(|| {
-                format!(
-                    "backup codex config {} to {}",
-                    codex_config_path.display(),
-                    codex_config_backup_path.display()
-                )
-            })?;
-            codex_config_backed_up = true;
-        }
-        agenthub_core::config::write_bytes_atomic_preserving_permissions(
-            &codex_config_path,
-            codex_config_after.as_bytes(),
-        )
-        .with_context(|| format!("write codex config {}", codex_config_path.display()))?;
-    }
-    let mut probe_config_changed = false;
-    if !dry_run {
-        if let Some(path) = config_path.filter(|p| p.exists()) {
-            let before = read_optional_text(path)?;
-            let patched = agenthub_core::config::patch_probe_config_toml(
-                &before,
-                &agenthub_core::config::ProbeConfigFilePatch {
-                    codex: None,
-                    probe: Some(agenthub_core::config::ProbeSettingsPatch {
-                        hooks: Some(agenthub_core::config::ProbeHooksConfigPatch {
-                            manage_stop_hook: Some(false),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
-                },
-            )?;
-            if patched != before {
-                agenthub_core::config::write_config_atomic(path, &patched)
-                    .with_context(|| format!("write probe config {}", path.display()))?;
-                probe_config_changed = true;
-            }
-        }
-    }
+    let backup_path = if hooks_json_changed && !dry_run {
+        replace_codex_file(&hooks_path, "json", &serde_json::to_vec_pretty(&root)?)?
+    } else {
+        None
+    };
+    let codex_config_backup_path = if codex_config_changed && !dry_run {
+        replace_codex_file(&codex_config_path, "toml", codex_config_after.as_bytes())?
+    } else {
+        None
+    };
+    let probe_config_changed = !dry_run && set_manage_stop_hook(config_path, false)?;
     let changed = hooks_json_changed || codex_config_changed || probe_config_changed;
     Ok(json!({
         "ok": true,
@@ -551,15 +527,12 @@ async fn remove_probe_hooks(
         "hooks_json": hooks_path,
         "codex_config": codex_config_path,
         "resolved_codex_home": resolved.home,
-        "backup_path": hooks_backed_up.then_some(backup_path),
-        "codex_config_backup_path": codex_config_backed_up.then_some(codex_config_backup_path),
+        "backup_path": backup_path,
+        "codex_config_backup_path": codex_config_backup_path,
     }))
 }
 
 fn prune_codex_hook_state_toml(text: &str) -> Result<String> {
-    if text.trim().is_empty() {
-        return Ok(String::new());
-    }
     let mut document: toml_edit::DocumentMut = text.parse().context("parse Codex config.toml")?;
     if !prune_codex_hook_state(document.as_table_mut()) {
         return Ok(text.to_string());
@@ -580,28 +553,21 @@ async fn install_probe_hooks_with_repair(
     if let Some(path) = config_path {
         platform.config_file = path.to_path_buf();
     }
-    let hook_command = format!(
-        "{} --config {} probe hook-stop",
-        shell_quote(
-            &platform.daemon_binary().display().to_string(),
-            QuoteStyle::Minimal
-        ),
-        shell_quote(
-            &platform.config_file.display().to_string(),
-            QuoteStyle::Minimal
+    let probe_command = |name: &str| {
+        format!(
+            "{} --config {} probe {name}",
+            shell_quote(
+                &platform.daemon_binary().display().to_string(),
+                QuoteStyle::Minimal
+            ),
+            shell_quote(
+                &platform.config_file.display().to_string(),
+                QuoteStyle::Minimal
+            )
         )
-    );
-    let request_user_input_hook_command = format!(
-        "{} --config {} probe hook-request-user-input",
-        shell_quote(
-            &platform.daemon_binary().display().to_string(),
-            QuoteStyle::Minimal
-        ),
-        shell_quote(
-            &platform.config_file.display().to_string(),
-            QuoteStyle::Minimal
-        )
-    );
+    };
+    let hook_command = probe_command("hook-stop");
+    let request_user_input_hook_command = probe_command("hook-request-user-input");
     let mut root = read_hooks_json(&hooks_path)?;
     let hooks_json_changed = ensure_probe_hook(&mut root, "Stop", "*", &hook_command, None)
         | ensure_probe_hook(
@@ -614,58 +580,16 @@ async fn install_probe_hooks_with_repair(
     let config_before = read_optional_text(&codex_config_path)?;
     let codex_config_after = ensure_codex_hooks_feature(&config_before)?;
     let codex_config_changed = codex_config_after != config_before;
-    let backup_path = hooks_path.with_extension(format!(
-        "json.agenthub-probe-bak-{}",
-        jiff::Timestamp::now().strftime("%Y%m%d%H%M%S")
-    ));
-    let codex_config_backup_path = codex_config_path.with_extension(format!(
-        "toml.agenthub-probe-bak-{}",
-        jiff::Timestamp::now().strftime("%Y%m%d%H%M%S")
-    ));
-    let mut hooks_backed_up = false;
-    let mut codex_config_backed_up = false;
-    if hooks_json_changed && !dry_run {
-        if let Some(parent) = hooks_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create hooks dir {}", parent.display()))?;
-        }
-        if hooks_path.exists() {
-            fs::copy(&hooks_path, &backup_path).with_context(|| {
-                format!(
-                    "backup hooks {} to {}",
-                    hooks_path.display(),
-                    backup_path.display()
-                )
-            })?;
-            hooks_backed_up = true;
-        }
-        agenthub_core::config::write_bytes_atomic_preserving_permissions(
-            &hooks_path,
-            &serde_json::to_vec_pretty(&root)?,
-        )
-        .with_context(|| format!("write hooks {}", hooks_path.display()))?;
-    }
-    if codex_config_changed && !dry_run {
-        if let Some(parent) = codex_config_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create codex config dir {}", parent.display()))?;
-        }
-        if codex_config_path.exists() {
-            fs::copy(&codex_config_path, &codex_config_backup_path).with_context(|| {
-                format!(
-                    "backup codex config {} to {}",
-                    codex_config_path.display(),
-                    codex_config_backup_path.display()
-                )
-            })?;
-            codex_config_backed_up = true;
-        }
-        agenthub_core::config::write_bytes_atomic_preserving_permissions(
-            &codex_config_path,
-            codex_config_after.as_bytes(),
-        )
-        .with_context(|| format!("write codex config {}", codex_config_path.display()))?;
-    }
+    let backup_path = if hooks_json_changed && !dry_run {
+        replace_codex_file(&hooks_path, "json", &serde_json::to_vec_pretty(&root)?)?
+    } else {
+        None
+    };
+    let codex_config_backup_path = if codex_config_changed && !dry_run {
+        replace_codex_file(&codex_config_path, "toml", codex_config_after.as_bytes())?
+    } else {
+        None
+    };
     let error_monitor_launch_agent = if dry_run {
         Value::Null
     } else {
@@ -688,8 +612,8 @@ async fn install_probe_hooks_with_repair(
         "resolved_codex_home": resolved.home,
         "codex_home_source": resolved.codex_home_source,
         "discovery_warnings": resolved.discovery_warnings,
-        "backup_path": hooks_backed_up.then_some(backup_path),
-        "codex_config_backup_path": codex_config_backed_up.then_some(codex_config_backup_path),
+        "backup_path": backup_path,
+        "codex_config_backup_path": codex_config_backup_path,
         "hook_command": hook_command,
         "request_user_input_hook_command": request_user_input_hook_command,
         "reload_result": Value::Null,
@@ -1364,48 +1288,30 @@ async fn run_probe_error_monitor_once(
         let snap = tick_config.clone();
         move || Ok((*snap).clone())
     };
-    let shared_codex_threads =
-        if async_question_monitor::is_enabled(config) || question_monitor::is_enabled(config) {
-            let paths = resolve_codex_paths(&config.codex.home).codex_paths();
-            agenthub_core::read_tasks::spawn_blocking(move || {
-                agenthub_core::codex::notification_thread_headers_with_identities(&paths)
-                    .ok()
-                    .map(|mut rows| {
-                        rows.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
-                        rows
-                    })
-            })
-            .await
-            .ok()
-            .flatten()
-        } else {
-            None
-        };
-    if let Err(error) = async_question_monitor::run_with_threads_and_fresh_loader(
-        &tick_loader,
-        load_config,
-        db,
-        shared_codex_threads.as_deref(),
-    )
-    .await
-    {
-        tracing::warn!(
-            "Codex structured question monitor failed: {}",
+    match question_monitor::load_threads(config).await {
+        Ok(threads) => {
+            if let Err(error) =
+                async_question_monitor::run_with_threads(&tick_loader, load_config, db, &threads)
+                    .await
+            {
+                tracing::warn!(
+                    "Codex structured question monitor failed: {}",
+                    safe_probe_monitor_error(&error.to_string())
+                );
+            }
+            if let Err(error) =
+                question_monitor::run_with_threads(&tick_loader, load_config, db, &threads).await
+            {
+                tracing::warn!(
+                    "Codex feedback monitor failed: {}",
+                    safe_probe_monitor_error(&error.to_string())
+                );
+            }
+        }
+        Err(error) => tracing::warn!(
+            "Codex question thread scan failed: {}",
             safe_probe_monitor_error(&error.to_string())
-        );
-    }
-    if let Err(error) = question_monitor::run_with_threads_and_fresh_loader(
-        &tick_loader,
-        load_config,
-        db,
-        shared_codex_threads.as_deref(),
-    )
-    .await
-    {
-        tracing::warn!(
-            "Codex feedback monitor failed: {}",
-            safe_probe_monitor_error(&error.to_string())
-        );
+        ),
     }
     if let Err(error) =
         provider_monitor::run_with_fresh_loader(&tick_loader, load_config, db, native_scans).await

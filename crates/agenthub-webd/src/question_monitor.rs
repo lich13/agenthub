@@ -15,12 +15,20 @@ fn is_fresh(completed_ms: i64) -> bool {
     (0..=600_000).contains(&age)
 }
 
-pub(super) fn is_enabled(config: &Config) -> bool {
-    enabled(config)
-}
+pub(super) type CodexThread = (codex::ThreadSummary, CodexTaskIdentity);
 
-fn enabled(config: &Config) -> bool {
-    config.probe.codex_questions_enabled()
+/// Main threads for both question monitors, most recently updated first.
+pub(super) async fn load_threads(config: &Config) -> Result<Vec<CodexThread>> {
+    if !config.probe.codex_questions_enabled() {
+        return Ok(Vec::new());
+    }
+    let paths = codex::resolve_codex_paths(&config.codex.home).codex_paths();
+    agenthub_core::read_tasks::spawn_blocking(move || {
+        let mut threads = codex::notification_thread_headers_with_identities(&paths)?;
+        threads.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
+        Ok(threads)
+    })
+    .await?
 }
 
 fn event_for(
@@ -108,7 +116,7 @@ pub(crate) fn prepare_event(
     }
     let Some(since) = db
         .current_notification_baseline("probe_feedback_baseline")?
-        .filter(|_| enabled(config))
+        .filter(|_| config.probe.codex_questions_enabled())
     else {
         suppressed.suppression_reason = Some("feedback_notifications_disabled".into());
         return Ok(suppressed);
@@ -123,29 +131,31 @@ pub(crate) fn prepare_event(
 /// Store fingerprints, not reply bodies, in the existing settings store.
 #[cfg(test)]
 pub(crate) async fn run(config: &Config, db: &PanelDb) -> Result<()> {
-    run_with_threads(&|| Ok(config.clone()), db, None).await
+    run_with_loader(&|| Ok(config.clone()), db).await
 }
 
 #[cfg(test)]
-pub(crate) async fn run_with_threads(
+async fn run_with_loader(
     load_config: &super::notification_delivery::ConfigLoader<'_>,
     db: &PanelDb,
-    preloaded_sorted: Option<&[(codex::ThreadSummary, CodexTaskIdentity)]>,
 ) -> Result<()> {
-    run_with_threads_and_fresh_loader(load_config, load_config, db, preloaded_sorted).await
+    let threads = load_threads(&load_config()?).await?;
+    run_with_threads(load_config, load_config, db, &threads).await
 }
 
-pub(crate) async fn run_with_threads_and_fresh_loader(
+pub(crate) async fn run_with_threads(
     tick_config: &super::notification_delivery::ConfigLoader<'_>,
     fresh_config: &super::notification_delivery::ConfigLoader<'_>,
     db: &PanelDb,
-    preloaded_sorted: Option<&[(codex::ThreadSummary, CodexTaskIdentity)]>,
+    threads: &[CodexThread],
 ) -> Result<()> {
     let synced_config = db.sync_notification_channels_from_config(fresh_config)?;
     let config = &tick_config()?;
     let Some(since) = db
         .current_notification_baseline("probe_feedback_baseline")?
-        .filter(|_| enabled(config) && enabled(&synced_config))
+        .filter(|_| {
+            config.probe.codex_questions_enabled() && synced_config.probe.codex_questions_enabled()
+        })
     else {
         return Ok(());
     };
@@ -159,21 +169,6 @@ pub(crate) async fn run_with_threads_and_fresh_loader(
         .unwrap_or_default();
     let mut next = HashMap::new();
     let mut next_active_keys = HashMap::new();
-    let owned_threads;
-    let threads: &[(codex::ThreadSummary, CodexTaskIdentity)] = match preloaded_sorted {
-        Some(slice) => slice,
-        None => {
-            let paths = codex::resolve_codex_paths(&config.codex.home).codex_paths();
-            owned_threads = agenthub_core::read_tasks::spawn_blocking(move || {
-                let mut loaded = codex::notification_thread_headers_with_identities(&paths)?;
-                loaded.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
-                Ok::<_, anyhow::Error>(loaded)
-            })
-            .await
-            .map_err(|err| anyhow::anyhow!("feedback header scan join failed: {err}"))??;
-            &owned_threads
-        }
-    };
     enum FeedbackScanAction {
         Unchanged,
         Skipped,
@@ -446,7 +441,7 @@ mod tests {
         for record in records {
             writeln!(file, "{record}").unwrap();
         }
-        run_with_threads(&|| Config::load(&path), &fixture.db, None)
+        run_with_loader(&|| Config::load(&path), &fixture.db)
             .await
             .unwrap();
         assert!(requests.recv_timeout(Duration::from_secs(2)).is_ok());
