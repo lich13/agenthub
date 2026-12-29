@@ -106,8 +106,7 @@ impl Parser {
             self.last_stop_reason = field(message, "stop_reason").into();
             if !terminal_stop_reason(&self.last_stop_reason) || !self.pending.is_empty() {
                 self.parsed.turn_open = self.turn.is_some();
-                self.parsed
-                    .native_events
+                self.native_events
                     .retain(|event| Some(&event.turn_id) != self.turn.as_ref());
             }
         }
@@ -230,7 +229,7 @@ impl Parser {
     /// A finished task woke the session, so the turn before had left it running
     /// even when its start or end is not in the transcript.
     fn mark_waited(&mut self) {
-        for event in &mut self.parsed.native_events {
+        for event in &mut self.native_events {
             event.background |=
                 event.kind == "completion" && Some(&event.turn_id) == self.turn.as_ref();
         }
@@ -448,7 +447,7 @@ impl Parser {
                 }
             }
         }
-        if !call.is_empty() && (!self.summary_only || self.retain_probe_events) {
+        if !call.is_empty() {
             self.turn_calls.push(crate::claude::ClaudeToolCall {
                 call_id: call.into(),
                 name: name.into(),

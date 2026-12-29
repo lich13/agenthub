@@ -60,7 +60,6 @@ impl Fixture {
                 .canonicalize()
                 .unwrap()
                 .join("project/native-fixture.jsonl"),
-            "native-fixture",
         )
     }
 }
@@ -1996,7 +1995,6 @@ fn special_files_and_filename_owned_directories_are_deleted() {
     let key = key_for(
         &f.paths.projects.canonicalize().unwrap(),
         &alias.canonicalize().unwrap(),
-        "native-fixture",
     );
     let result = execute_claude_delete(
         &f.paths,
@@ -2520,8 +2518,8 @@ fn notification_prompts_are_native_prompt_ids_and_completed_turns_survive_later_
     f.write(&[user, answer, second]);
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(context.stream.events.len(), 1);
-    let first = reader::probe_snapshot(&f.file, &f.paths.projects).unwrap();
-    let second = reader::probe_snapshot(&f.file, &f.paths.projects).unwrap();
+    let first = probe_snapshot_for_path(&f.paths, &f.file).unwrap();
+    let second = probe_snapshot_for_path(&f.paths, &f.file).unwrap();
     assert_eq!(first.events.len(), 1);
     assert!(Arc::ptr_eq(&first.events, &second.events));
     assert_eq!(
@@ -3273,6 +3271,8 @@ fn notification_cache_keeps_idle_sessions_when_body_cache_evicts_and_rejects_par
     assert_eq!(scan.streams.len(), 71);
     reader::BODY_RECORDS.with(|count| count.set(0));
     assert_eq!(notification_snapshots(&f.paths).unwrap().streams.len(), 71);
+    // The list shares what the scan read.
+    assert_eq!(list_claude_sessions(&f.paths, 100, None).unwrap().len(), 71);
     assert_eq!(reader::BODY_RECORDS.with(|count| count.get()), 0);
     let mut file = fs::OpenOptions::new().append(true).open(&f.file).unwrap();
     write!(file, "{{\"type\":").unwrap();
@@ -3360,7 +3360,7 @@ fn batch_delete_filters_shared_history_only_for_successful_projects() {
         pi: crate::pi::PiPaths::at(f.root.join("pi")),
     };
     let root = f.paths.projects.canonicalize().unwrap();
-    let keys = [&f.file, &good, &bad].map(|path| key_for(&root, &path.canonicalize().unwrap(), ""));
+    let keys = [&f.file, &good, &bad].map(|path| key_for(&root, &path.canonicalize().unwrap()));
     let result = cases
         .bulk_execute(SessionBatchExecuteRequest {
             provider: SessionProvider::Claude,
@@ -3665,7 +3665,6 @@ fn sibling_parents_share_agent_ids_without_sharing_history_or_cursors() {
     let key = key_for(
         &f.paths.projects.canonicalize().unwrap(),
         &second_parent.canonicalize().unwrap(),
-        "second-parent",
     );
     let mut request = child_request(&f);
     request.session_key = key;
@@ -3793,7 +3792,7 @@ fn duplicate_ids_keep_shared_data_until_every_project_copy_and_index_succeeds() 
         fs::create_dir_all(registration.parent().unwrap()).unwrap();
         fs::write(&registration, "{\"sessionId\":\"native-fixture\"}").unwrap();
         let root = f.paths.projects.canonicalize().unwrap();
-        let other_key = key_for(&root, &other.canonicalize().unwrap(), "native-fixture");
+        let other_key = key_for(&root, &other.canonicalize().unwrap());
         let mut context = DeletionContext::new(&f.paths).unwrap();
         let selected = if mode == "single" {
             vec![f.key()]
@@ -3848,7 +3847,7 @@ fn main_session_entries_exclude_dedicated_transcripts_even_from_cached_keys() {
     fs::create_dir_all(inner.parent().unwrap()).unwrap();
     fs::write(&inner, "").unwrap();
     let root = f.paths.projects.canonicalize().unwrap();
-    let key = key_for(&root, &inner, "native-fixture");
+    let key = key_for(&root, &inner);
     assert_eq!(list_claude_sessions(&f.paths, 100, None).unwrap().len(), 1);
     assert!(find_empty_inactive_sessions(&f.paths).unwrap().is_empty());
     assert!(resolve(&f.paths, &key).is_err());
@@ -3981,7 +3980,7 @@ fn uncached_key_resolves_by_path_and_parses_only_the_located_transcript() {
     assert_eq!(parsed.message_count, 2);
     assert_eq!(reader::BODY_RECORDS.with(|count| count.get()), 2);
 
-    let missing = key_for(&root, &root.join("project/absent.jsonl"), "");
+    let missing = key_for(&root, &root.join("project/absent.jsonl"));
     forget(&missing);
     reader::BODY_RECORDS.with(|count| count.set(0));
     assert_eq!(
@@ -4378,7 +4377,7 @@ fn non_retained_snapshots_stay_exempt_in_summary_but_enforce_200k_cap_in_detail_
     );
 
     // Appending a completion after `claude_session_detail` failed DETAIL_CACHE must still allow
-    // `list_claude_sessions` and `notification_snapshots` to succeed via SUMMARY_CACHE / PROBE_DETAIL_CACHE.
+    // `list_claude_sessions` and `notification_snapshots` to succeed without the detail cache.
     {
         let mut w = fs::OpenOptions::new().append(true).open(&f.file).unwrap();
         writeln!(
@@ -4426,7 +4425,7 @@ fn non_retained_snapshots_stay_exempt_in_summary_but_enforce_200k_cap_in_detail_
         .iter()
         .any(|s| s.id == "native-fixture" && !s.events.is_empty()));
 
-    // Also verify cold `reader::read` failure FIRST (before SUMMARY_CACHE or PROBE_DETAIL_CACHE is populated)
+    // Also verify cold `reader::read` failure FIRST (before any other cache is populated)
     // does not block subsequent `list_claude_sessions` or `notification_snapshots`.
     let cold_id = "22222222-3333-4444-8555-666666666666";
     let cold_file = f.file.with_file_name(format!("{cold_id}.jsonl"));
@@ -4461,7 +4460,7 @@ fn non_retained_snapshots_stay_exempt_in_summary_but_enforce_200k_cap_in_detail_
         .expect("cold session must be listed");
     assert_eq!(
         cold_summary.read_error, None,
-        "cold detail 200k failure must fall back cleanly to SUMMARY_CACHE"
+        "cold detail 200k failure must not reach the list"
     );
     let probe_with_cold = notification_snapshots(&f.paths).unwrap();
     assert_eq!(probe_with_cold.errors, 0);

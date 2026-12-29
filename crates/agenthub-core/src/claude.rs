@@ -210,13 +210,12 @@ struct Parsed {
     has_open_questions: bool,
     saw_sidechain: bool,
     saw_primary: bool,
-    native_events: Vec<crate::native_probe::NativeTurnEvent>,
+    native_events: Arc<Vec<crate::native_probe::NativeTurnEvent>>,
     prompts: HashMap<String, ClaudePrompt>,
     current_turn: Option<String>,
     turn_calls: Vec<ClaudeToolCall>,
     background: ClaudeBackground,
     record_count: u64,
-    settled_count: u64,
 }
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
@@ -266,7 +265,7 @@ pub(super) fn evict_idle_located_sessions(max_idle: std::time::Duration) {
         }
     }
 }
-fn key_for(root: &Path, path: &Path, _id: &str) -> String {
+fn key_for(root: &Path, path: &Path) -> String {
     let id = path.file_stem().unwrap_or_default().to_string_lossy();
     let key = format!(
         "claude:{}",
@@ -425,7 +424,7 @@ fn find_located(paths: &ClaudePaths, key: &str) -> Result<Option<PathBuf>> {
         let entry = entry?;
         if (entry.file_type().is_file() || entry.file_type().is_symlink())
             && entry.path().extension().is_some_and(|ext| ext == "jsonl")
-            && key_for(&root, entry.path(), "") == key
+            && key_for(&root, entry.path()) == key
         {
             return Ok(Some(entry.into_path()));
         }
@@ -461,7 +460,7 @@ fn resolve(paths: &ClaudePaths, key: &str) -> Result<(PathBuf, Arc<Parsed>)> {
                 });
         if safe {
             if let Ok(parsed) = reader::read(&path) {
-                if key_for(&root, &path, &parsed.id) == key {
+                if key_for(&root, &path) == key {
                     return Ok((path, parsed));
                 }
             }
@@ -469,7 +468,7 @@ fn resolve(paths: &ClaudePaths, key: &str) -> Result<(PathBuf, Arc<Parsed>)> {
     }
     // The key is derived from the path alone, so only the located file is parsed.
     for path in files(paths)? {
-        if key_for(&root, &path, "") == key {
+        if key_for(&root, &path) == key {
             let parsed = read_or_warning(&path, false);
             return Ok((path, parsed));
         }
@@ -557,7 +556,7 @@ fn summary_with_root(
     Ok(ClaudeSessionSummary {
         storage_size: None,
         id: parsed.id.clone(),
-        session_key: key_for(canonical_projects, path, &parsed.id),
+        session_key: key_for(canonical_projects, path),
         title: parsed.title.clone(),
         cwd: parsed.cwd.clone(),
         workspace_root: crate::workspace_root::resolve_workspace_root(&parsed.cwd),
@@ -599,7 +598,7 @@ pub(crate) fn list_claude_sessions_without_storage(
         return Ok(Vec::new());
     }
     let canonical_projects = paths.projects.canonicalize()?;
-    let mut result = Vec::new();
+    let mut sessions = Vec::new();
     for path in files {
         if is_agent_filename(&path) {
             continue;
@@ -608,22 +607,25 @@ pub(crate) fn list_claude_sessions_without_storage(
         if parsed.saw_sidechain && !parsed.saw_primary {
             continue;
         }
-        let s = summary_with_root(&canonical_projects, &path, &parsed, &snapshot)?;
         if needle.is_empty()
-            || [&s.title, &s.id, &s.cwd]
+            || [&parsed.title, &parsed.id, &parsed.cwd]
                 .iter()
                 .any(|v| crate::services::search::contains_folded_str(v, &needle))
         {
-            result.push(s);
+            sessions.push((path, parsed));
         }
     }
-    result.sort_by_cached_key(|session| {
-        (std::cmp::Reverse(crate::timestamps::sort_key_nanos(
-            session.updated_at.as_deref(),
-        )),)
+    sessions.sort_by_cached_key(|(_, parsed)| {
+        std::cmp::Reverse(crate::timestamps::sort_key_nanos(
+            parsed.updated_at.as_deref(),
+        ))
     });
-    result.truncate(limit.clamp(1, 500));
-    Ok(result)
+    // Ownership and rename checks touch the disk, so only listed sessions get them.
+    sessions
+        .iter()
+        .take(limit.clamp(1, 500))
+        .map(|(path, parsed)| summary_with_root(&canonical_projects, path, parsed, &snapshot))
+        .collect()
 }
 
 fn attach_storage_size(paths: &ClaudePaths, summary: &mut ClaudeSessionSummary) {
@@ -798,7 +800,8 @@ pub(crate) fn probe_snapshot_for_path(
     path: &Path,
 ) -> Result<crate::native_probe::NativeStreamSnapshot> {
     let canonical_root = paths.projects.canonicalize()?;
-    reader::probe_snapshot(path, &canonical_root)
+    let parsed = reader::scanned(path)?;
+    reader::probe_snapshot(path, &canonical_root, &parsed)
 }
 
 #[derive(Debug, Clone)]
@@ -1200,31 +1203,17 @@ pub fn notification_context(paths: &ClaudePaths, path: &Path) -> Result<ClaudeNo
         );
     }
     let before = reader::stamp(path)?;
-    let parsed = reader::read_probe_snapshot(path)?;
-    ensure!(
-        parsed.issues.is_empty(),
-        "Claude notification identity is unavailable"
-    );
-    let stream = crate::native_probe::NativeStreamSnapshot {
-        provider: crate::native_probe::NativeProvider::Claude,
-        session_key: key_for(&root, path, &parsed.id),
-        id: parsed.id.clone(),
-        title: crate::native_probe::notification_title(&parsed.title, &parsed.id, &parsed.cwd),
-        identity: crate::native_probe::file_identity(path)?,
-        record_count: parsed.record_count,
-        settled_count: parsed.settled_count,
-        events: parsed.native_events.clone().into(),
-    };
+    let parsed = reader::read_light(path)?;
+    let stream = reader::probe_snapshot(path, &root, &parsed)?;
     ensure!(
         before == reader::stamp(path)?,
         "Claude notification source changed during read"
     );
-    let assessment_parsed = parsed.to_summary_parsed();
-    let assessment = activity::Snapshot::capture_readonly(paths).assess(&assessment_parsed, path);
+    let assessment = activity::Snapshot::capture_readonly(paths).assess(&parsed, path);
     let native_busy = assessment
         .native_status()
         .is_some_and(|status| status == "busy")
-        && !is_native_busy_causally_stale(&assessment_parsed, &assessment);
+        && !is_native_busy_causally_stale(&parsed, &assessment);
     let status_ms = assessment.native_status_updated_at();
     // A shell outlives turns without a new status, so its time says nothing.
     let unreported_end_ms = parsed.last_terminal_at.filter(|end_ms| {

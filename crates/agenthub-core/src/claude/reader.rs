@@ -78,9 +78,9 @@ struct ReaderState {
     parser: Parser,
     snapshot: Arc<Parsed>,
     issues: Vec<String>,
-    main: Vec<String>,
-    positions: HashMap<String, usize>,
-    /// Calls of the open turn without a result, by their place in `main`.
+    /// The records of the active branch, by their place in it.
+    branch: HashMap<String, usize>,
+    /// Calls of the open turn without a result, by the place of their record.
     open_calls: HashMap<String, usize>,
     records: usize,
     retained_records: usize,
@@ -142,10 +142,10 @@ impl ReaderState {
             || value.get("isSidechain").and_then(Value::as_bool) != Some(true))
             && matches!(kind, "user" | "assistant")
             && !uuid.is_empty()
-            && !self.positions.contains_key(uuid)
+            && !self.branch.contains_key(uuid)
         {
             let calls = CallIds::of(&value);
-            if let Some(parent) = self.positions.get(field(&value, "parentUuid")).copied() {
+            if let Some(parent) = self.branch.get(field(&value, "parentUuid")).copied() {
                 // Parallel results hang off their own calls, so an earlier parent
                 // is not a rewind while the call it answers is still open.
                 let answers_open_calls = !calls.results.is_empty()
@@ -153,9 +153,8 @@ impl ReaderState {
                         .results
                         .iter()
                         .all(|call| self.open_calls.contains_key(*call));
-                if parent + 1 < self.main.len() && !answers_open_calls {
-                    self.main.truncate(parent + 1);
-                    self.positions.retain(|_, index| *index <= parent);
+                if parent + 1 < self.branch.len() && !answers_open_calls {
+                    self.branch.retain(|_, index| *index <= parent);
                     self.open_calls.retain(|_, index| *index <= parent);
                     self.rebuild = true;
                 }
@@ -167,10 +166,9 @@ impl ReaderState {
                 self.open_calls.remove(*call);
             }
             for call in &calls.uses {
-                self.open_calls.insert((*call).into(), self.main.len());
+                self.open_calls.insert((*call).into(), self.branch.len());
             }
-            self.positions.insert(uuid.into(), self.main.len());
-            self.main.push(uuid.into());
+            self.branch.insert(uuid.into(), self.branch.len());
         }
         if !self.rebuild {
             self.parser.push(
@@ -191,7 +189,6 @@ impl ReaderState {
         Ok(())
     }
     fn rebuild(&mut self, path: &Path, offset: u64) -> Result<()> {
-        let allowed: HashSet<_> = self.main.iter().cloned().collect();
         let mut options = fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -206,7 +203,6 @@ impl ReaderState {
         self.parser = Parser {
             context: self.parser.context.clone(),
             summary_only: self.parser.summary_only,
-            retain_probe_events: self.parser.retain_probe_events,
             ..Default::default()
         };
         loop {
@@ -222,7 +218,7 @@ impl ReaderState {
                     self.parser.push(
                         &value,
                         position,
-                        Some(&allowed),
+                        Some(&self.branch),
                         Some((path, line_offset, line.len())),
                     );
                     ensure!(
@@ -239,311 +235,163 @@ impl ReaderState {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct ClaudeProbeSnapshot {
-    pub(super) id: String,
-    pub(super) title: String,
-    pub(super) cwd: String,
-    pub(super) cwds: Vec<String>,
-    pub(super) version: String,
-    pub(super) updated_at: Option<String>,
-    pub(super) message_count: usize,
-    pub(super) last_message: Option<String>,
-    pub(super) issues: Vec<String>,
-    pub(super) has_fatal_issues: bool,
-    pub(super) has_partial_tail: bool,
-    pub(super) warnings: Vec<String>,
-    pub(super) last_turn_at: Option<i64>,
-    pub(super) last_terminal_at: Option<i64>,
-    pub(super) turn_open: bool,
-    pub(super) has_open_questions: bool,
-    pub(super) saw_sidechain: bool,
-    pub(super) saw_primary: bool,
-    pub(super) native_events: Vec<crate::native_probe::NativeTurnEvent>,
-    pub(super) prompts: HashMap<String, ClaudePrompt>,
-    pub(super) current_turn: Option<String>,
-    pub(super) turn_calls: Vec<ClaudeToolCall>,
-    pub(super) background: ClaudeBackground,
-    pub(super) record_count: u64,
-    pub(super) settled_count: u64,
-}
+/// Reads everything but the visible history.
+struct LightState(ReaderState);
 
-impl ClaudeProbeSnapshot {
-    fn from_parsed(parsed: &Parsed) -> Self {
-        Self {
-            id: parsed.id.clone(),
-            title: parsed.title.clone(),
-            cwd: parsed.cwd.clone(),
-            cwds: parsed.cwds.clone(),
-            version: parsed.version.clone(),
-            updated_at: parsed.updated_at.clone(),
-            message_count: parsed.message_count,
-            last_message: parsed.last_message.clone(),
-            issues: parsed.issues.clone(),
-            has_fatal_issues: parsed.has_fatal_issues,
-            has_partial_tail: parsed.has_partial_tail,
-            warnings: parsed.warnings.clone(),
-            last_turn_at: parsed.last_turn_at,
-            last_terminal_at: parsed.last_terminal_at,
-            turn_open: parsed.turn_open,
-            has_open_questions: parsed.has_open_questions,
-            saw_sidechain: parsed.saw_sidechain,
-            saw_primary: parsed.saw_primary,
-            native_events: parsed.native_events.clone(),
-            prompts: parsed.prompts.clone(),
-            current_turn: parsed.current_turn.clone(),
-            turn_calls: parsed.turn_calls.clone(),
-            background: parsed.background.clone(),
-            record_count: parsed.record_count,
-            settled_count: parsed.settled_count,
-        }
-    }
-
-    pub(super) fn to_summary_parsed(&self) -> Parsed {
-        Parsed {
-            id: self.id.clone(),
-            title: self.title.clone(),
-            cwd: self.cwd.clone(),
-            cwds: self.cwds.clone(),
-            version: self.version.clone(),
-            updated_at: self.updated_at.clone(),
-            message_count: self.message_count,
-            last_message: self.last_message.clone(),
-            issues: self.issues.clone(),
-            has_fatal_issues: self.has_fatal_issues,
-            has_partial_tail: self.has_partial_tail,
-            warnings: self.warnings.clone(),
-            last_turn_at: self.last_turn_at,
-            last_terminal_at: self.last_terminal_at,
-            turn_open: self.turn_open,
-            has_open_questions: self.has_open_questions,
-            saw_sidechain: self.saw_sidechain,
-            saw_primary: self.saw_primary,
+impl Default for LightState {
+    fn default() -> Self {
+        Self(ReaderState {
+            parser: Parser {
+                summary_only: true,
+                ..Default::default()
+            },
             ..Default::default()
-        }
-    }
-}
-
-struct ProbeReaderState {
-    inner: ReaderState,
-    snapshot: Option<Arc<ClaudeProbeSnapshot>>,
-}
-
-impl Default for ProbeReaderState {
-    fn default() -> Self {
-        Self {
-            inner: ReaderState {
-                parser: Parser {
-                    summary_only: true,
-                    retain_probe_events: true,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            snapshot: None,
-        }
-    }
-}
-
-struct SummaryReaderState {
-    inner: ReaderState,
-    snapshot: Option<Arc<Parsed>>,
-}
-
-impl Default for SummaryReaderState {
-    fn default() -> Self {
-        Self {
-            inner: ReaderState {
-                parser: Parser {
-                    summary_only: true,
-                    retain_probe_events: false,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            snapshot: None,
-        }
+        })
     }
 }
 
 static DETAIL_CACHE: crate::jsonl_cache::JsonlCache<ReaderState> =
     crate::jsonl_cache::JsonlCache::new(crate::resource_limits::CLAUDE_DETAIL_CACHE_BYTES)
         .with_line_limit(crate::resource_limits::CLAUDE_LINE_BYTES);
-static PROBE_DETAIL_CACHE: crate::jsonl_cache::JsonlCache<ProbeReaderState> =
+/// Parser state of the sessions that still grow.
+static LIGHT_STATES: crate::jsonl_cache::JsonlCache<LightState> =
     crate::jsonl_cache::JsonlCache::new(crate::resource_limits::NATIVE_PROBE_CACHE_BYTES)
         .with_line_limit(crate::resource_limits::CLAUDE_LINE_BYTES);
-static PROBE_CACHE: crate::read_cache::ReadCache<(
-    bool,
-    crate::native_probe::NativeStreamSnapshot,
-)> = crate::read_cache::ReadCache::new(crate::resource_limits::NATIVE_PROBE_CACHE_BYTES)
-    .with_entry_limit(crate::resource_limits::CLAUDE_SUMMARY_ENTRIES)
-    .with_native_metadata();
-
-static SUMMARY_CACHE: crate::jsonl_cache::JsonlCache<SummaryReaderState> =
-    crate::jsonl_cache::JsonlCache::new(crate::resource_limits::CLAUDE_SUMMARY_CACHE_BYTES)
+/// Every session as the notification scan reads it.
+static SCAN_CACHE: crate::read_cache::ReadCache<Parsed> =
+    crate::read_cache::ReadCache::new(crate::resource_limits::NATIVE_PROBE_CACHE_BYTES)
         .with_entry_limit(usize::MAX)
-        .with_line_limit(crate::resource_limits::CLAUDE_LINE_BYTES);
+        .with_native_metadata();
+/// Every session as a list row, without the answers that fill [`SCAN_CACHE`].
+static LIST_CACHE: crate::read_cache::ReadCache<Parsed> =
+    crate::read_cache::ReadCache::new(crate::resource_limits::CLAUDE_SUMMARY_CACHE_BYTES)
+        .with_entry_limit(usize::MAX)
+        .with_native_metadata();
 
 pub(crate) fn evict_idle_detail_cache(max_idle: std::time::Duration) {
     DETAIL_CACHE.evict_idle(max_idle);
-    PROBE_DETAIL_CACHE.evict_idle(max_idle);
-    PROBE_CACHE.evict_idle(max_idle);
-    SUMMARY_CACHE.evict_idle(max_idle);
+    LIGHT_STATES.evict_idle(max_idle);
+    SCAN_CACHE.evict_idle(max_idle);
+    LIST_CACHE.evict_idle(max_idle);
     super::activity::evict_idle_cache(max_idle);
     super::evict_idle_located_sessions(max_idle);
 }
 
-pub(super) fn read_probe_snapshot(path: &Path) -> Result<Arc<ClaudeProbeSnapshot>> {
-    if DETAIL_CACHE.has_entry(path, "") {
-        if let Ok(parsed) = read(path) {
-            return Ok(Arc::new(ClaudeProbeSnapshot::from_parsed(&parsed)));
-        }
-    }
-    PROBE_DETAIL_CACHE.read(
+/// The session without its visible history.
+pub(super) fn read_light(path: &Path) -> Result<Parsed> {
+    LIGHT_STATES.read(
         path,
-        |size| {
-            ensure!(size <= MAX_BYTES, "Claude 会话超出 512 MiB 读取上限");
-            Ok(0)
-        },
+        check_size,
         false,
-        |state, line, _, offset| state.inner.push(path, line, offset, &ReadContext::Main),
-        |state, info| {
-            if info.changed || state.snapshot.is_none() {
-                if state.inner.rebuild {
-                    state.inner.rebuild(path, info.offset)?;
-                }
-                let parsed = state.inner.parser.snapshot(
-                    path,
-                    state.inner.issues.clone(),
-                    info.partial,
-                    state.inner.records as u64,
-                );
-                let snap = ClaudeProbeSnapshot::from_parsed(&parsed);
-                state.inner.weight = 512
-                    + (snap.id.capacity()
-                        + snap.title.capacity()
-                        + snap.cwd.capacity()
-                        + snap.cwds.iter().map(String::capacity).sum::<usize>()
-                        + snap.issues.iter().map(String::capacity).sum::<usize>()
-                        + snap
-                            .native_events
-                            .iter()
-                            .map(|e| 160 + e.turn_id.capacity() + e.body.capacity())
-                            .sum::<usize>()
-                        + snap
-                            .prompts
-                            .keys()
-                            .map(|k| 96 + k.capacity())
-                            .sum::<usize>()
-                        + snap
-                            .turn_calls
-                            .iter()
-                            .map(ClaudeToolCall::weight)
-                            .sum::<usize>()) as u64
-                    + state.inner.retained_records as u64 * 96;
-                state.snapshot = Some(Arc::new(snap));
+        |state, line, _, offset| state.0.push(path, line, offset, &ReadContext::Main),
+        |LightState(state), info| {
+            if state.rebuild {
+                state.rebuild(path, info.offset)?;
             }
-            Ok(state.snapshot.as_ref().expect("probe snapshot").clone())
-        },
-        |state| state.inner.weight,
-    )
-}
-
-fn probe_snapshot_entry(
-    path: &Path,
-    projects_root: &Path,
-) -> Result<Arc<(bool, crate::native_probe::NativeStreamSnapshot)>> {
-    PROBE_CACHE.read(
-        path,
-        |(_, snapshot), _| {
-            512 + (snapshot.id.len()
-                + snapshot.session_key.len()
-                + snapshot.title.len()
-                + snapshot.identity.len()
-                + snapshot
-                    .events
-                    .iter()
-                    .map(|e| 256 + e.turn_id.len() + e.body.len())
-                    .sum::<usize>()) as u64
-        },
-        || {
-            let parsed = read_probe_snapshot(path)?;
-            let sidechain_only = parsed.saw_sidechain && !parsed.saw_primary;
-            if sidechain_only {
-                return Ok((
-                    true,
-                    crate::native_probe::NativeStreamSnapshot {
-                        provider: crate::native_probe::NativeProvider::Claude,
-                        session_key: String::new(),
-                        id: String::new(),
-                        title: String::new(),
-                        identity: String::new(),
-                        record_count: 0,
-                        settled_count: 0,
-                        events: Arc::default(),
-                    },
-                ));
-            }
-            ensure!(
-                parsed.issues.is_empty(),
-                "Claude notification transcript contains corrupt records"
+            let parsed = state.parser.snapshot(
+                path,
+                state.issues.clone(),
+                info.partial,
+                state.records as u64,
             );
-            Ok((
-                false,
-                crate::native_probe::NativeStreamSnapshot {
-                    provider: crate::native_probe::NativeProvider::Claude,
-                    session_key: super::key_for(projects_root, path, &parsed.id),
-                    id: parsed.id.clone(),
-                    title: crate::native_probe::notification_title(
-                        &parsed.title,
-                        &parsed.id,
-                        &parsed.cwd,
-                    ),
-                    identity: crate::native_probe::file_identity(path)?,
-                    record_count: parsed.record_count,
-                    settled_count: parsed.settled_count,
-                    events: parsed.native_events.clone().into(),
-                },
-            ))
+            state.weight = light_weight(&parsed) + state.retained_records as u64 * 96;
+            Ok(parsed)
+        },
+        |state| state.0.weight,
+    )
+}
+
+/// Only what the notification scan and a list row need.
+pub(super) fn scanned(path: &Path) -> Result<Arc<Parsed>> {
+    SCAN_CACHE.read(
+        path,
+        |parsed, _| light_weight(parsed),
+        || {
+            Ok(Parsed {
+                prompts: HashMap::new(),
+                turn_calls: Vec::new(),
+                background: ClaudeBackground::default(),
+                ..read_light(path)?
+            })
         },
     )
 }
 
+/// Only what a list row needs.
+pub(super) fn summary(path: &Path) -> Result<Arc<Parsed>> {
+    LIST_CACHE.read(
+        path,
+        |parsed, _| light_weight(parsed),
+        || {
+            Ok(Parsed {
+                native_events: Arc::default(),
+                ..(*scanned(path)?).clone()
+            })
+        },
+    )
+}
+
+/// Approximate bytes a session holds besides its visible history.
+fn light_weight(parsed: &Parsed) -> u64 {
+    let strings = [&parsed.id, &parsed.title, &parsed.cwd, &parsed.version];
+    let optional = [&parsed.updated_at, &parsed.last_message];
+    let lists = [&parsed.cwds, &parsed.issues, &parsed.warnings];
+    let events = parsed.native_events.iter();
+    let calls = parsed.turn_calls.iter();
+    512 + (strings.into_iter().map(String::capacity).sum::<usize>()
+        + optional
+            .into_iter()
+            .flatten()
+            .chain(lists.into_iter().flatten())
+            .map(String::capacity)
+            .sum::<usize>()
+        + events
+            .map(|event| 160 + event.turn_id.capacity() + event.body.capacity())
+            .sum::<usize>()
+        + parsed
+            .prompts
+            .iter()
+            .map(|(id, prompt)| 112 + id.capacity() + prompt.turn_id.capacity())
+            .sum::<usize>()
+        + calls.map(ClaudeToolCall::weight).sum::<usize>()) as u64
+}
+
+fn check_size(size: u64) -> Result<u64> {
+    ensure!(size <= MAX_BYTES, "Claude 会话超出 512 MiB 读取上限");
+    Ok(0)
+}
+
+/// `None` for a transcript that only holds delegated work.
 pub(super) fn probe_snapshot_if_primary(
     path: &Path,
     projects_root: &Path,
 ) -> Result<Option<crate::native_probe::NativeStreamSnapshot>> {
-    let entry = probe_snapshot_entry(path, projects_root)?;
-    if entry.0 {
-        Ok(None)
-    } else {
-        Ok(Some(entry.1.clone()))
+    let parsed = scanned(path)?;
+    if parsed.saw_sidechain && !parsed.saw_primary {
+        return Ok(None);
     }
+    probe_snapshot(path, projects_root, &parsed).map(Some)
 }
 
 pub(super) fn probe_snapshot(
     path: &Path,
     projects_root: &Path,
+    parsed: &Parsed,
 ) -> Result<crate::native_probe::NativeStreamSnapshot> {
-    let entry = probe_snapshot_entry(path, projects_root)?;
-    if entry.0 {
-        let parsed = read_probe_snapshot(path)?;
-        ensure!(
-            parsed.issues.is_empty(),
-            "Claude notification transcript contains corrupt records"
-        );
-        return Ok(crate::native_probe::NativeStreamSnapshot {
-            provider: crate::native_probe::NativeProvider::Claude,
-            session_key: super::key_for(projects_root, path, &parsed.id),
-            id: parsed.id.clone(),
-            title: crate::native_probe::notification_title(&parsed.title, &parsed.id, &parsed.cwd),
-            identity: crate::native_probe::file_identity(path)?,
-            record_count: parsed.record_count,
-            settled_count: parsed.settled_count,
-            events: parsed.native_events.clone().into(),
-        });
-    }
-    Ok(entry.1.clone())
+    ensure!(
+        parsed.issues.is_empty(),
+        "Claude notification transcript contains corrupt records"
+    );
+    Ok(crate::native_probe::NativeStreamSnapshot {
+        provider: crate::native_probe::NativeProvider::Claude,
+        session_key: super::key_for(projects_root, path),
+        id: parsed.id.clone(),
+        title: crate::native_probe::notification_title(&parsed.title, &parsed.id, &parsed.cwd),
+        identity: crate::native_probe::file_identity(path)?,
+        record_count: parsed.record_count,
+        settled_count: parsed.record_count,
+        events: parsed.native_events.clone(),
+    })
 }
 
 pub(super) fn read(path: &Path) -> Result<Arc<Parsed>> {
@@ -557,10 +405,7 @@ pub(super) fn read_context(path: &Path, context: &ReadContext) -> Result<Arc<Par
     };
     DETAIL_CACHE.read_scoped(
         (path, &scope),
-        |size| {
-            ensure!(size <= MAX_BYTES, "Claude 会话超出 512 MiB 读取上限");
-            Ok(0)
-        },
+        check_size,
         false,
         |state, line, _, offset| state.push(path, line, offset, context),
         |state, info| {
@@ -697,85 +542,6 @@ pub(super) fn read_context(path: &Path, context: &ReadContext) -> Result<Arc<Par
             Ok(state.snapshot.clone())
         },
         |state| state.weight,
-    )
-}
-
-pub(super) fn summary(path: &Path) -> Result<Arc<Parsed>> {
-    // A list may contain many more sources than the body cache can retain.
-    // Keep only summary fields here, and never insert cold list items into DETAIL_CACHE.
-    if !SUMMARY_CACHE.has_entry(path, "") {
-        if DETAIL_CACHE.has_entry(path, "") {
-            if let Ok(parsed) = read(path) {
-                return Ok(Arc::new(Parsed {
-                    id: parsed.id.clone(),
-                    title: parsed.title.clone(),
-                    cwd: parsed.cwd.clone(),
-                    cwds: parsed.cwds.clone(),
-                    version: parsed.version.clone(),
-                    updated_at: parsed.updated_at.clone(),
-                    message_count: parsed.message_count,
-                    last_message: parsed.last_message.clone(),
-                    issues: parsed.issues.clone(),
-                    has_fatal_issues: parsed.has_fatal_issues,
-                    has_partial_tail: parsed.has_partial_tail,
-                    warnings: parsed.warnings.clone(),
-                    last_turn_at: parsed.last_turn_at,
-                    last_terminal_at: parsed.last_terminal_at,
-                    turn_open: parsed.turn_open,
-                    has_open_questions: parsed.has_open_questions,
-                    saw_sidechain: parsed.saw_sidechain,
-                    saw_primary: parsed.saw_primary,
-                    ..Default::default()
-                }));
-            }
-        }
-        if PROBE_DETAIL_CACHE.has_entry(path, "") {
-            if let Ok(snap) = read_probe_snapshot(path) {
-                return Ok(Arc::new(snap.to_summary_parsed()));
-            }
-        }
-    }
-    SUMMARY_CACHE.read(
-        path,
-        |size| {
-            ensure!(size <= MAX_BYTES, "Claude 会话超出 512 MiB 读取上限");
-            Ok(0)
-        },
-        false,
-        |state, line, _, offset| state.inner.push(path, line, offset, &ReadContext::Main),
-        |state, info| {
-            if info.changed || state.snapshot.is_none() {
-                if state.inner.rebuild {
-                    state.inner.rebuild(path, info.offset)?;
-                }
-                let mut parsed = state.inner.parser.snapshot(
-                    path,
-                    state.inner.issues.clone(),
-                    info.partial,
-                    state.inner.records as u64,
-                );
-                parsed.events = Arc::default();
-                parsed.native_events.clear();
-                parsed.prompts.clear();
-                parsed.agent_names.clear();
-                state.inner.weight = 512
-                    + (parsed.id.capacity()
-                        + parsed.title.capacity()
-                        + parsed.cwd.capacity()
-                        + parsed.cwds.iter().map(String::capacity).sum::<usize>()
-                        + parsed.version.capacity()
-                        + parsed.updated_at.as_ref().map_or(0, String::capacity)
-                        + parsed.last_message.as_ref().map_or(0, String::capacity)
-                        + parsed.issues.iter().map(String::capacity).sum::<usize>()
-                        + parsed.warnings.iter().map(String::capacity).sum::<usize>())
-                        as u64
-                    + state.inner.parser.seen.len() as u64 * 48
-                    + state.inner.main.len() as u64 * 40;
-                state.snapshot = Some(Arc::new(parsed));
-            }
-            Ok(state.snapshot.as_ref().expect("summary snapshot").clone())
-        },
-        |state| state.inner.weight,
     )
 }
 
@@ -1041,7 +807,6 @@ enum SeenUuid {
 struct Parser {
     context: ReadContext,
     summary_only: bool,
-    retain_probe_events: bool,
     detail_limit_exceeded: bool,
     saw_any_event: bool,
     summary_message_count: usize,
@@ -1055,6 +820,7 @@ struct Parser {
     calls: HashMap<String, usize>,
     pending: HashSet<String>,
     questions: HashMap<String, crate::native_probe::NativeTurnEvent>,
+    native_events: Vec<crate::native_probe::NativeTurnEvent>,
     turn_calls: Vec<ClaudeToolCall>,
     permission_calls: HashMap<String, String>,
     seen: HashMap<String, SeenUuid>,
@@ -1121,7 +887,7 @@ impl Parser {
         &mut self,
         record: &Value,
         position: usize,
-        allowed: Option<&HashSet<String>>,
+        branch: Option<&HashMap<String, usize>>,
         source_span: Option<(&Path, u64, usize)>,
     ) {
         let is_sidechain_record = record.get("isSidechain").and_then(Value::as_bool) == Some(true)
@@ -1144,7 +910,7 @@ impl Parser {
         let uuid = field(record, "uuid");
         if matches!(kind, "user" | "assistant")
             && !uuid.is_empty()
-            && allowed.is_some_and(|allowed| !allowed.contains(uuid))
+            && branch.is_some_and(|branch| !branch.contains_key(uuid))
         {
             return;
         }
@@ -1294,12 +1060,6 @@ impl Parser {
             | "cost-state" => {
                 self.read_auxiliary(record, key, kind);
             }
-            "progress" | "hook_progress" | "mcp_progress" | "tool_progress"
-            | "rate_limit_event" | "telemetry" | "heartbeat" | "stream-event" | "last-prompt"
-            | "agent-name" | "tag" | "pr-link" | "saved_hook_context" | "mode"
-            | "permission-mode" | "api-request-shape" | "api-request-blob" | "api-request"
-            | "api-request-route" | "agent-setting" | "continued-in" | "tools-used"
-            | "session-owner" | "data-flow-records" | "derived-from" => {}
             _ => {
                 if self.summary_only {
                     self.saw_any_event = true;
@@ -1373,9 +1133,7 @@ impl Parser {
             entry.ambiguous |= entry.turn_id != key;
         }
         self.turn = Some(key.to_owned());
-        self.parsed
-            .native_events
-            .retain(|event| event.kind != "failure");
+        self.native_events.retain(|event| event.kind != "failure");
         self.parsed.turn_open = true;
         self.parsed.last_turn_at = millis(field(record, "timestamp"));
         self.pending.clear();
@@ -1407,7 +1165,7 @@ impl Parser {
             && record.get("is_error").and_then(Value::as_bool) == Some(false);
         if subtype == "success" && stop_reason.is_some_and(|reason| !terminal_stop_reason(reason)) {
             self.clear_final_answer();
-            self.parsed.native_events.retain(|event| {
+            self.native_events.retain(|event| {
                 event.kind != "completion" || Some(&event.turn_id) != self.turn.as_ref()
             });
             self.parsed.turn_open = self.turn.is_some();
@@ -1467,14 +1225,10 @@ impl Parser {
                 record,
                 position,
                 "failure",
-                if self.summary_only && !self.retain_probe_events {
-                    String::new()
-                } else {
-                    record
-                        .get("errors")
-                        .map(printable)
-                        .unwrap_or_else(|| subtype.into())
-                },
+                record
+                    .get("errors")
+                    .map(printable)
+                    .unwrap_or_else(|| subtype.into()),
             );
         }
     }
@@ -1486,8 +1240,7 @@ impl Parser {
                 // The turn ended while native agents, workflows, or user questions
                 // are still pending; this terminal turn is not the thread's end.
                 if let Some(turn) = self.turn.clone() {
-                    self.parsed
-                        .native_events
+                    self.native_events
                         .retain(|event| !(event.kind == "completion" && event.turn_id == turn));
                 }
                 self.parsed.turn_open = true;
@@ -1650,8 +1403,7 @@ impl Parser {
             self.parsed.last_terminal_at =
                 Some(self.parsed.last_terminal_at.map_or(ts, |prev| prev.max(ts)));
         }
-        self.parsed
-            .native_events
+        self.native_events
             .retain(|event| Some(&event.turn_id) != self.turn.as_ref());
         self.turn = None;
         self.last_stop_reason.clear();
@@ -1875,15 +1627,9 @@ impl Parser {
         {
             issues.push("会话尾行尚未写完，请稍后刷新".into());
         }
-        let keep_probe = !self.summary_only || self.retain_probe_events;
-        let native_events = if !keep_probe {
-            Vec::new()
-        } else {
-            let mut evs = self.parsed.native_events.clone();
-            evs.extend(self.questions.values().cloned());
-            evs.sort_by_key(|e| e.position);
-            evs
-        };
+        let mut native_events = self.native_events.clone();
+        native_events.extend(self.questions.values().cloned());
+        native_events.sort_by_key(|e| e.position);
         Parsed {
             agent_names: if self.summary_only {
                 HashMap::new()
@@ -1911,17 +1657,12 @@ impl Parser {
             has_open_questions: !self.questions.is_empty(),
             saw_sidechain: self.parsed.saw_sidechain,
             saw_primary: self.parsed.saw_primary,
-            native_events,
-            prompts: if !keep_probe {
-                HashMap::new()
-            } else {
-                self.parsed.prompts.clone()
-            },
+            native_events: native_events.into(),
+            prompts: self.parsed.prompts.clone(),
             current_turn: self.turn.clone(),
             turn_calls: self.turn_calls.clone(),
             background: self.parsed.background.clone(),
             record_count,
-            settled_count: record_count,
         }
     }
 
@@ -1932,7 +1673,7 @@ impl Parser {
         let (Some(turn), Some(timestamp_ms)) = (&self.turn, ended_ms) else {
             return;
         };
-        let events = &self.parsed.native_events;
+        let events = &self.native_events;
         if body.trim().is_empty() || events.iter().any(|e| e.turn_id == *turn && e.kind == kind) {
             return;
         }
@@ -1945,8 +1686,8 @@ impl Parser {
             timestamp_ms,
             background: kind == "completion" && self.parsed.background.any(timestamp_ms),
         };
-        self.parsed.native_events.retain(|e| e.turn_id != *turn);
-        self.parsed.native_events.push(event);
+        self.native_events.retain(|e| e.turn_id != *turn);
+        self.native_events.push(event);
     }
 
     fn execution_activity(&mut self, record: &Value, position: usize, api_error: bool) {
@@ -1961,8 +1702,7 @@ impl Parser {
             }
         }
         if api_error {
-            self.parsed
-                .native_events
+            self.native_events
                 .retain(|event| Some(&event.turn_id) != self.turn.as_ref());
             self.parsed.turn_open = self.turn.is_some();
         }
