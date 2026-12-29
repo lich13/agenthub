@@ -737,53 +737,73 @@ use crate::file_stamp::{FileStamp, SqliteReadStampPair, StampedCache, WalReadSta
 static CONV_DB_META_CACHE: StampedCache<SqliteReadStampPair, Option<ConvDbMetadata>> =
     StampedCache::new(512, 4 * 1024 * 1024);
 
+/// The reply that ended a turn.
 #[derive(Clone)]
-struct CachedTranscriptPlanner {
+struct OfflineReply {
     pos: u64,
     ts_ms: Option<i64>,
-    reply_non_empty: bool,
-    safe_reply_body: String,
-    detected_question: Option<String>,
+    /// Redacted text; empty when the reply said nothing.
+    body: String,
+    question: Option<String>,
     artifact_feedback: Option<String>,
 }
 
-#[derive(Clone)]
-struct CachedTranscriptTurnSummary {
-    has_subagent_reminder: bool,
+/// The latest turn as a transcript or, without one, the conversation database
+/// records it. Positions count records from 1.
+#[derive(Clone, Default)]
+struct OfflineTurn {
+    is_subagent: bool,
     record_count: u64,
     first_created_at: Option<String>,
     file_mtime_ms: Option<i64>,
     turn_start: usize,
-    last_substantive_pos: Option<u64>,
-    last_substantive_ts_ms: Option<i64>,
-    last_substantive_canceled: bool,
-    last_substantive_terminal_done: bool,
-    has_unsettled_tools: bool,
-    waiting_ask_question: Option<(u64, String, String, Option<i64>)>,
-    failed_target: Option<(u64, Option<i64>, String)>,
-    planner_target: Option<CachedTranscriptPlanner>,
+    /// The last record that says anything, when the source tells.
+    tail_pos: Option<u64>,
+    tail_ts_ms: Option<i64>,
+    canceled: bool,
+    question: Option<(u64, String, String, Option<i64>)>,
+    failure: Option<(u64, Option<i64>, String)>,
+    /// Present only if the turn ended with it.
+    reply: Option<OfflineReply>,
 }
 
-#[derive(Clone)]
-struct CachedDbPlanner {
-    pos: u64,
-    reply_non_empty: bool,
-    safe_reply_body: String,
-    detected_question: Option<String>,
+impl OfflineReply {
+    fn from_text(text: &str) -> Self {
+        Self {
+            pos: 0,
+            ts_ms: None,
+            body: if text.trim().is_empty() {
+                String::new()
+            } else {
+                safe_probe_text(text)
+            },
+            question: crate::codex::assistant_feedback_request(text).map(|q| safe_probe_text(&q)),
+            artifact_feedback: None,
+        }
+    }
 }
 
-#[derive(Clone)]
-struct CachedDbStepsTurnSummary {
-    record_count: u64,
-    turn_start: usize,
-    last_status_canceled: bool,
-    failed_body: String,
-    terminal_planner: Option<CachedDbPlanner>,
+impl OfflineTurn {
+    fn weight(turn: &Option<Self>) -> u64 {
+        let text = |value: &Option<String>| value.as_ref().map_or(0, String::len);
+        let bytes = turn.as_ref().map_or(0, |turn| {
+            text(&turn.first_created_at)
+                + turn
+                    .question
+                    .as_ref()
+                    .map_or(0, |(_, a, b, _)| a.len() + b.len())
+                + turn.failure.as_ref().map_or(0, |(_, _, b)| b.len())
+                + turn.reply.as_ref().map_or(0, |reply| {
+                    reply.body.len() + text(&reply.question) + text(&reply.artifact_feedback)
+                })
+        });
+        256 + bytes as u64
+    }
 }
 
-static OFFLINE_TRANSCRIPT_CACHE: StampedCache<FileStamp, Option<CachedTranscriptTurnSummary>> =
+static OFFLINE_TRANSCRIPT_CACHE: StampedCache<FileStamp, Option<OfflineTurn>> =
     StampedCache::new(512, 8 * 1024 * 1024);
-static OFFLINE_DB_STEPS_CACHE: StampedCache<SqliteReadStampPair, Option<CachedDbStepsTurnSummary>> =
+static OFFLINE_DB_STEPS_CACHE: StampedCache<SqliteReadStampPair, Option<OfflineTurn>> =
     StampedCache::new(512, 8 * 1024 * 1024);
 
 pub(crate) fn evict_idle_meta_cache(max_idle: std::time::Duration) {
@@ -1242,7 +1262,7 @@ fn offline_origin_anchor(
 fn inspect_offline_transcript_cached(
     store: &AntigravityPaths,
     id: &str,
-) -> Result<Option<CachedTranscriptTurnSummary>> {
+) -> Result<Option<OfflineTurn>> {
     let logs = store.brain_dir().join(id).join(".system_generated/logs");
     let mut chosen = None;
     for candidate in [
@@ -1270,29 +1290,13 @@ fn inspect_offline_transcript_cached(
     }
     let computed = inspect_offline_transcript_uncached(&chosen)?;
     if FileStamp::of_nofollow(&chosen).as_ref() == Some(&stamp) {
-        let weight = 256
-            + computed.as_ref().map_or(0, |s| {
-                s.first_created_at.as_ref().map_or(0, String::len) as u64
-                    + s.waiting_ask_question
-                        .as_ref()
-                        .map_or(0, |(_, a, b, _)| (a.len() + b.len()) as u64)
-                    + s.failed_target
-                        .as_ref()
-                        .map_or(0, |(_, _, b)| b.len() as u64)
-                    + s.planner_target.as_ref().map_or(0, |p| {
-                        p.safe_reply_body.len() as u64
-                            + p.detected_question.as_ref().map_or(0, String::len) as u64
-                            + p.artifact_feedback.as_ref().map_or(0, String::len) as u64
-                    })
-            });
+        let weight = OfflineTurn::weight(&computed);
         OFFLINE_TRANSCRIPT_CACHE.insert(chosen, stamp, computed.clone(), weight);
     }
     Ok(computed)
 }
 
-fn inspect_offline_transcript_uncached(
-    chosen: &Path,
-) -> Result<Option<CachedTranscriptTurnSummary>> {
+fn inspect_offline_transcript_uncached(chosen: &Path) -> Result<Option<OfflineTurn>> {
     use std::io::{Seek, SeekFrom};
     let mut file = match crate::file_stamp::open_regular_nofollow(chosen) {
         Ok(file) => file,
@@ -1321,20 +1325,9 @@ fn inspect_offline_transcript_uncached(
         .windows(b"<subagent_reminder>".len())
         .any(|w| w == b"<subagent_reminder>");
     if has_subagent_reminder {
-        return Ok(Some(CachedTranscriptTurnSummary {
-            has_subagent_reminder: true,
-            record_count: 0,
-            first_created_at: None,
-            file_mtime_ms: None,
-            turn_start: 0,
-            last_substantive_pos: None,
-            last_substantive_ts_ms: None,
-            last_substantive_canceled: false,
-            last_substantive_terminal_done: false,
-            has_unsettled_tools: false,
-            waiting_ask_question: None,
-            failed_target: None,
-            planner_target: None,
+        return Ok(Some(OfflineTurn {
+            is_subagent: true,
+            ..Default::default()
         }));
     }
     file.seek(SeekFrom::Start(0))?;
@@ -1384,26 +1377,25 @@ fn inspect_offline_transcript_uncached(
     let last_substantive_ts_ms = last_substantive
         .and_then(|(_, r)| r["created_at"].as_str())
         .and_then(parse_valid_timestamp_ms);
-    let last_substantive_canceled = last_substantive.is_some_and(|(_, r)| {
+    let canceled = last_substantive.is_some_and(|(_, r)| {
         matches!(
             r["status"].as_str().unwrap_or(""),
             "CANCELED" | "INTERRUPTED"
         )
     });
-    let last_substantive_terminal_done = last_substantive.is_some_and(|(_, r)| {
+    let ended_with_reply = last_substantive.is_some_and(|(_, r)| {
         matches!(
             r["type"].as_str().unwrap_or(""),
             "PLANNER_RESPONSE" | "FINISH"
         ) && r["status"].as_str().unwrap_or("DONE") == "DONE"
-    });
-    let has_unsettled_tools = turn_rows_have_unsettled_tools(turn_rows);
-    let waiting_ask_question = turn_rows.iter().enumerate().rev().find_map(|(i, r)| {
+    }) && !turn_rows_have_unsettled_tools(turn_rows);
+    let question = turn_rows.iter().enumerate().rev().find_map(|(i, r)| {
         let (call_id, body) = extract_ask_question_from_row(r, turn_start + i)?;
         let pos = (turn_start + i + 1) as u64;
         let row_ts = r["created_at"].as_str().and_then(parse_valid_timestamp_ms);
         Some((pos, call_id, safe_probe_text(&body), row_ts))
     });
-    let failed_target = turn_rows
+    let failure = turn_rows
         .iter()
         .enumerate()
         .rev()
@@ -1426,18 +1418,17 @@ fn inspect_offline_transcript_uncached(
             };
             ((turn_start + rel_idx + 1) as u64, ts_ms, body)
         });
-    let planner_target = turn_rows
+    let reply = turn_rows
         .iter()
         .enumerate()
         .rev()
         .find(|(_, r)| r["type"].as_str() == Some("PLANNER_RESPONSE"))
+        .filter(|_| ended_with_reply)
         .map(|(rel_idx, planner)| {
             let ts_ms = planner["created_at"]
                 .as_str()
                 .and_then(parse_valid_timestamp_ms);
             let reply_text = planner["content"].as_str().unwrap_or("");
-            let detected_question =
-                crate::codex::assistant_feedback_request(reply_text).map(|q| safe_probe_text(&q));
             let artifact_feedback =
                 extract_artifact_feedback_summary_from_rows(&turn_rows[..=rel_idx]).map(|fb| {
                     if fb.is_empty() {
@@ -1446,41 +1437,32 @@ fn inspect_offline_transcript_uncached(
                         safe_probe_text(&fb)
                     }
                 });
-            let reply_non_empty = !reply_text.trim().is_empty();
-            CachedTranscriptPlanner {
+            OfflineReply {
                 pos: (turn_start + rel_idx + 1) as u64,
                 ts_ms,
-                reply_non_empty,
-                safe_reply_body: if reply_non_empty {
-                    safe_probe_text(reply_text)
-                } else {
-                    String::new()
-                },
-                detected_question,
                 artifact_feedback,
+                ..OfflineReply::from_text(reply_text)
             }
         });
-    Ok(Some(CachedTranscriptTurnSummary {
-        has_subagent_reminder: false,
+    Ok(Some(OfflineTurn {
+        is_subagent: false,
         record_count,
         first_created_at,
         file_mtime_ms,
         turn_start,
-        last_substantive_pos,
-        last_substantive_ts_ms,
-        last_substantive_canceled,
-        last_substantive_terminal_done,
-        has_unsettled_tools,
-        waiting_ask_question,
-        failed_target,
-        planner_target,
+        tail_pos: last_substantive_pos,
+        tail_ts_ms: last_substantive_ts_ms,
+        canceled,
+        question,
+        failure,
+        reply,
     }))
 }
 
 fn inspect_offline_db_steps_cached(
     store: &AntigravityPaths,
     id: &str,
-) -> Result<Option<CachedDbStepsTurnSummary>> {
+) -> Result<Option<OfflineTurn>> {
     let db_path = store.conversations_dir().join(format!("{id}.db"));
     match fs::symlink_metadata(&db_path) {
         Ok(meta) if meta.is_file() => {}
@@ -1496,20 +1478,13 @@ fn inspect_offline_db_steps_cached(
     }
     let computed = inspect_offline_db_steps_uncached(&db_path)?;
     if FileStamp::sqlite_read_pair(&db_path).as_ref() == Some(&stamp) {
-        let weight = 256
-            + computed.as_ref().map_or(0, |s| {
-                s.failed_body.len() as u64
-                    + s.terminal_planner.as_ref().map_or(0, |p| {
-                        p.safe_reply_body.len() as u64
-                            + p.detected_question.as_ref().map_or(0, String::len) as u64
-                    })
-            });
+        let weight = OfflineTurn::weight(&computed);
         OFFLINE_DB_STEPS_CACHE.insert(db_path, stamp, computed.clone(), weight);
     }
     Ok(computed)
 }
 
-fn inspect_offline_db_steps_uncached(db_path: &Path) -> Result<Option<CachedDbStepsTurnSummary>> {
+fn inspect_offline_db_steps_uncached(db_path: &Path) -> Result<Option<OfflineTurn>> {
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1557,7 +1532,7 @@ fn inspect_offline_db_steps_uncached(db_path: &Path) -> Result<Option<CachedDbSt
         let blob = blob_ref.as_bytes().unwrap_or(&[]);
 
         if offset == 0 {
-            last_status_canceled = status == 4;
+            last_status_canceled = matches!(status, 4 | 6);
             terminal_db_tail = matches!(st, 15 | 16) && status == 3;
         }
         if latest_failed.is_none() && (st == 17 || status == 7) {
@@ -1590,33 +1565,19 @@ fn inspect_offline_db_steps_uncached(db_path: &Path) -> Result<Option<CachedDbSt
         .filter(|(err_off, _)| *err_off <= max_offset)
         .and_then(|(_, txt)| txt)
         .unwrap_or_else(|| "主回合未能完成，请打开 Antigravity 查看详情。".into());
-    let terminal_planner = if terminal_db_tail {
-        latest_planner
-            .filter(|(plan_off, _)| *plan_off <= max_offset)
-            .map(|(plan_off, reply)| {
-                let detected_question =
-                    crate::codex::assistant_feedback_request(&reply).map(|q| safe_probe_text(&q));
-                let reply_non_empty = !reply.trim().is_empty();
-                CachedDbPlanner {
-                    pos: (total - plan_off) as u64,
-                    reply_non_empty,
-                    safe_reply_body: if reply_non_empty {
-                        safe_probe_text(&reply)
-                    } else {
-                        String::new()
-                    },
-                    detected_question,
-                }
-            })
-    } else {
-        None
-    };
-    Ok(Some(CachedDbStepsTurnSummary {
+    let reply = latest_planner
+        .filter(|(plan_off, _)| *plan_off <= max_offset)
+        .map(|(plan_off, text)| OfflineReply {
+            pos: (total - plan_off) as u64,
+            ..OfflineReply::from_text(&text)
+        });
+    Ok(Some(OfflineTurn {
         record_count: total as u64,
         turn_start,
-        last_status_canceled,
-        failed_body,
-        terminal_planner,
+        canceled: last_status_canceled,
+        failure: Some((total as u64, None, failed_body)),
+        reply,
+        ..Default::default()
     }))
 }
 
@@ -1704,9 +1665,11 @@ pub(crate) fn build_offline_stream_snapshot_with_raw_checked(
     }
 
     let transcript = inspect_offline_transcript_cached(store, id)?;
-    if transcript.as_ref().is_some_and(|t| t.has_subagent_reminder)
-        || (transcript.is_none() && transcript_has_subagent_reminder(store, id))
-    {
+    let is_subagent = match &transcript {
+        Some(turn) => turn.is_subagent,
+        None => transcript_has_subagent_reminder(store, id),
+    };
+    if is_subagent {
         return Ok(None);
     }
 
@@ -1748,257 +1711,124 @@ pub(crate) fn build_offline_stream_snapshot_with_raw_checked(
         .or_else(|| transcript.as_ref().and_then(|t| t.file_mtime_ms))
         .or_else(|| file_mtime_ms(&store.canonical_path(id)).and_then(valid_epoch_ms));
 
-    if let Some(t) = &transcript {
-        if t.record_count > 0 {
-            let record_count = t.record_count;
-            if summary.archived {
-                return Ok(Some(NativeStreamSnapshot {
-                    provider: NativeProvider::Antigravity,
-                    session_key: id.into(),
-                    id: id.into(),
-                    title,
-                    identity,
-                    record_count,
-                    settled_count: record_count,
-                    events: Vec::new().into(),
-                }));
-            }
-            let turn_start = t.turn_start;
-            let canceled = raw_summary.is_some_and(ParsedRawSummary::is_user_canceled_or_killed)
-                || t.last_substantive_canceled;
-
-            let mut events = Vec::new();
-            let settled_count = match summary.status.as_str() {
-                "running" => turn_start as u64,
-                "waiting" => {
-                    let ts_ms = t.last_substantive_ts_ms.or(fallback_ts_ms);
-                    if let Some(timestamp_ms) = ts_ms {
-                        if let Some(ws) = raw_summary.and_then(|r| r.waiting_steps.last()) {
-                            events.push(NativeTurnEvent {
-                                prompt_id: None,
-                                position: record_count,
-                                turn_id: format!(
-                                    "cli-wait:{turn_start}:{}:{}",
-                                    ws.step_index, ws.proof_hash
-                                ),
-                                kind: ws.kind.into(),
-                                body: safe_probe_text(&ws.body),
-                                timestamp_ms,
-                                background: false,
-                            });
-                        } else if let Some((pos, call_id, body, row_ts)) = &t.waiting_ask_question {
-                            events.push(NativeTurnEvent {
-                                prompt_id: None,
-                                position: *pos,
-                                turn_id: format!("cli-ask:{turn_start}:{call_id}"),
-                                kind: "reply_needed".into(),
-                                body: body.clone(),
-                                timestamp_ms: row_ts.unwrap_or(timestamp_ms),
-                                background: false,
-                            });
-                        } else {
-                            let pos = t.last_substantive_pos.unwrap_or(record_count);
-                            events.push(NativeTurnEvent {
-                                prompt_id: None,
-                                position: pos,
-                                turn_id: format!("cli-auth:{turn_start}:{pos}"),
-                                kind: "authorization".into(),
-                                body: "操作需要授权，请打开 Antigravity 处理。".into(),
-                                timestamp_ms,
-                                background: false,
-                            });
-                        }
-                    }
-                    turn_start as u64
-                }
-                "failed" => {
-                    if !canceled {
-                        if let Some((pos, err_ts_ms, body)) = &t.failed_target {
-                            if let Some(timestamp_ms) = (*err_ts_ms).or(fallback_ts_ms) {
-                                events.push(NativeTurnEvent {
-                                    prompt_id: None,
-                                    position: *pos,
-                                    turn_id: format!("cli-turn:{turn_start}"),
-                                    kind: "failure".into(),
-                                    body: body.clone(),
-                                    timestamp_ms,
-                                    background: false,
-                                });
-                            }
-                        }
-                    }
-                    record_count
-                }
-                _ => {
-                    let terminal_tail = t.last_substantive_terminal_done && !t.has_unsettled_tools;
-                    if !canceled && terminal_tail {
-                        if let Some(planner) = &t.planner_target {
-                            if let Some(timestamp_ms) = planner.ts_ms.or(fallback_ts_ms) {
-                                let is_reply = summary.status == "reply_needed"
-                                    || planner.detected_question.is_some()
-                                    || planner.artifact_feedback.is_some();
-                                let kind = if is_reply {
-                                    "reply_needed"
-                                } else {
-                                    "completion"
-                                };
-                                let body = if let Some(q) = &planner.detected_question {
-                                    q.clone()
-                                } else if planner.reply_non_empty {
-                                    planner.safe_reply_body.clone()
-                                } else if let Some(fb) = planner
-                                    .artifact_feedback
-                                    .as_deref()
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    fb.to_owned()
-                                } else if is_reply {
-                                    "需要回复或确认计划，请打开 Antigravity 处理。".into()
-                                } else {
-                                    String::new()
-                                };
-                                events.push(NativeTurnEvent {
-                                    prompt_id: None,
-                                    position: planner.pos,
-                                    turn_id: format!("cli-turn:{turn_start}"),
-                                    kind: kind.into(),
-                                    body,
-                                    timestamp_ms,
-                                    background: false,
-                                });
-                            }
-                        }
-                    }
-                    record_count
-                }
-            };
-
-            return Ok(Some(NativeStreamSnapshot {
-                provider: NativeProvider::Antigravity,
-                session_key: id.into(),
-                id: id.into(),
-                title,
-                identity,
-                record_count,
-                settled_count,
-                events: events.into(),
-            }));
-        }
-    }
-
-    // Secondary offline fallback: conversations/<id>.db steps + raw_summary (bounded stamp cache)
-    let Some(db_turn) = inspect_offline_db_steps_cached(store, id)? else {
-        return Ok(None);
+    let turn = match transcript {
+        Some(turn) => turn,
+        None => match inspect_offline_db_steps_cached(store, id)? {
+            Some(turn) => turn,
+            None => return Ok(None),
+        },
     };
-    let record_count = db_turn.record_count;
-    if summary.archived {
-        return Ok(Some(NativeStreamSnapshot {
-            provider: NativeProvider::Antigravity,
-            session_key: id.into(),
-            id: id.into(),
-            title,
-            identity,
-            record_count,
-            settled_count: record_count,
-            events: Vec::new().into(),
-        }));
-    }
-    let turn_start = db_turn.turn_start;
-    let canceled = raw_summary.is_some_and(ParsedRawSummary::is_user_canceled_or_killed)
-        || db_turn.last_status_canceled;
-    let mut events = Vec::new();
-    let settled_count = match summary.status.as_str() {
-        "running" => turn_start as u64,
-        "waiting" => {
-            if let Some(timestamp_ms) = fallback_ts_ms {
-                if let Some(ws) = raw_summary.and_then(|r| r.waiting_steps.last()) {
-                    events.push(NativeTurnEvent {
-                        prompt_id: None,
-                        position: record_count,
-                        turn_id: format!(
-                            "cli-wait:{turn_start}:{}:{}",
-                            ws.step_index, ws.proof_hash
-                        ),
-                        kind: ws.kind.into(),
-                        body: safe_probe_text(&ws.body),
-                        timestamp_ms,
-                        background: false,
-                    });
-                } else {
-                    events.push(NativeTurnEvent {
-                        prompt_id: None,
-                        position: record_count,
-                        turn_id: format!("cli-auth:{turn_start}:{record_count}"),
-                        kind: "authorization".into(),
-                        body: "操作需要授权，请打开 Antigravity 处理。".into(),
-                        timestamp_ms,
-                        background: false,
-                    });
-                }
-            }
-            turn_start as u64
-        }
-        "failed" => {
-            if !canceled {
-                if let Some(timestamp_ms) = fallback_ts_ms {
-                    events.push(NativeTurnEvent {
-                        prompt_id: None,
-                        position: record_count,
-                        turn_id: format!("cli-turn:{turn_start}"),
-                        kind: "failure".into(),
-                        body: db_turn.failed_body,
-                        timestamp_ms,
-                        background: false,
-                    });
-                }
-            }
-            record_count
-        }
-        _ => {
-            if !canceled {
-                if let (Some(planner), Some(timestamp_ms)) =
-                    (&db_turn.terminal_planner, fallback_ts_ms)
-                {
-                    let is_reply =
-                        summary.status == "reply_needed" || planner.detected_question.is_some();
-                    let body = if let Some(q) = &planner.detected_question {
-                        q.clone()
-                    } else if planner.reply_non_empty {
-                        planner.safe_reply_body.clone()
-                    } else if is_reply {
-                        "需要回复或确认计划，请打开 Antigravity 处理。".into()
-                    } else {
-                        String::new()
-                    };
-                    events.push(NativeTurnEvent {
-                        prompt_id: None,
-                        position: planner.pos,
-                        turn_id: format!("cli-turn:{turn_start}"),
-                        kind: if is_reply {
-                            "reply_needed".into()
-                        } else {
-                            "completion".into()
-                        },
-                        body,
-                        timestamp_ms,
-                        background: false,
-                    });
-                }
-            }
-            record_count
-        }
+    let (event, settled_count) = if summary.archived {
+        (None, turn.record_count)
+    } else {
+        offline_turn_event(&turn, &summary.status, raw_summary, fallback_ts_ms)
     };
-
     Ok(Some(NativeStreamSnapshot {
         provider: NativeProvider::Antigravity,
         session_key: id.into(),
         id: id.into(),
         title,
         identity,
-        record_count,
+        record_count: turn.record_count,
         settled_count,
-        events: events.into(),
+        events: Vec::from_iter(event).into(),
     }))
+}
+
+/// The event the latest turn calls for in `status`, and how far it is settled.
+fn offline_turn_event(
+    turn: &OfflineTurn,
+    status: &str,
+    raw_summary: Option<&ParsedRawSummary>,
+    fallback_ts_ms: Option<i64>,
+) -> (Option<NativeTurnEvent>, u64) {
+    let turn_start = turn.turn_start;
+    let event = |position, turn_id, kind: &str, body, timestamp_ms: Option<i64>| {
+        Some(NativeTurnEvent {
+            prompt_id: None,
+            position,
+            turn_id,
+            kind: kind.into(),
+            body,
+            timestamp_ms: timestamp_ms.or(fallback_ts_ms)?,
+            background: false,
+        })
+    };
+    let canceled =
+        turn.canceled || raw_summary.is_some_and(ParsedRawSummary::is_user_canceled_or_killed);
+    match status {
+        "running" => (None, turn_start as u64),
+        "waiting" => {
+            let waiting = if let Some(ws) = raw_summary.and_then(|r| r.waiting_steps.last()) {
+                event(
+                    turn.record_count,
+                    format!("cli-wait:{turn_start}:{}:{}", ws.step_index, ws.proof_hash),
+                    ws.kind,
+                    safe_probe_text(&ws.body),
+                    turn.tail_ts_ms,
+                )
+            } else if let Some((pos, call_id, body, row_ts)) = &turn.question {
+                event(
+                    *pos,
+                    format!("cli-ask:{turn_start}:{call_id}"),
+                    "reply_needed",
+                    body.clone(),
+                    row_ts.or(turn.tail_ts_ms),
+                )
+            } else {
+                let pos = turn.tail_pos.unwrap_or(turn.record_count);
+                event(
+                    pos,
+                    format!("cli-auth:{turn_start}:{pos}"),
+                    "authorization",
+                    "操作需要授权，请打开 Antigravity 处理。".into(),
+                    turn.tail_ts_ms,
+                )
+            };
+            (waiting, turn_start as u64)
+        }
+        _ if canceled => (None, turn.record_count),
+        "failed" => {
+            let failure = turn.failure.as_ref().and_then(|(pos, ts_ms, body)| {
+                event(
+                    *pos,
+                    format!("cli-turn:{turn_start}"),
+                    "failure",
+                    body.clone(),
+                    *ts_ms,
+                )
+            });
+            (failure, turn.record_count)
+        }
+        _ => {
+            let ended = turn.reply.as_ref().and_then(|reply| {
+                let feedback = reply.artifact_feedback.as_deref();
+                let (kind, silent_body) =
+                    if status == "reply_needed" || reply.question.is_some() || feedback.is_some() {
+                        let ask = "需要回复或确认计划，请打开 Antigravity 处理。";
+                        (
+                            "reply_needed",
+                            feedback.filter(|s| !s.is_empty()).unwrap_or(ask),
+                        )
+                    } else {
+                        ("completion", "")
+                    };
+                let body = reply
+                    .question
+                    .as_deref()
+                    .or(Some(reply.body.as_str()).filter(|s| !s.is_empty()))
+                    .unwrap_or(silent_body);
+                event(
+                    reply.pos,
+                    format!("cli-turn:{turn_start}"),
+                    kind,
+                    body.to_owned(),
+                    reply.ts_ms,
+                )
+            });
+            (ended, turn.record_count)
+        }
+    }
 }
 
 pub fn scan_offline_store(
