@@ -261,9 +261,7 @@ fn macos_probe_hook_command_uses_launchd_paths_and_quotes_application_support() 
 #[test]
 fn capabilities_response_has_no_status_collection_or_private_paths() {
     let paths = PlatformPaths::macos("/fixture/home");
-    let response = agenthub_core::services::use_cases::AgentHubUseCases::new(&paths)
-        .system()
-        .runtime_capabilities();
+    let response = agenthub_core::services::use_cases::AgentHubUseCases::new(&paths).capabilities();
     let json = serde_json::to_value(response).unwrap();
     assert_eq!(json["host_surface"], "desktop_embedded_tauri");
     assert_eq!(json["capabilities"]["thread_cleanup"], true);

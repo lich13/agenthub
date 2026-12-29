@@ -112,7 +112,7 @@ export function parseSwiftSource(text) {
 
 /** Validate only the checked-in schema vocabulary; unknown keywords fail closed. */
 export function assertRegistrySchema(value, schema, document = schema, path = "$root") {
-  const supported = new Set(["$schema", "$id", "$defs", "$ref", "title", "type", "const", "enum", "required", "properties", "additionalProperties", "items", "uniqueItems", "minItems", "minLength", "minProperties"]);
+  const supported = new Set(["$schema", "$id", "$defs", "$ref", "title", "type", "const", "enum", "required", "properties", "additionalProperties", "items", "uniqueItems", "minItems", "minLength"]);
   for (const key of Object.keys(schema)) assert.ok(supported.has(key), `${path}: unsupported schema keyword ${key}`);
   if (schema.$ref) {
     assert.ok(schema.$ref.startsWith("#/"), "only local schema references are supported");
@@ -133,7 +133,6 @@ export function assertRegistrySchema(value, schema, document = schema, path = "$
     if (schema.items) value.forEach((item, i) => assertRegistrySchema(item, schema.items, document, `${path}[${i}]`));
   }
   if (schema.type === "object") {
-    if (schema.minProperties !== undefined) assert.ok(Object.keys(value).length >= schema.minProperties, `${path}: object too small`);
     for (const key of schema.required ?? []) assert.ok(Object.hasOwn(value, key), `${path}: missing required ${key}`);
     for (const [key, item] of Object.entries(value)) {
       const child = schema.properties?.[key];
@@ -145,7 +144,7 @@ export function assertRegistrySchema(value, schema, document = schema, path = "$
 }
 
 export function assertCatalog(fixture, registry, actual) {
-  assert.deepEqual(Object.keys(fixture.catalog).sort(), Object.keys(registry.dtoCatalog).sort(), "actual-type mapping missing for a registry DTO");
+  assert.deepEqual(Object.keys(fixture.catalog).sort(), registry.dtoCatalog, "actual-type mapping missing for a registry DTO");
   for (const [name, mapping] of Object.entries(fixture.catalog)) {
     if (mapping.swift) {
       const [file, type] = mapping.swift.split("#");
@@ -166,6 +165,31 @@ export function current(fixture) {
   return output;
 }
 
+/**
+ * How many levels of a section take a line per entry. Below them an entry stays on one line, so
+ * that a changed type is a one-line diff. The Rust generator (wire_contract.rs) writes the same layout.
+ */
+const sectionLevels = { catalog: 1, rust: 2, swift: 3, swiftFiles: 1 };
+
+function layout(value, levels, indent) {
+  const inner = `${indent}  `;
+  if (Array.isArray(value)) {
+    const entries = value.map(item => layout(item, levels - 1, inner));
+    if (levels <= 0 || entries.length === 0) return `[${entries.join(",")}]`;
+    return `[\n${entries.map(entry => inner + entry).join(",\n")}\n${indent}]`;
+  }
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  const entries = Object.keys(value).sort().map(key => [JSON.stringify(key), layout(value[key], levels - 1, inner)]);
+  if (levels <= 0 || entries.length === 0) return `{${entries.map(entry => entry.join(":")).join(",")}}`;
+  return `{\n${entries.map(entry => inner + entry.join(": ")).join(",\n")}\n${indent}}`;
+}
+
+export function fixtureText(fixture) {
+  assert.deepEqual(Object.keys(fixture).sort(), Object.keys(sectionLevels), "unknown or missing wire fixture section");
+  const sections = Object.entries(sectionLevels).map(([name, levels]) => `  "${name}": ${layout(fixture[name], levels, "  ")}`);
+  return `{\n${sections.join(",\n")}\n}\n`;
+}
+
 export function check({ update = false } = {}) {
   const fixture = JSON.parse(readFileSync(fixturePath, "utf8"));
   const actual = current(fixture);
@@ -174,9 +198,10 @@ export function check({ update = false } = {}) {
   assertCatalog(fixture, registry, actual);
   if (update) {
     fixture.swift = actual;
-    writeFileSync(fixturePath, JSON.stringify(fixture, null, 2) + "\n");
+    writeFileSync(fixturePath, fixtureText(fixture));
   }
   assert.deepEqual(actual, fixture.swift, "actual Swift DTO, optionality, enum, or RPC call shape drift; follow Shared changes");
+  assert.ok(readFileSync(fixturePath, "utf8") === fixtureText(fixture), "contracts/wire-types.json is not in its generated layout; run with --update");
   console.log(`Wire Swift 6 DTOs and RPC calls: ${Object.keys(actual).length} files checked`);
 }
 

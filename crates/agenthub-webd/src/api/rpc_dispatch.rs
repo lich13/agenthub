@@ -1,98 +1,105 @@
-use super::{
-    api_error, archive_thread, get_probe_events, get_probe_settings, get_probe_status, ok,
-    patch_probe_settings, rename_thread, restore_thread, start_probe_action, start_update_action,
-    system_capabilities, system_update_status, thread_blocks, thread_detail, ApiResponse,
-};
+//! Actions only the service answers, or answers in its own way. Every other command goes to the
+//! table it shares with the desktop app.
+use super::{probe, system};
 use crate::{
-    api::payload::{
-        rpc_nested_payload_or_empty, rpc_payload, rpc_required_string, rpc_wrapped_payload,
+    linux_adapter,
+    state::{AppState, ADMIN_ID},
+};
+use agenthub_core::{
+    codex::CodexPaths,
+    db::PanelDb,
+    platform::PlatformPaths,
+    services::{
+        cleanup::UnifiedCleanupPaths,
+        commands as rpc,
+        dispatch::{self, encode, Args, Host, Reply},
+        jobs::ThreadStateActionPlan,
+        probe::ProbeAction,
+        updates::UpdateAction,
+        use_cases::{job_detail, list_jobs, AgentHubUseCases, LimitU32Request, ThreadUseCases},
     },
-    state::AppState,
 };
-use agenthub_core::services::{
-    commands as rpc_commands,
-    probe::{self as probe_service},
-    updates::UpdateAction,
-    use_cases::{JobDetailRequest, LimitU32Request, QueryLimitRequest},
-};
+use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
-mod conversations;
-mod maintenance;
-mod providers;
+impl Host for AppState {
+    const OWNER: &'static str = ADMIN_ID;
+    fn platform(&self) -> &PlatformPaths {
+        AppState::platform(self)
+    }
+    fn db(&self) -> &PanelDb {
+        &self.db
+    }
+    fn codex_paths(&self) -> CodexPaths {
+        AppState::codex_paths(self)
+    }
+    fn cleanup_paths(&self) -> Result<UnifiedCleanupPaths> {
+        self.unified_cleanup_paths()
+    }
+    fn audit(&self, action: &str, target: &str, detail: Value) -> Result<()> {
+        self.db
+            .record_audit(Some(ADMIN_ID), action, Some(target), None, detail)
+    }
+}
 
-macro_rules! remote_handlers {
-    ($( $id:path => $handler:path, )*) => {
+async fn change_thread(state: &AppState, plan: ThreadStateActionPlan) -> Reply {
+    encode(&linux_adapter::apply_thread_state_action_plan(state, &plan).await?)
+}
+
+macro_rules! service_actions {
+    ($state:ident, $args:ident; $($id:ident => $reply:expr,)*) => {
         #[cfg(test)]
-        const HANDLED_COMMANDS: &[&str] = &[$($id),*];
-        pub(crate) async fn rpc_dispatch(state: AppState, command: String, args: Value) -> ApiResponse {
+        const SERVICE_COMMANDS: &[&str] = &[$(rpc::$id),*];
+
+        pub(crate) async fn rpc_dispatch(state: AppState, command: String, args: Value) -> Reply {
+            let ($state, $args) = (&state, Args::Rpc(&args));
             match command.as_str() {
-                $($id => $handler(state, args).await,)*
-                _ => Err(api_error("不支持的远程操作")),
+                $(rpc::$id => $reply.await,)*
+                command => match dispatch::dispatch($state, command, $args).await {
+                    // Only a thread read comes back empty. The desktop app takes null for that;
+                    // remote clients have always been told.
+                    Some(Ok(reply)) if reply.get() == "null" => bail!("thread not found"),
+                    Some(reply) => reply,
+                    None => bail!("不支持的远程操作"),
+                },
             }
         }
     };
 }
 
-remote_handlers! {
-    rpc_commands::GITHUB_CI_STATUS => maintenance::handle_github_ci_status,
-    rpc_commands::THREADS_SUBAGENT_DETAIL => conversations::handle_threads_subagent_detail,
-    rpc_commands::SESSIONS_ATTACHMENT_READ => conversations::handle_sessions_attachment_read,
-    rpc_commands::SESSIONS_SEARCH => conversations::handle_sessions_search,
-    rpc_commands::SESSIONS_BULK_PREVIEW => conversations::handle_sessions_bulk_preview,
-    rpc_commands::SESSIONS_BULK_EXECUTE => conversations::handle_sessions_bulk_execute,
-    rpc_commands::GROK_LIST => providers::handle_grok_list,
-    rpc_commands::GROK_DETAIL => providers::handle_grok_detail,
-    rpc_commands::GROK_RENAME => providers::handle_grok_rename,
-    rpc_commands::GROK_DELETE_PREVIEW => providers::handle_grok_delete_preview,
-    rpc_commands::GROK_DELETE_EXECUTE => providers::handle_grok_delete_execute,
-    rpc_commands::CLAUDE_LIST => providers::handle_claude_list,
-    rpc_commands::CLAUDE_DETAIL => providers::handle_claude_detail,
-    rpc_commands::CLAUDE_RENAME => providers::handle_claude_rename,
-    rpc_commands::CLAUDE_DELETE_PREVIEW => providers::handle_claude_delete_preview,
-    rpc_commands::CLAUDE_DELETE_EXECUTE => providers::handle_claude_delete_execute,
-    rpc_commands::CLAUDE_HOOKS_STATUS => providers::handle_claude_hooks_status,
-    rpc_commands::CLAUDE_HOOKS => providers::handle_claude_hooks,
-    rpc_commands::ANTIGRAVITY_LIST => providers::handle_antigravity_list,
-    rpc_commands::ANTIGRAVITY_DETAIL => providers::handle_antigravity_detail,
-    rpc_commands::ANTIGRAVITY_RENAME => providers::handle_antigravity_rename,
-    rpc_commands::ANTIGRAVITY_ARCHIVE => providers::handle_antigravity_archive,
-    rpc_commands::ANTIGRAVITY_RESTORE => providers::handle_antigravity_restore,
-    rpc_commands::DSH_LIST => providers::handle_dsh_list,
-    rpc_commands::DSH_DETAIL => providers::handle_dsh_detail,
-    rpc_commands::DSH_RENAME => providers::handle_dsh_rename,
-    rpc_commands::DSH_ARCHIVE => providers::handle_dsh_archive,
-    rpc_commands::DSH_RESTORE => providers::handle_dsh_restore,
-    rpc_commands::PI_LIST => providers::handle_pi_list,
-    rpc_commands::PI_DETAIL => providers::handle_pi_detail,
-    rpc_commands::PI_RENAME => providers::handle_pi_rename,
-    rpc_commands::PI_EXTENSION_STATUS => providers::handle_pi_extension_status,
-    rpc_commands::PI_EXTENSION => providers::handle_pi_extension,
-    rpc_commands::PROBE_STATUS => maintenance::handle_probe_status,
-    rpc_commands::PROBE_SETTINGS_GET => maintenance::handle_probe_settings_get,
-    rpc_commands::PROBE_SETTINGS_SAVE => maintenance::handle_probe_settings_save,
-    rpc_commands::PROBE_EVENTS => maintenance::handle_probe_events,
-    rpc_commands::PROBE_BARK_TEST => maintenance::handle_probe_bark_test,
-    rpc_commands::PROBE_INSTALL_HOOKS => maintenance::handle_probe_install_hooks,
-    rpc_commands::PROBE_REMOVE_HOOKS => maintenance::handle_probe_remove_hooks,
-    rpc_commands::CLEANUP_UNIFIED_DRY_RUN => maintenance::handle_cleanup_unified_dry_run,
-    rpc_commands::CLEANUP_UNIFIED_EXECUTE => maintenance::handle_cleanup_unified_execute,
-    rpc_commands::CLEANUP_HIDDEN_DRY_RUN => maintenance::handle_cleanup_hidden_dry_run,
-    rpc_commands::UPDATES_STATUS => maintenance::handle_updates_status,
-    rpc_commands::UPDATES_CHECK => maintenance::handle_updates_check,
-    rpc_commands::UPDATES_INSTALL => maintenance::handle_updates_install,
-    rpc_commands::UPDATES_PRUNE => maintenance::handle_updates_prune,
-    rpc_commands::THREADS_LIST => conversations::handle_threads_list,
-    rpc_commands::THREADS_DETAIL => conversations::handle_threads_detail,
-    rpc_commands::THREADS_BLOCKS => conversations::handle_threads_blocks,
-    rpc_commands::THREADS_ARCHIVE => conversations::handle_threads_archive,
-    rpc_commands::THREADS_RESTORE => conversations::handle_threads_restore,
-    rpc_commands::THREADS_RENAME => conversations::handle_threads_rename,
-    rpc_commands::THREADS_ACCOUNT_SCOPE_STATUS => conversations::handle_threads_account_scope_status,
-    rpc_commands::THREADS_ACCOUNT_SCOPE_CLEAR => conversations::handle_threads_account_scope_clear,
-    rpc_commands::SYSTEM_CAPABILITIES => maintenance::handle_system_capabilities,
-    rpc_commands::JOBS_LIST => maintenance::handle_jobs_list,
-    rpc_commands::JOBS_DETAIL => maintenance::handle_jobs_detail,
+service_actions! { state, args;
+    THREADS_ARCHIVE => change_thread(state, ThreadUseCases.archive(&args.text("threadId")?)?),
+    THREADS_RESTORE => change_thread(state, ThreadUseCases.restore(&args.text("threadId")?)?),
+    THREADS_RENAME => change_thread(state, ThreadUseCases.rename(args.all()?)?),
+    JOBS_LIST => async {
+        encode(&list_jobs(&state.db, args.all_or_default::<LimitU32Request>()?.limit)?)
+    },
+    JOBS_DETAIL => async {
+        encode(&job_detail(&state.db, &args.all()?)?.context("job not found")?)
+    },
+    GITHUB_CI_STATUS => async {
+        let snapshot = AgentHubUseCases::with_config(&state.config(), state.platform())
+            .github_ci(&state.db, args.all()?)?;
+        if snapshot.refreshing {
+            state.notify_github_ci();
+        }
+        encode(&snapshot)
+    },
+    PROBE_STATUS => probe::status(state, args.all()?),
+    PROBE_SETTINGS_GET => probe::settings(state),
+    PROBE_SETTINGS_SAVE => probe::save_settings(state, args.settings()?),
+    PROBE_EVENTS => probe::events(state, args.all_or_default()?),
+    PROBE_BARK_TEST => probe::start_action(state, ProbeAction::BarkTest),
+    PROBE_INSTALL_HOOKS => probe::start_action(state, ProbeAction::InstallHooks),
+    PROBE_REMOVE_HOOKS => probe::start_action(state, ProbeAction::RemoveHooks),
+    UPDATES_STATUS => system::update_status(state),
+    UPDATES_CHECK => system::start_update(state, UpdateAction::Check, None),
+    UPDATES_INSTALL => {
+        system::start_update(state, UpdateAction::Install, Some("agenthub.update.install_started"))
+    },
+    UPDATES_PRUNE => {
+        system::start_update(state, UpdateAction::Prune, Some("agenthub.update.prune_started"))
+    },
 }
 
 #[cfg(test)]
@@ -115,7 +122,7 @@ mod tests {
     #[tokio::test]
     async fn attachments_reject_client_paths() {
         let error = rpc_dispatch(state(), "sessions.attachmentRead".into(), json!({"request":{"provider":"codex","sessionKey":"example","messageId":"m","attachmentId":"a","path":"/etc/passwd"}})).await.unwrap_err();
-        assert!(error.message.contains("unknown field `path`"));
+        assert!(error.to_string().contains("unknown field `path`"));
     }
     #[tokio::test]
     async fn unconfirmed_delete_and_unknown_commands_are_rejected() {
@@ -127,12 +134,12 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error.message, "Grok deletion requires confirmation");
+        assert_eq!(error.to_string(), "Grok deletion requires confirmation");
         assert_eq!(
             rpc_dispatch(st.clone(), "unknown.command".into(), json!({}))
                 .await
                 .unwrap_err()
-                .message,
+                .to_string(),
             "不支持的远程操作"
         );
         assert!(st.db.list_jobs(10).unwrap().is_empty());
@@ -285,6 +292,7 @@ mod tests {
         for args in [
             Value::Null,
             json!({}),
+            json!(["grok"]),
             json!({"provider": "codex"}),
             json!({"provider": "claude", "path": "/tmp/settings.json"}),
             json!({"provider": "claude", "request": {"action": "status", "confirmed": true}}),
@@ -303,6 +311,9 @@ mod tests {
             json!({"provider": "claude", "request": {"action": "install", "confirmed": true, "path": "/tmp/x.json"}}),
             json!({"provider": "claude", "request": {"action": "install", "confirmed": true}, "path": "/tmp/x.json"}),
             json!({"request": {"action": "install", "confirmed": true}}),
+            json!({"provider": "claude", "request": ["install", true]}),
+            json!(["claude", {"action": "install", "confirmed": true}]),
+            json!(["claude", ["install", true]]),
             json!({"provider": "claude"}),
             json!({}),
         ] {
@@ -375,31 +386,312 @@ mod tests {
             assert_eq!(job["id"], "fixture");
         }
     }
-    #[test]
-    fn rpc_dispatch_match_arms_cover_contract_linux_rpc_actions() {
-        let contract: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../contracts/agenthub-contract.json"))
-                .expect("contract registry must be valid JSON");
-        let contract_linux_rpc = contract
-            .get("actions")
-            .and_then(serde_json::Value::as_array)
-            .expect("contract actions must be an array")
-            .iter()
-            .filter_map(|action| action.get("linuxRpc").and_then(serde_json::Value::as_str))
-            .collect::<BTreeSet<_>>();
-        let allowed_rpc = rpc_commands::ALLOWED_RPC_COMMANDS
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>();
+    async fn outcome(state: &AppState, command: &str, args: Value) -> Result<Value, String> {
+        rpc_dispatch(state.clone(), command.into(), args)
+            .await
+            .map(|raw| serde_json::from_str(raw.get()).unwrap())
+            .map_err(|error| error.to_string())
+    }
 
+    #[tokio::test]
+    async fn arguments_keep_every_form_protocol_two_clients_send() {
+        let root = std::env::temp_dir().join(format!("agenthub-rpc-args-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _env = crate::api::test_support::AsyncEnvGuard::set_many(&[
+            ("GROK_HOME", &root),
+            ("CLAUDE_CONFIG_DIR", &root),
+            ("DSH_HOME", &root),
+            ("PI_CODING_AGENT_DIR", &root),
+        ])
+        .await;
+        let st = state();
+        for (command, args) in [
+            ("grok.list", Value::Null),
+            ("grok.list", json!({})),
+            ("claude.list", Value::Null),
+            ("jobs.list", Value::Null),
+            ("jobs.list", json!({"limit": 1, "other": 1})),
+            ("dsh.list", Value::Null),
+            ("dsh.list", json!({})),
+            ("dsh.list", json!({"limit": 1})),
+            ("dsh.list", json!({"request": {"limit": 1}, "other": 1})),
+            ("pi.list", json!({"archived": false})),
+            ("threads.list", json!({"other": 1})),
+        ] {
+            let result = outcome(&st, command, args.clone()).await;
+            assert!(result == Ok(json!([])), "{command} {args}");
+        }
         assert_eq!(
-            contract_linux_rpc, allowed_rpc,
-            "contract registry Linux RPC names must match the core allowlist"
+            outcome(&st, "probe.events", Value::Null).await.unwrap()["events"],
+            json!([])
         );
+        for command in ["system.capabilities", "threads.accountScopeStatus"] {
+            for args in [Value::Null, json!({"other": 1})] {
+                assert!(outcome(&st, command, args).await.is_ok(), "{command}");
+            }
+        }
+        for (command, args, expected) in [
+            ("threads.list", Value::Null, "invalid type: null"),
+            ("dsh.list", json!({"other": 1}), "unknown field `other`"),
+            ("dsh.list", json!({"request": null}), "invalid type: null"),
+            (
+                "dsh.list",
+                json!({"request": {"path": "/tmp"}}),
+                "unknown field `path`",
+            ),
+            (
+                "antigravity.list",
+                json!({"request": {"path": "/tmp"}}),
+                "unknown field `path`",
+            ),
+            ("dsh.detail", json!({}), "missing field `sessionKey`"),
+            (
+                "dsh.detail",
+                json!({"request": {}}),
+                "missing field `sessionKey`",
+            ),
+            (
+                "dsh.detail",
+                json!({"sessionKey": "k", "path": "/tmp"}),
+                "unknown field `path`",
+            ),
+            (
+                "pi.rename",
+                json!({"sessionKey": "k"}),
+                "missing field `title`",
+            ),
+            (
+                "antigravity.archive",
+                json!({"sessionKey": "k", "path": "/"}),
+                "unknown field `path`",
+            ),
+            (
+                "cleanup.hiddenDryRun",
+                json!({"mode": "start", "all": 1}),
+                "unknown field `all`",
+            ),
+            (
+                "cleanup.unifiedDryRun",
+                json!({"request": null}),
+                "invalid type: null",
+            ),
+            (
+                "cleanup.unifiedDryRun",
+                json!({"request": {"all": 1}}),
+                "unknown field `all`",
+            ),
+            (
+                "cleanup.unifiedExecute",
+                json!({"scopes": []}),
+                "missing field `confirmed`",
+            ),
+            (
+                "sessions.search",
+                json!({"path": "/tmp"}),
+                "unknown field `path`",
+            ),
+            (
+                "sessions.bulkExecute",
+                json!({"path": "/tmp"}),
+                "unknown field `path`",
+            ),
+            (
+                "claude.detail",
+                json!({"sessionKey": "k", "path": "/"}),
+                "unknown field `path`",
+            ),
+            (
+                "claude.rename",
+                json!({"request": {"sessionKey": "k", "title": "t"}}),
+                "missing field",
+            ),
+            ("grok.rename", json!({"id": "x"}), "missing field `title`"),
+            (
+                "threads.rename",
+                json!({"threadId": "x"}),
+                "missing field `name`",
+            ),
+            (
+                "github.ci.status",
+                json!({"other": 1}),
+                "unknown field `other`",
+            ),
+            (
+                "pi.extensionStatus",
+                json!({"path": "/"}),
+                "pi.extensionStatus 不接受参数",
+            ),
+            ("jobs.detail", json!({}), "missing field `id`"),
+            ("jobs.detail", json!({"id": " "}), "job_id is required"),
+            ("jobs.detail", json!({"id": "absent"}), "job not found"),
+            ("grok.detail", json!({}), "id is required"),
+            ("grok.deletePreview", json!({"id": " "}), "id is required"),
+            (
+                "claude.deletePreview",
+                json!({"sessionKey": 1}),
+                "sessionKey is required",
+            ),
+            (
+                "threads.archive",
+                json!({"thread_id": "x"}),
+                "threadId is required",
+            ),
+            ("threads.restore", json!({}), "threadId is required"),
+            ("threads.detail", json!({}), "id is required"),
+            (
+                "threads.detail",
+                json!({"id": "x", "options": null}),
+                "invalid type: null",
+            ),
+            (
+                "threads.detail",
+                json!({"id": " absent "}),
+                "thread not found",
+            ),
+            (
+                "threads.blocks",
+                json!({"id": "absent", "options": {"limit": 1}}),
+                "thread not found",
+            ),
+            (
+                "grok.deleteExecute",
+                json!({"id": "x", "confirmed": false}),
+                "requires confirmation",
+            ),
+        ] {
+            let error = outcome(&st, command, args.clone()).await.unwrap_err();
+            assert!(error.contains(expected), "{command} {args}: {error}");
+            assert!(!error.contains("command arguments"), "{command}: {error}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_mutations_are_audited_as_the_service_administrator() {
+        let (config, sandbox) = super::super::test_support::sandboxed_test_config();
+        std::fs::create_dir_all(config.paths.db_path.parent().unwrap()).unwrap();
+        let grok = sandbox.join(".grok");
+        std::fs::create_dir_all(&grok).unwrap();
+        let _env = crate::api::test_support::AsyncEnvGuard::set_many(&[("GROK_HOME", &grok)]).await;
+        let db_path = config.paths.db_path.clone();
+        let st = AppState::new(
+            config,
+            agenthub_core::db::PanelDb::open_with_secret_box(
+                &db_path,
+                agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+            )
+            .unwrap(),
+        )
+        .with_test_sandbox(sandbox);
+        let audits = || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let mut query = conn
+                .prepare("SELECT admin_id, action, target_type, target_id, detail_json FROM audit_log ORDER BY id")
+                .unwrap();
+            let rows = query
+                .query_map([], |row| {
+                    Ok(json!([
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        serde_json::from_str::<Value>(&row.get::<_, String>(4)?).unwrap(),
+                    ]))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        };
+        let batch = |confirmed: bool| {
+            json!({"request": {"provider": "grok", "operation": "delete", "confirmed": confirmed,
+                "items": [{"sessionKey": "00000000-0000-4000-8000-000000000009"}]}})
+        };
+        let requested = json!(["ssh-administrator", "sessions.bulkExecute.requested", "sessions", null,
+            {"provider": "grok", "operation": "delete", "count": 1}]);
+        // Arguments that do not parse are not a request; a refused batch is one without a result.
+        assert!(outcome(&st, "sessions.bulkExecute", json!({"request": {}}))
+            .await
+            .is_err());
+        assert!(audits().is_empty());
+        assert!(outcome(&st, "sessions.bulkExecute", batch(false))
+            .await
+            .is_err());
+        assert_eq!(audits(), std::slice::from_ref(&requested));
+        let result = outcome(&st, "sessions.bulkExecute", batch(true))
+            .await
+            .unwrap();
+        assert_eq!(result["items"][0]["status"], "succeeded");
         assert_eq!(
-            contract_linux_rpc,
-            HANDLED_COMMANDS.iter().copied().collect()
+            audits()[1..],
+            [
+                requested,
+                json!(["ssh-administrator", "sessions.bulkExecute.completed", "sessions", null,
+                    {"succeeded": 1, "blocked": 0, "failed": 0}])
+            ]
         );
+
+        let cleanup = |confirmed: bool| {
+            json!({"request": {"confirmed": confirmed, "scopes": ["pi_empty"],
+                "targets": [{"scope": "pi_empty", "id": "absent/session.jsonl", "fingerprint": "f"}]}})
+        };
+        assert!(outcome(&st, "cleanup.unifiedExecute", cleanup(false))
+            .await
+            .is_err());
+        assert_eq!(audits().len(), 3);
+        let result = outcome(&st, "cleanup.unifiedExecute", cleanup(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            audits()[3..],
+            [
+                json!(["ssh-administrator", "unified_cleanup.execute", "unified_cleanup", null, {
+                    "deleted_count": result["deletedCount"],
+                    "deleted_bytes": result["deletedBytes"],
+                    "failed_count": result["failedCount"],
+                }])
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn hidden_scans_belong_to_the_service_administrator() {
+        let st = state();
+        let started = outcome(&st, "cleanup.hiddenDryRun", json!({"mode": "start"}))
+            .await
+            .unwrap();
+        let poll = |owner: &str| {
+            agenthub_core::archive::hidden_scan::request(
+                st.codex_paths(),
+                owner.into(),
+                serde_json::from_value(json!({"mode": "poll", "scanId": started["scan"]["id"]}))
+                    .unwrap(),
+            )
+        };
+        assert!(poll("ssh-administrator").await.is_ok());
+        assert_eq!(
+            poll("desktop").await.unwrap_err().to_string(),
+            "扫描不属于当前来源"
+        );
+    }
+
+    #[test]
+    fn rpc_dispatch_answers_exactly_the_registered_actions() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../../contracts/agenthub-contract.json"))
+                .unwrap();
+        let registered = contract["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|action| Some((action["id"].as_str()?, action["linuxRpc"].as_str()?)))
+            .collect::<BTreeSet<_>>();
+        let answered = SERVICE_COMMANDS
+            .iter()
+            .map(|id| (*id, "host"))
+            .chain(dispatch::SHARED_COMMANDS.iter().map(|id| (*id, "core")))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(answered, registered);
     }
 
     #[tokio::test]

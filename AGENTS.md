@@ -14,7 +14,7 @@
 
 ## 架构与契约
 
-- 共享动作经 `AgentHubUseCases` 与契约登记，再到类型化 Swift 6 模型（`macos/Sources/AgentHubCore/`）及薄适配（`agenthub-webd`、`agenthub-ffi`）。改契约按[共享契约与修改流程](docs/ARCHITECTURE.md#共享契约与修改流程shared-changes)同步三端。
+- 两端行为相同的动作只在 `crates/agenthub-core/src/services/dispatch.rs` 的共享分派表登记一次；`agenthub-webd` 与 `agenthub-ffi` 只保留各自专属或行为不同的动作，再到类型化 Swift 6 模型（`macos/Sources/AgentHubCore/`）。改契约按[共享契约与修改流程](docs/ARCHITECTURE.md#共享契约与修改流程shared-changes)同步三端。
 - API 协议保持 **2**，数据库 schema 保持 **3**。新字段与能力必须可缺省：旧服务缺能力按不支持处理，旧客户端响应不变。先升级服务，再安装 App。
 - 不 `DROP TABLE`。升级机器上的 `codex_desktop_submissions` 表、`<db>.desktop-attachments/` 目录与既有钥匙串条目原样保留，使二进制可无损回退到 v2.1.30；新库不建该表。
 - macOS App 是唯一界面，Linux 只提供 SSH 转发的私有套接字。HTTP 管理接口、API Key、网页、Goal、自动恢复链、本机 Codex 桌面协作和 Gotify 均已退役，不恢复；未知 RPC 由正向登记拒绝，不维护退役名单。

@@ -97,24 +97,26 @@ fn probe_fixed_job_command_is_core_generated_and_can_use_config_path_override() 
         ]
     );
 
-    let custom_config = std::path::Path::new("/tmp/agenthub custom/config.toml");
-    let override_plan = plan_probe_action(ProbeAction::BarkTest).unwrap();
-    let override_job = override_plan.job;
-    let override_process = probe_process_command(&platform, custom_config, override_plan.action);
-
-    assert_eq!(
-        override_process.args,
-        vec![
-            std::ffi::OsString::from("--config"),
-            std::ffi::OsString::from("/tmp/agenthub custom/config.toml"),
-            std::ffi::OsString::from("probe"),
-            std::ffi::OsString::from("bark-test"),
-        ]
-    );
-    assert_eq!(
-        override_job.args,
-        vec!["probe".to_string(), "bark-test".to_string()]
-    );
+    let custom_config = std::path::Path::new("/tmp/agenthub custom; path/config.toml");
+    for (action, subcommand) in [
+        (ProbeAction::BarkTest, "bark-test"),
+        (ProbeAction::InstallHooks, "hooks-install"),
+        (ProbeAction::RemoveHooks, "hooks-remove"),
+    ] {
+        assert_eq!(
+            probe_process_command(&platform, custom_config, action).args,
+            [
+                "--config",
+                "/tmp/agenthub custom; path/config.toml",
+                "probe",
+                subcommand
+            ]
+        );
+        assert_eq!(
+            plan_probe_action(action).unwrap().job.args,
+            ["probe", subcommand]
+        );
+    }
 }
 
 #[test]
@@ -198,7 +200,7 @@ fn probe_settings_update_use_cases_group_adapter_ready_plans_in_core() {
     assert_eq!(snapshot["snapshot_status"], "cached");
 
     let use_cases = agenthub_core::services::use_cases::AgentHubUseCases::new(&linux);
-    assert!(use_cases.system().capabilities().systemd);
+    assert!(use_cases.capabilities().capabilities.systemd);
     assert!(use_cases
         .settings()
         .err()
@@ -215,9 +217,8 @@ fn probe_settings_update_use_cases_group_adapter_ready_plans_in_core() {
     db.append_job_output("job-a", "auth failed").unwrap();
     db.finish_job("job-a", "failed", Some(1), Some("401 Unauthorized"))
         .unwrap();
-    let failed = use_cases
-        .jobs()
-        .detail_from_db(&db, "job-a", Some(true))
+    let request = serde_json::from_value(serde_json::json!({"id": " job-a "})).unwrap();
+    let failed = agenthub_core::services::use_cases::job_detail(&db, &request)
         .unwrap()
         .unwrap();
     assert!(failed.failure_analysis.is_some());
@@ -311,6 +312,17 @@ fn thread_list_and_blocks_facades_return_adapter_ready_core_plans() {
 
 #[test]
 fn thread_limit_helpers_are_shared_core_contracts() {
+    for (limit, expected) in [(Some(120), 120), (None, 80), (Some(0), 1), (Some(900), 500)] {
+        let query = ThreadsQuery {
+            limit,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_threads_list_request(query).unwrap().fetch_limit,
+            expected
+        );
+    }
+
     let plan = |limit, full| {
         plan_thread_detail_request(ThreadDetailRequest {
             id: "thread-a".to_string(),

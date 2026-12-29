@@ -1,58 +1,26 @@
 use super::*;
 use std::collections::BTreeSet;
 
-fn contract_actions() -> Vec<serde_json::Value> {
-    let raw = include_str!("../../../contracts/agenthub-contract.json");
-    let value: serde_json::Value =
-        serde_json::from_str(raw).expect("contract registry must be valid JSON");
-    value
-        .get("actions")
-        .and_then(serde_json::Value::as_array)
-        .expect("contract actions must be an array")
-        .clone()
-}
-
 #[test]
 fn ffi_dispatch_handler_matches_contract_registry() {
-    let registered_ffi_paths: BTreeSet<String> = commands::dispatch::REGISTERED_COMMAND_ENTRIES
+    use agenthub_core::services::dispatch::SHARED_COMMANDS;
+    use commands::dispatch::DESKTOP_COMMANDS;
+
+    let contract: serde_json::Value =
+        serde_json::from_str(include_str!("../../../contracts/agenthub-contract.json")).unwrap();
+    let registered = contract["actions"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|(_, handler)| (*handler).to_owned())
-        .collect();
-    let registered_action_ids: BTreeSet<String> = commands::dispatch::REGISTERED_COMMAND_ENTRIES
+        .filter_map(|action| Some((action["id"].as_str()?, action["ffiHandler"].as_str()?)))
+        .collect::<BTreeSet<_>>();
+    let answered = DESKTOP_COMMANDS
         .iter()
-        .map(|(action_id, _)| (*action_id).to_owned())
-        .collect();
-
-    let expected_ffi_paths: BTreeSet<String> = contract_actions()
-        .into_iter()
-        .filter_map(|action| {
-            action
-                .get("ffiHandler")
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned)
-        })
-        .collect();
-
-    let expected_action_ids: BTreeSet<String> = contract_actions()
-        .into_iter()
-        .filter(|action| {
-            action
-                .get("ffiHandler")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|value| !value.is_empty())
-        })
-        .filter_map(|action| {
-            action
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-        })
-        .collect();
-
-    assert_eq!(registered_ffi_paths.len(), 70);
-    assert_eq!(registered_ffi_paths, expected_ffi_paths);
-    assert_eq!(registered_action_ids, expected_action_ids);
+        .map(|id| (*id, "host"))
+        .chain(SHARED_COMMANDS.iter().map(|id| (*id, "core")))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(answered, registered);
+    assert_eq!(answered.len(), 70);
 }
 
 #[test]

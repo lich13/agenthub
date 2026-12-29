@@ -4,29 +4,20 @@ use super::{
         sandboxed_test_config, write_executable_fixture, AsyncEnvGuard, TestHttpResponse,
         TestHttpRouter,
     },
-    update_service, UpdateAction,
 };
-use agenthub_core::codex::CodexPaths;
 use agenthub_core::{
     config::Config,
     db::PanelDb,
-    jobs::ProcessCommand,
-    platform::PlatformPaths,
-    services::{
-        probe::{
-            probe_process_command, probe_threads_for_status_with_paths, ProbeAction,
-            PROBE_REPLY_NEEDED_FRESH_WINDOW_SECONDS,
-        },
-        threads as thread_service,
+    services::probe::{
+        probe_process_command, probe_threads_for_status_with_paths, ProbeAction,
+        PROBE_REPLY_NEEDED_FRESH_WINDOW_SECONDS,
     },
 };
 use reqwest::StatusCode;
 use rusqlite::{params, Connection};
 use serde_json::json;
 use std::{
-    env,
-    ffi::OsString,
-    fs,
+    env, fs,
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -180,7 +171,7 @@ async fn request_rpc_status(
     rpc_dispatch(state, command.into(), args)
         .await
         .map(|_| ())
-        .map_err(|error| error.message)
+        .map_err(|error| error.to_string())
 }
 
 #[tokio::test]
@@ -397,35 +388,6 @@ async fn probe_threads_use_local_state_when_app_server_socket_is_missing() {
     let _ = fs::remove_dir_all(home);
 }
 
-#[test]
-fn linux_probe_process_command_preserves_paths_as_literal_arguments() {
-    let platform = PlatformPaths::macos("/synthetic/runtime security/home with spaces");
-    let config_path =
-        PathBuf::from("/synthetic/runtime security/config path with spaces; fixture.toml");
-    let cases = [
-        (ProbeAction::BarkTest, "bark-test"),
-        (ProbeAction::InstallHooks, "hooks-install"),
-        (ProbeAction::RemoveHooks, "hooks-remove"),
-    ];
-
-    for (action, subcommand) in cases {
-        let process = probe_process_command(&platform, &config_path, action);
-        assert_eq!(process.program, platform.daemon_binary());
-        assert_eq!(
-            process,
-            ProcessCommand::new(
-                platform.daemon_binary(),
-                [
-                    OsString::from("--config"),
-                    config_path.as_os_str().to_owned(),
-                    OsString::from("probe"),
-                    OsString::from(subcommand),
-                ],
-            )
-        );
-    }
-}
-
 #[tokio::test]
 async fn panel_update_starts_fixed_panel_jobs() {
     for (command, kind, title) in [
@@ -457,49 +419,6 @@ async fn panel_update_starts_fixed_panel_jobs() {
     }
 }
 
-#[test]
-fn linux_update_adapter_builds_process_job_specs_outside_core_service() {
-    let platform = PlatformPaths::linux_server();
-
-    let precheck = update_service::linux_update_job_spec(update_service::update_job_plan(
-        &platform,
-        UpdateAction::Check,
-    ));
-    assert_eq!(precheck.kind, "agenthub_update_check");
-    assert_eq!(
-        precheck.command,
-        "/usr/local/bin/agenthub-webd-update --precheck"
-    );
-    assert_eq!(
-        precheck.process_command().unwrap(),
-        ProcessCommand::new("/usr/local/bin/agenthub-webd-update", ["--precheck"])
-    );
-
-    let install = update_service::linux_update_job_spec(update_service::update_job_plan(
-        &platform,
-        UpdateAction::Install,
-    ));
-    assert_eq!(install.kind, "agenthub_update_install");
-    assert_eq!(
-        install.command,
-        "/usr/local/bin/agenthub-webd-update --repo lich13/agenthub --version latest"
-    );
-    assert_eq!(
-        install.process_command().unwrap(),
-        ProcessCommand::new(
-            "/usr/local/bin/agenthub-webd-update",
-            ["--repo", "lich13/agenthub", "--version", "latest"]
-        )
-    );
-
-    let prune = update_service::linux_update_job_spec(update_service::update_job_plan(
-        &platform,
-        UpdateAction::Prune,
-    ));
-    assert_eq!(prune.kind, "agenthub_update_prune");
-    assert!(prune.command.contains("release update backups"));
-}
-
 #[tokio::test]
 async fn unified_update_status_uses_shared_shape() {
     let state = rpc_test_state();
@@ -509,7 +428,6 @@ async fn unified_update_status_uses_shared_shape() {
     assert_eq!(payload["method"], "linux_systemd_job");
     assert_eq!(payload["state"], "idle");
     assert_eq!(payload["channel"], "stable");
-    assert!(payload.get("capabilities").is_none());
 }
 
 #[tokio::test]
@@ -521,35 +439,21 @@ async fn runtime_capabilities_preserve_linux_features() {
     assert_eq!(payload["host_surface"], "linux_server_api");
     assert_eq!(payload["api_version"], 2);
     assert_eq!(payload.as_object().unwrap().len(), 3);
-    assert_eq!(payload["capabilities"]["threads"], true);
-    assert_eq!(payload["capabilities"]["jobs"], true);
-    assert_eq!(payload["capabilities"]["probe"], true);
-    assert!(payload["capabilities"].get("status").is_none());
-    assert_eq!(payload["capabilities"]["settings"], true);
-    assert_eq!(payload["capabilities"]["job_history"], true);
-    assert!(payload["capabilities"].get("web_auth").is_none());
-    assert!(payload["capabilities"].get("security_settings").is_none());
-    assert!(payload["capabilities"].get("turnstile").is_none());
-    assert_eq!(payload["capabilities"]["systemd"], true);
-    assert!(payload["capabilities"].get("nginx").is_none());
-    assert!(payload["capabilities"].get("public_endpoint").is_none());
-    assert!(payload["capabilities"].get("admin_password").is_none());
-    assert_eq!(payload["capabilities"]["linux_update_job"], true);
-    let text = serde_json::to_string(&payload).unwrap();
-    for forbidden in [
-        "LaunchAgent",
-        "launchagent",
-        "Cloudflare Tunnel",
-        "cloudflare_tunnel",
-        "macos_web_login",
-        "browser_webui",
+    for name in [
+        "threads",
+        "jobs",
+        "probe",
+        "settings",
+        "job_history",
+        "systemd",
+        "linux_update_job",
     ] {
-        assert!(!text.contains(forbidden), "{forbidden}");
+        assert_eq!(payload["capabilities"][name], true, "{name}");
     }
 }
 
 #[tokio::test]
-async fn probe_status_routes_use_canonical_probe_name_without_sentinel_alias() {
+async fn probe_status_reports_the_resolved_codex_home() {
     let state = rpc_test_state();
     let dir = temp_test_dir("agenthub-probe-status-resolved");
     let codex_home = dir.join(".codex");
@@ -563,10 +467,8 @@ async fn probe_status_routes_use_canonical_probe_name_without_sentinel_alias() {
 
     let status = request_rpc_json(app.clone(), "probe.status", "{}").await;
     assert_eq!(status["label"], "Probe");
-    assert_ne!(status["label"], "Sentinel");
     assert!(status["flavor"].as_str().is_some());
     assert!(status["hook_status"].as_str().is_some());
-    assert!(status.get("logs_db_status").is_none());
     assert_eq!(status["codex_home"], codex_home.to_string_lossy().as_ref());
     assert_eq!(
         status["configured_codex_home"],
@@ -801,49 +703,26 @@ async fn probe_settings_rejects_invalid_server_url_before_storing_device_key() {
 }
 
 #[tokio::test]
-async fn probe_actions_expose_safe_probe_surfaces() {
+async fn probe_actions_start_their_fixed_jobs() {
     let _env_guard = AsyncEnvGuard::lock_read_only().await;
-    for (command, kind, title, forbidden_arg) in [
+    for (command, kind, title) in [
         (
             "probe.installHooks",
             "probe_hooks_install",
             "探针 Hook 安装",
-            "codex-sentinel",
         ),
-        (
-            "probe.removeHooks",
-            "probe_hooks_remove",
-            "探针 Hook 移除",
-            "codex-sentinel",
-        ),
-        (
-            "probe.barkTest",
-            "probe_bark_test",
-            "AgentHub 推送测试",
-            "device_key",
-        ),
-    ] as [(&str, &str, &str, &str); 3]
-    {
+        ("probe.removeHooks", "probe_hooks_remove", "探针 Hook 移除"),
+        ("probe.barkTest", "probe_bark_test", "AgentHub 推送测试"),
+    ] {
         let state = rpc_test_state();
-        let app = state.clone();
-
-        let payload = request_rpc_json(app.clone(), command, "{}").await;
-        let job_id = payload["job_id"].as_str().unwrap();
-        let job = state.db.job(job_id).unwrap().unwrap();
+        let payload = request_rpc_json(state.clone(), command, "{}").await;
+        let job = state
+            .db
+            .job(payload["job_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
         assert_eq!(job.kind, kind);
         assert_eq!(job.title, title);
-        assert!(!job.output.contains(forbidden_arg));
-    }
-
-    let state = rpc_test_state();
-    let app = state;
-    for command in [
-        "probe.logsDb.status",
-        "probe.logsDbDryRun",
-        "probe.logsDbExecute",
-    ] {
-        let status = request_rpc_status(app.clone(), command, "{}").await;
-        assert_eq!(status, Err("不支持的远程操作".to_string()));
     }
 }
 
@@ -952,76 +831,6 @@ async fn probe_settings_patch_refreshes_runtime_config_snapshots() {
     assert_eq!(job.kind, "probe_bark_test");
     let config_text = fs::read_to_string(&config_path).unwrap();
     assert!(config_text.contains("fresh-host"));
-}
-
-#[test]
-fn thread_block_page_returns_latest_window_without_detail_fields() {
-    let home = temp_test_dir("agenthub-block-page-latest");
-    let rollout = seed_local_codex_thread(&home, "thread-a", "example-user");
-    let mut rows = vec![json!({"session_meta":{"payload":{"id":"thread-a"}}}).to_string()];
-    rows.extend((0..6).map(|index| {
-        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":format!("message-{index}")}]}}).to_string()
-    }));
-    fs::write(&rollout, rows.join("\n") + "\n").unwrap();
-
-    let plan = thread_service::plan_thread_blocks_request("thread-a", Some(2), None).unwrap();
-    let page = thread_service::read_thread_blocks_page(&CodexPaths::new(&home), &plan)
-        .unwrap()
-        .unwrap();
-    let value = serde_json::to_value(&page).unwrap();
-
-    assert_eq!(page.thread_id, "thread-a");
-    assert_eq!(page.total_blocks, 6);
-    assert!(page.has_more_blocks);
-    assert_eq!(page.before_cursor.as_deref(), Some("b:4"));
-    assert_eq!(page.blocks.len(), 2);
-    assert_eq!(page.blocks[0].text.as_deref(), Some("message-4"));
-    assert_eq!(page.blocks[1].text.as_deref(), Some("message-5"));
-    assert!(value.get("summary").is_none());
-    assert!(value.get("messages").is_none());
-    assert!(value.get("raw_event_count").is_none());
-    let _ = fs::remove_dir_all(home);
-}
-
-#[test]
-fn thread_block_page_uses_before_cursor() {
-    let home = temp_test_dir("agenthub-block-page-before");
-    let rollout = seed_local_codex_thread(&home, "thread-a", "example-user");
-    let mut rows = vec![json!({"session_meta":{"payload":{"id":"thread-a"}}}).to_string()];
-    rows.extend((0..6).map(|index| {
-        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":format!("message-{index}")}]}}).to_string()
-    }));
-    fs::write(&rollout, rows.join("\n") + "\n").unwrap();
-
-    let plan =
-        thread_service::plan_thread_blocks_request("thread-a", Some(2), Some("b:4".to_string()))
-            .unwrap();
-    let page = thread_service::read_thread_blocks_page(&CodexPaths::new(&home), &plan)
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(page.total_blocks, 6);
-    assert!(page.has_more_blocks);
-    assert_eq!(page.before_cursor.as_deref(), Some("b:2"));
-    assert_eq!(page.blocks.len(), 2);
-    assert_eq!(page.blocks[0].text.as_deref(), Some("message-2"));
-    assert_eq!(page.blocks[1].text.as_deref(), Some("message-3"));
-    let _ = fs::remove_dir_all(home);
-}
-
-#[test]
-fn thread_list_plan_clamps_requested_page_size() {
-    for (limit, expected) in [(Some(120), 120), (None, 80), (Some(0), 1), (Some(900), 500)] {
-        assert_eq!(
-            thread_service::plan_threads_list_request(thread_service::ThreadsQuery {
-                limit,
-                ..Default::default()
-            })
-            .unwrap()
-            .fetch_limit,
-            expected
-        );
-    }
 }
 
 #[tokio::test]

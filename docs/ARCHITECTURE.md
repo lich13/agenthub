@@ -45,8 +45,8 @@ macOS 原生 Swift 6 桌面宿主（协议面标识保持 `desktop_embedded_taur
 
 API 协议固定为 **2**，`system.capabilities` 返回协议、宿主和能力矩阵。产品版本、协议版本和契约文件的 `schemaVersion` 是不同概念，不互相替代。
 
-1. 同步 `contracts/agenthub-contract.json` 及其 schema，明确 action、DTO 归属和宿主能力。
-2. 同步 Rust 核心 DTO/use case 与 Linux（`agenthub-webd`）／FFI（`agenthub-ffi`）适配层。
+1. 同步 `contracts/agenthub-contract.json` 及其 schema，明确 action、由 `core` 还是 `host` 应答，以及宿主能力。
+2. 同步 Rust 核心 DTO 与共享分派表 `crates/agenthub-core/src/services/dispatch.rs`；只有两端行为不同的动作才写进 `agenthub-webd` 的 `api/rpc_dispatch.rs` 或 `agenthub-ffi` 的 `commands/dispatch.rs`。参数宽松度由 `Args` 区分：RPC 接受历史客户端的各种写法，桌面 ABI 必须带 `request`。
 3. 同步 Swift 6（`macos/Sources/AgentHubCore/`）的模型、领域状态和对应测试，再更新 `contracts/wire-types.json`：Rust 部分用 `AGENTHUB_UPDATE_WIRE_FIXTURE=1 cargo test -p agenthub-core --test wire_contract --locked`，Swift 部分用 `node scripts/check-wire-types.mjs --update`。
 4. 执行契约、Rust、Swift 6、安装及隐私门禁；准确命令见 [README 开发](../README.md#开发)。
 
