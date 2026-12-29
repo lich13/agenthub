@@ -337,64 +337,16 @@ fn grok_delete_ignores_changed_content_and_does_not_touch_workspace() {
 }
 
 #[test]
-fn grok_delete_preview_accepts_unterminated_activity_tail_without_modifying_native_files() {
+fn grok_delete_preview_ignores_activity_and_leaves_native_files_alone() {
     let (paths, id, path) = fixture();
     let events = path.join("events.jsonl");
-    let complete_turn = [
-        serde_json::json!({
-            "type": "turn_started",
-            "session_id": id.clone(),
-            "session_relationship": "primary",
-            "schema_version": "1.0"
-        }),
-        serde_json::json!({"type": "turn_ended", "outcome": "completed"}),
-    ]
-    .iter()
-    .map(Value::to_string)
-    .collect::<Vec<_>>()
-    .join("\n");
-    let original = format!("{complete_turn}\n{{\"type\":\"turn_started\"");
-    fs::write(&events, &original).unwrap();
-
-    // Activity display and deletion are independent.
-    let listed = list_grok_sessions(&paths, 10, None).unwrap();
-    assert_eq!(listed[0].status, "recent");
-    let eligibility = listed[0].deletion_eligibility.as_ref().unwrap();
-    assert!(eligibility.allowed);
-    assert!(eligibility.reason.is_none());
-    let before = directory_snapshot(&path).unwrap();
-    assert!(preview_grok_delete(&paths, &id).is_ok());
-    assert_eq!(fs::read(&events).unwrap(), original.as_bytes());
-    assert_eq!(directory_snapshot(&path).unwrap(), before);
-
-    fs::remove_dir_all(paths.home).unwrap();
-}
-
-#[test]
-fn grok_delete_preview_allows_unowned_running_activity_and_preserves_native_files() {
-    let (paths, id, path) = fixture();
-    let events = path.join("events.jsonl");
-    let running = serde_json::json!({
+    let started = serde_json::json!({
         "type": "turn_started",
-        "session_id": id.clone(),
+        "session_id": id,
         "session_relationship": "primary",
         "schema_version": "1.0"
-    })
-    .to_string()
-        + "\n";
-    fs::write(&events, &running).unwrap();
-
-    let listed = list_grok_sessions(&paths, 10, None).unwrap();
-    assert_eq!(listed[0].status, "unknown");
-    assert_eq!(
-        listed[0].deletion_eligibility,
-        Some(GrokDeletionEligibility {
-            allowed: true,
-            reason: None,
-        })
-    );
-    let before = directory_snapshot(&path).unwrap();
-    let preview = preview_grok_delete(&paths, &id).unwrap();
+    });
+    let ended = |outcome: &str| serde_json::json!({"type": "turn_ended", "outcome": outcome});
     let sessions = crate::services::sessions::SessionUseCases {
         codex: crate::codex::CodexPaths {
             home: paths.home.join("unused-codex"),
@@ -413,79 +365,50 @@ fn grok_delete_preview_allows_unowned_running_activity_and_preserves_native_file
         pi: crate::pi::PiPaths::at(paths.home.join("unused-pi")),
         platform: crate::platform::PlatformPaths::macos("/fixture/home"),
     };
-    let batch = sessions
-        .bulk_preview(crate::services::sessions::SessionBatchRequest {
-            include_descendants: false,
-            provider: crate::services::sessions::SessionProvider::Grok,
-            operation: crate::services::sessions::SessionOperation::Delete,
-            session_keys: vec![id.clone()],
-        })
-        .unwrap();
-    assert!(batch.items[0].allowed);
-    assert_eq!(
-        batch.items[0].fingerprint.as_deref(),
-        Some(preview.fingerprint.as_str())
-    );
-    assert_eq!(preview.id, id);
-    assert_eq!(fs::read(&events).unwrap(), running.as_bytes());
-    assert_eq!(directory_snapshot(&path).unwrap(), before);
-
-    fs::remove_dir_all(paths.home).unwrap();
-}
-
-#[test]
-fn grok_delete_preview_allows_a_valid_abnormal_terminal_turn() {
-    let (paths, id, path) = fixture();
-    let events = path.join("events.jsonl");
-    let records = [
-        serde_json::json!({
-            "type": "turn_started",
-            "session_id": id.clone(),
-            "session_relationship": "primary",
-            "schema_version": "1.0"
-        }),
-        serde_json::json!({"type": "turn_ended", "outcome": "failed"}),
-    ];
-    let native = records
-        .iter()
-        .map(Value::to_string)
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    fs::write(&events, &native).unwrap();
-
-    let listed = list_grok_sessions(&paths, 10, None).unwrap();
-    assert_eq!(listed[0].status, "recent");
-    assert_eq!(
-        listed[0].deletion_eligibility,
-        Some(GrokDeletionEligibility {
-            allowed: true,
-            reason: None,
-        })
-    );
-    let before = directory_snapshot(&path).unwrap();
-    assert!(preview_grok_delete(&paths, &id).is_ok());
-    assert_eq!(fs::read(&events).unwrap(), native.as_bytes());
-    assert_eq!(directory_snapshot(&path).unwrap(), before);
-
-    fs::remove_dir_all(paths.home).unwrap();
-}
-
-#[test]
-fn grok_delete_preview_accepts_corrupt_activity_records() {
-    let (paths, id, path) = fixture();
-    let events = path.join("events.jsonl");
-    let corrupt = b"not-json\n";
-    fs::write(&events, corrupt).unwrap();
-
-    let listed = list_grok_sessions(&paths, 10, None).unwrap();
-    assert_eq!(listed[0].status, "unknown");
-    let eligibility = listed[0].deletion_eligibility.as_ref().unwrap();
-    assert!(eligibility.allowed);
-    assert!(eligibility.reason.is_none());
-    assert!(preview_grok_delete(&paths, &id).is_ok());
-    assert_eq!(fs::read(&events).unwrap(), corrupt);
-
+    for (native, status) in [
+        // The final line is still being written.
+        (
+            format!(
+                "{started}\n{}\n{{\"type\":\"turn_started\"",
+                ended("completed")
+            ),
+            "recent",
+        ),
+        // Running, but no process owns it.
+        (format!("{started}\n"), "unknown"),
+        (format!("{started}\n{}\n", ended("failed")), "recent"),
+        ("not-json\n".to_owned(), "unknown"),
+    ] {
+        fs::write(&events, &native).unwrap();
+        let listed = list_grok_sessions(&paths, 10, None).unwrap();
+        assert_eq!(listed[0].status, status, "{native}");
+        assert_eq!(
+            listed[0].deletion_eligibility,
+            Some(GrokDeletionEligibility {
+                allowed: true,
+                reason: None,
+            }),
+            "{native}"
+        );
+        let before = directory_snapshot(&path).unwrap();
+        let preview = preview_grok_delete(&paths, &id).unwrap();
+        assert_eq!(preview.id, id);
+        let batch = sessions
+            .bulk_preview(crate::services::sessions::SessionBatchRequest {
+                include_descendants: false,
+                provider: crate::services::sessions::SessionProvider::Grok,
+                operation: crate::services::sessions::SessionOperation::Delete,
+                session_keys: vec![id.clone()],
+            })
+            .unwrap();
+        assert!(batch.items[0].allowed, "{native}");
+        assert_eq!(
+            batch.items[0].fingerprint.as_deref(),
+            Some(preview.fingerprint.as_str())
+        );
+        assert_eq!(fs::read(&events).unwrap(), native.as_bytes());
+        assert_eq!(directory_snapshot(&path).unwrap(), before, "{native}");
+    }
     fs::remove_dir_all(paths.home).unwrap();
 }
 
