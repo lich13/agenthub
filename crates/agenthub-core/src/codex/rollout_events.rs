@@ -11,7 +11,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File},
+    fs::File,
     io::{BufRead, BufReader, Seek, SeekFrom},
     path::Path,
     sync::Arc,
@@ -54,7 +54,7 @@ pub fn is_macos_network_volume_path(path: &Path) -> bool {
         let mut current = Some(path);
         while let Some(candidate) = current {
             if candidate.exists() {
-                return fs::canonicalize(candidate)
+                return std::fs::canonicalize(candidate)
                     .map(|canonical| canonical.starts_with("/Volumes"))
                     .unwrap_or(true);
             }

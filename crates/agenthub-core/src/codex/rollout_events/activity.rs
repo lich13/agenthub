@@ -1010,6 +1010,7 @@ pub(crate) fn rollout_has_running_signal(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn streaming_selection_keeps_its_turn_scope_and_propagates_late_read_errors() {
