@@ -1005,15 +1005,18 @@ fn hook_stop_event_type(input: &ProbeEventInput, raw_kind: &str) -> String {
     if normalized_kind == "recoverable" {
         return "recoverable".to_string();
     }
-    if input.body_source.as_deref() == Some("proposed_plan") {
+    if matches!(
+        input.body_source.as_deref(),
+        Some("proposed_plan" | "request_user_input")
+    ) {
         return "reply_needed".to_string();
     }
-    if let Some(message) = input.last_assistant_message.as_deref() {
-        if let Some((_, _, event_type)) = classify_hook_stop_event(message) {
-            return event_type.to_string();
-        }
-    }
-    "hook_stop".to_string()
+    input
+        .last_assistant_message
+        .as_deref()
+        .and_then(classify_hook_stop_event)
+        .unwrap_or("hook_stop")
+        .to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1087,26 +1090,22 @@ fn probe_event_kind(input: &ProbeEventInput, event_type: &str) -> String {
     }
 }
 
-fn classify_hook_stop_event(body: &str) -> Option<(&'static str, &'static str, &'static str)> {
+/// Whether a reply asks the user something is decided from its rollout, never
+/// from words it happens to contain; only a plan block speaks for itself.
+fn classify_hook_stop_event(body: &str) -> Option<&'static str> {
     let trimmed = body.trim();
-    let normalized = trimmed.to_ascii_lowercase();
-    if normalized.is_empty()
+    if trimmed.is_empty()
         || is_probe_stop_hook_system_message(trimmed)
         || is_probe_machine_control_payload(trimmed)
     {
-        return None;
+        None
+    } else if contains_probe_proposed_plan(trimmed) {
+        Some("reply_needed")
+    } else if is_probe_terminal_stop_error(trimmed) {
+        Some("recoverable")
+    } else {
+        Some("completion")
     }
-    if contains_probe_proposed_plan(trimmed)
-        || normalized.contains("等待用户回复")
-        || normalized.contains("等待用户选择")
-        || normalized.contains("request_user_input")
-    {
-        return Some(("reply_needed", "需要回复", "reply_needed"));
-    }
-    if is_probe_terminal_stop_error(trimmed) {
-        return Some(("recoverable", "线程异常停止", "recoverable"));
-    }
-    Some(("completion", "任务完成", "completion"))
 }
 
 fn contains_probe_proposed_plan(text: &str) -> bool {
@@ -2174,6 +2173,40 @@ mod tests {
             event.dedupe_key.starts_with("completion:"),
             "dedupe key must use the classified event kind"
         );
+    }
+
+    #[test]
+    fn hook_stop_reply_that_only_mentions_a_question_is_a_completion() {
+        let runtime = ProbeRuntime::new(
+            Config::current_defaults().unwrap(),
+            PlatformPaths::linux_server(),
+        );
+        let build = |body: &str, source: Option<&str>| {
+            ProbeRuntime::build_event_for(
+                &runtime.config,
+                runtime.paths.kind,
+                ProbeEventInput::hook_stop_with_context(
+                    Some("thread-mention"),
+                    Some("turn-mention"),
+                    Some("thread-mention"),
+                    None,
+                    Some(body),
+                    "hook-stop",
+                )
+                .with_body_source(source),
+            )
+        };
+        for body in [
+            "已修复 request_user_input 的超时处理。",
+            "界面现在显示“等待用户选择”和“等待用户回复”两种状态。",
+        ] {
+            let event = build(body, Some("last_assistant_message"));
+            assert_eq!(event.kind, "completion", "{body}");
+            assert_eq!(event.event_type, "completion", "{body}");
+        }
+        let question = build("问题 1：继续吗？", Some("request_user_input"));
+        assert_eq!(question.kind, "reply-needed");
+        assert_eq!(question.event_type, "reply_needed");
     }
 
     #[test]
