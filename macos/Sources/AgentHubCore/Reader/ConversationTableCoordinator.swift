@@ -1527,7 +1527,8 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             return (!available && (reason?.isEmpty == false)) ? 54 : 34
 
         case .historyCollapse:
-            return 64
+            // The card is 64 pt; content starts 2 pt into the row.
+            return 68
 
         case .systemNotice:
             return 36

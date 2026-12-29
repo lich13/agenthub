@@ -313,6 +313,20 @@ final class ReaderContentRegressionTests: XCTestCase {
         )
     }
 
+    func testFixedHeightRowsAreTallEnoughForTheirContent() {
+        let coordinator = ConversationTableCoordinator(store: makeStore(), disclosureStore: ActivityDisclosureStore())
+        for kind in [
+            ConversationRowKind.historyCollapse(eyebrow: "较早消息", label: "12 条历史对话已折叠", expanded: false),
+            .systemNotice(label: "hook", detail: "ok"),
+            .subagent(SubagentActivity(agentId: "a1", name: "审查", status: "completed", available: true), supported: true),
+            .subagent(SubagentActivity(agentId: "a1", name: "审查", status: "completed", available: true), supported: false),
+        ] {
+            let (cell, height) = configuredCell(kind, coordinator: coordinator)
+            let content = cell.containerStack.convert(cell.containerStack.bounds, to: cell)
+            XCTAssertTrue(cell.bounds.contains(content), "\(kind): \(content) in \(height)")
+        }
+    }
+
     // MARK: - Narrow windows
 
     func testStepTitlesStayOnOneLineInANarrowReader() throws {
