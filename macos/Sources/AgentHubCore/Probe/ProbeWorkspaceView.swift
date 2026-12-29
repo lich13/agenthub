@@ -40,6 +40,43 @@ private struct HostIntegrationEntry: Identifiable, Equatable {
     let kind: HostIntegrationEntryKind
 }
 
+/// The job last started from this page. A new start drops the previous job first, so an earlier result
+/// never answers for a request that is still pending or was refused.
+struct ProbeJobState: Equatable, Sendable {
+    static let barkTest = "probe.barkTest"
+
+    private(set) var action: String?
+    private(set) var jobId: String?
+    private(set) var starting = false
+    private(set) var startError: String?
+
+    mutating func begin(_ action: String) {
+        self = ProbeJobState()
+        self.action = action
+        starting = true
+    }
+
+    mutating func started(jobId: String?) {
+        self.jobId = jobId
+        starting = false
+    }
+
+    mutating func startFailed(_ message: String) {
+        startError = message
+        starting = false
+    }
+
+    func barkTestNotice(job: JobRecord?) -> (tone: StatusChipTone, text: String)? {
+        guard action == Self.barkTest else { return nil }
+        if let startError { return (.danger, "测试推送失败：\(startError)") }
+        switch job?.status {
+        case "succeeded": return (.success, "Bark 已受理")
+        case "failed": return (.danger, "发送失败，请查看执行记录")
+        default: return starting || jobId != nil ? (.muted, "正在发送，遇到临时故障将自动重试…") : nil
+        }
+    }
+}
+
 struct ProbeWorkspaceView: View {
     @Environment(\.agentHubPalette) private var palette
     @ObservedObject var store: RuntimeConnectionStore
@@ -57,9 +94,7 @@ struct ProbeWorkspaceView: View {
     @State private var saveMessage: (tone: StatusChipTone, text: String)?
     @State private var actionMessage: (tone: StatusChipTone, text: String)?
 
-    @State private var activeJobId: String?
-    @State private var startingJob = false
-    @State private var activeJobAction: String?
+    @State private var job = ProbeJobState()
 
     @State private var integrationStatus = ProbeIntegrationStatusState()
     @State private var pendingHookDialog: PendingHookDialog?
@@ -123,8 +158,8 @@ struct ProbeWorkspaceView: View {
     }
 
     private var jobBusy: Bool {
-        if startingJob { return true }
-        guard let id = activeJobId else { return false }
+        if job.starting { return true }
+        guard let id = job.jobId else { return false }
         return store.isTrackedJobActive(id)
     }
 
@@ -339,14 +374,14 @@ struct ProbeWorkspaceView: View {
             }
             .background(palette.background.color)
         }
-        .onChange(of: activeJobId.flatMap { store.trackedJobs[$0]?.status }) { jobStatus in
-            if jobStatus == "failed", let id = activeJobId {
+        .onChange(of: job.jobId.flatMap { store.trackedJobs[$0]?.status }) { jobStatus in
+            if jobStatus == "failed", let id = job.jobId {
                 disclosureRules.observeIssue(
                     machineScope: store.machineScope,
                     section: .jobs,
                     issueSignature: "job:\(id):failed"
                 )
-                if activeJobAction == "probe.barkTest" {
+                if job.action == ProbeJobState.barkTest {
                     disclosureRules.observeIssue(
                         machineScope: store.machineScope,
                         section: .bark,
@@ -355,7 +390,7 @@ struct ProbeWorkspaceView: View {
                 }
             }
             guard jobStatus == "succeeded" || jobStatus == "failed",
-                  activeJobAction == "probe.installHooks" || activeJobAction == "probe.removeHooks"
+                  job.action == "probe.installHooks" || job.action == "probe.removeHooks"
             else { return }
             Task { await refreshAll(force: true) }
         }
@@ -365,7 +400,6 @@ struct ProbeWorkspaceView: View {
             statusEventsSeq &+= 1
             loadingStatus = false
             saving = false
-            startingJob = false
             hookBusy = false
             disclosureRules.resetIfMachineChanged(store.machineScope)
             settingsSync.reset(revision: store.revision)
@@ -376,8 +410,7 @@ struct ProbeWorkspaceView: View {
             eventsError = nil
             saveMessage = nil
             actionMessage = nil
-            activeJobId = nil
-            activeJobAction = nil
+            job = ProbeJobState()
             pendingHookDialog = nil
             integrationStatus.reset()
             await refreshAll(force: false)
@@ -725,22 +758,10 @@ struct ProbeWorkspaceView: View {
                         }
                     }
 
-                    if activeJobAction == "probe.barkTest", let id = activeJobId {
-                        let sendingNotice = "正在发送，遇到临时故障将自动重试…"
-                        let statusText: String = if let job = store.trackedJobs[id] {
-                            if job.status == "succeeded" {
-                                "Bark 已受理"
-                            } else if job.status == "failed" {
-                                "发送失败，请查看执行记录"
-                            } else {
-                                sendingNotice
-                            }
-                        } else {
-                            sendingNotice
-                        }
-                        Text(statusText)
+                    if let notice = job.barkTestNotice(job: job.jobId.flatMap { store.trackedJobs[$0] }) {
+                        Text(notice.text)
                             .font(DesignFonts.body(12))
-                            .foregroundStyle(palette.textMuted.color)
+                            .foregroundStyle(messageColor(notice.tone).color)
                     }
 
                     if saveTarget == .bark, let saveMessage {
@@ -1234,6 +1255,14 @@ struct ProbeWorkspaceView: View {
     }
     // MARK: - Helpers & Actions
 
+    private func messageColor(_ tone: StatusChipTone) -> RGBAColor {
+        switch tone {
+        case .success: palette.okFg
+        case .danger: palette.errFg
+        default: palette.textMuted
+        }
+    }
+
     private func compactSwitchTile(label: String, isOn: Binding<Bool>) -> some View {
         HStack(spacing: 8) {
             Text(label)
@@ -1513,31 +1542,34 @@ struct ProbeWorkspaceView: View {
         if settingsSync.barkHasUnsavedChanges {
             guard await saveSettings(scope: .bark) else { return }
         }
-        await startProbeJob("probe.barkTest", label: "AgentHub 推送测试", revision: revision)
+        await startProbeJob(ProbeJobState.barkTest, label: "AgentHub 推送测试", revision: revision)
     }
 
     private func startProbeJob(_ command: String, label: String, revision: UInt64) async {
         guard !jobBusy, store.revision == revision else { return }
         let epoch = machineEpoch
-        startingJob = true
-        defer {
-            if machineEpoch == epoch {
-                startingJob = false
-            }
-        }
         actionMessage = nil
-        activeJobAction = command
+        job.begin(command)
         do {
             let res: StartedJobResponse = try await store.rpc(command, at: revision)
             guard store.revision == revision, machineEpoch == epoch else { return }
-            activeJobId = res.jobId
+            job.started(jobId: res.jobId)
             store.trackStartedJob(res.jobId)
-            if command != "probe.barkTest" {
+            if command != ProbeJobState.barkTest {
                 actionMessage = (.success, "\(label) 已开始")
             }
         } catch {
             guard store.revision == revision, machineEpoch == epoch else { return }
-            actionMessage = (.danger, "\(label) 失败: \(error.localizedDescription)")
+            job.startFailed(error.localizedDescription)
+            if command == ProbeJobState.barkTest {
+                disclosureRules.observeIssue(
+                    machineScope: store.machineScope,
+                    section: .bark,
+                    issueSignature: "barkTest:start:\(error.localizedDescription)"
+                )
+            } else {
+                actionMessage = (.danger, "\(label) 失败: \(error.localizedDescription)")
+            }
         }
     }
 

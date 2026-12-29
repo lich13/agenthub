@@ -133,13 +133,17 @@ struct JobRecordRowView: View {
         self.onToggle = onToggle
     }
 
-    var body: some View {
-        let tone: StatusChipTone = switch job.status {
-        case "succeeded": .success
-        case "failed": .danger
-        case "running": .warning
-        default: .neutral
+    static func statusBadge(_ status: String) -> (label: String, tone: StatusChipTone) {
+        switch status {
+        case "running": ("运行中", .warning)
+        case "succeeded": ("成功", .success)
+        case "failed": ("失败", .danger)
+        default: ("状态未知", .neutral)
         }
+    }
+
+    var body: some View {
+        let badge = Self.statusBadge(job.status)
         VStack(alignment: .leading, spacing: 8) {
             Button(action: onToggle) {
                 HStack(spacing: 8) {
@@ -150,7 +154,7 @@ struct JobRecordRowView: View {
                         .foregroundStyle(palette.textPrimary.color)
                         .lineLimit(1)
                     Spacer(minLength: 8)
-                    StatusChip(job.status, tone: tone)
+                    StatusChip(badge.label, tone: badge.tone)
                 }
                 .frame(minHeight: 28)
                 .contentShape(Rectangle())

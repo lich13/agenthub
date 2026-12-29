@@ -832,6 +832,43 @@ final class ProbeAndSettingsConsoleTests: XCTestCase {
         XCTAssertTrue(racing.barkHasUnsavedChanges)
     }
 
+    func testBarkTestNoticeNeverReusesTheResultOfAnEarlierJob() {
+        func record(_ status: String) -> JobRecord {
+            JobRecord(id: "job-1", kind: "probe.barkTest", status: status, title: "AgentHub 推送测试", startedAt: 1)
+        }
+        var job = ProbeJobState()
+        job.begin(ProbeJobState.barkTest)
+        job.started(jobId: "job-1")
+        XCTAssertEqual(job.barkTestNotice(job: record("succeeded"))?.text, "Bark 已受理")
+        XCTAssertEqual(job.barkTestNotice(job: record("failed"))?.tone, .danger)
+
+        job.begin(ProbeJobState.barkTest)
+        XCTAssertNil(job.jobId, "Starting again must forget the finished job before the request returns")
+        XCTAssertEqual(job.barkTestNotice(job: nil)?.tone, .muted)
+        job.startFailed("连接切换中")
+        XCTAssertFalse(job.starting)
+        let notice = job.barkTestNotice(job: nil)
+        XCTAssertEqual(notice?.tone, .danger)
+        XCTAssertEqual(notice?.text, "测试推送失败：连接切换中")
+
+        job.begin("probe.installHooks")
+        XCTAssertNil(job.barkTestNotice(job: record("succeeded")), "Another action's job is not a Bark result")
+    }
+
+    @MainActor
+    func testUnreadServiceVersionIsNotReplacedByTheAppVersion() {
+        XCTAssertEqual(MaintenanceOpsView.currentVersionLabel(status: nil, loading: true), "读取中…")
+        XCTAssertEqual(MaintenanceOpsView.currentVersionLabel(status: nil, loading: false), "—")
+    }
+
+    @MainActor
+    func testJobStatusBadgesAreLocalized() {
+        XCTAssertEqual(
+            ["running", "succeeded", "failed", "unexpected"].map { JobRecordRowView.statusBadge($0).label },
+            ["运行中", "成功", "失败", "状态未知"]
+        )
+    }
+
     @MainActor
     func testMissingTrackedJobPublishesTerminalEntryAndClearsActiveBusyState() async throws {
         let suite = "com.lich13.agenthub.missingjob.\(UUID().uuidString)"

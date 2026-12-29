@@ -183,18 +183,18 @@ struct MaintenanceOpsView: View {
         }
     }
 
+    /// The panel describes the selected machine's service, which this app's own version says nothing about.
+    static func currentVersionLabel(status: UpdateStatus?, loading: Bool) -> String {
+        if let status { return UpdateVersionFormatter.displayVersion(status.currentVersion) }
+        return loading ? "读取中…" : "—"
+    }
+
     @ViewBuilder
     private var updatePanelSection: some View {
         let title = UpdateActionViewItem.panelTitle(capabilities: store.capabilities)
         let working = updateBusy || updateStatus?.state == "checking" || updateStatus?.state == "installing"
         let failure = updateError ?? (updateJob?.status == "failed" ? (updateJob?.error ?? "更新操作失败") : nil)
-        let versionLabel: String = if let st = updateStatus {
-            UpdateVersionFormatter.displayVersion(st.currentVersion)
-        } else if updateLoading {
-            "读取中…"
-        } else {
-            UpdateVersionFormatter.displayVersion(LayoutMetrics.fallbackAppVersion)
-        }
+        let versionLabel = Self.currentVersionLabel(status: updateStatus, loading: updateLoading)
 
         PanelCard(title: title, icon: .refreshCw) {
             VStack(alignment: .leading, spacing: 12) {
@@ -325,6 +325,8 @@ struct MaintenanceOpsView: View {
             }
         }
         updateError = nil
+        // A finished earlier job must not report success for this action.
+        activeUpdateJobId = nil
         lastUpdateAction = action
         let command: String = switch action {
         case .check: "updates.check"
