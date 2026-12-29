@@ -21,7 +21,7 @@ private enum PiFixture {
 
     static func detail(title: String) -> String {
         """
-        {"summary":\(summary(title: title)),"events":[{"id":"p-u1","kind":"user_message","text":"检查受管扩展的安装状态"},{"id":"p-a1","kind":"assistant_message","text":"扩展已安装，状态登记可读。"}],"totalEvents":2,"hasMore":false}
+        {"summary":\(summary(title: title)),"events":[{"id":"p-u1","kind":"user_message","text":"检查受管扩展的安装状态"},{"id":"p-a1","kind":"assistant_message","text":"扩展已安装，状态登记可读。"}],"timeline":[{"id":"p-u1","title":"检查受管扩展的安装状态"}],"totalEvents":2,"hasMore":false}
         """
     }
 
