@@ -79,6 +79,34 @@ final class TableGridDocumentView: FlippedDocumentView {
     }
 }
 
+/// Card for quotes that hold code, tables or other quotes; prose-only quotes are drawn by the text view.
+@MainActor
+private final class QuoteContainerView: NSView {
+    init(palette: DesignPalette) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = palette.surface.nsColor.cgColor
+        layer?.cornerRadius = CornerRadius.control
+        layer?.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+        let bar = NSView()
+        bar.wantsLayer = true
+        bar.layer?.backgroundColor = palette.accent.nsColor.cgColor
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bar.topAnchor.constraint(equalTo: topAnchor),
+            bar.bottomAnchor.constraint(equalTo: bottomAnchor),
+            bar.widthAnchor.constraint(equalToConstant: 3),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
 @MainActor
 private final class CodeBlockContainerView: NSView {
     let copyButton: IconFeedbackActionButton
@@ -128,7 +156,7 @@ private final class CodeBlockContainerView: NSView {
     func updateCopyVisibility() {
         let narrow = bounds.width > 0 && bounds.width <= LayoutMetrics.narrowBreakpoint
         let focusedInside = (window?.firstResponder as? NSView).map { $0 === self || $0.isDescendant(of: self) } ?? false
-        let visible = isHovered || focusedInside || copyButton.isShowingCopied || narrow
+        let visible = isHovered || focusedInside || copyButton.feedback != nil || narrow
         copyButton.alphaValue = visible ? 1.0 : 0.0
     }
 }
@@ -143,8 +171,6 @@ extension ConversationRowCellView {
         into targetStack: NSStackView? = nil,
         alreadyCleaned: Bool = false
     ) {
-        let destStack = targetStack ?? containerStack
-        let palette = coordinator.palette
         let segs = GfmLayoutCache.shared.getOrRender(
             markdown: markdown,
             foldInstructions: foldInstructions,
@@ -154,11 +180,21 @@ extension ConversationRowCellView {
             alreadyCleaned: alreadyCleaned
         )
 
+        buildSegmentViews(segs, ownerId: ownerId, width: width, coordinator: coordinator, into: targetStack ?? containerStack)
+    }
+
+    private func buildSegmentViews(
+        _ segs: [GfmRenderedSegment],
+        ownerId: String,
+        width: CGFloat,
+        coordinator: ConversationTableCoordinator,
+        into destStack: NSStackView
+    ) {
+        let palette = coordinator.palette
         for seg in segs {
             switch seg {
             case let .prose(attr):
-                let tv = makeProseTextView(attr: attr, width: width, coordinator: coordinator)
-                destStack.addArrangedSubview(tv)
+                destStack.addArrangedSubview(makeProseTextView(attr: attr, width: width, coordinator: coordinator))
 
             case let .codeBlock(lang, code):
                 destStack.addArrangedSubview(makeCodeBlockView(lang: lang, code: code, width: width, coordinator: coordinator))
@@ -192,6 +228,25 @@ extension ConversationRowCellView {
                         coordinator: coordinator
                     )
                 )
+
+            case let .container(indent, quoted, segments):
+                let layout = GfmRenderedSegment.containerLayout(indent: indent, quoted: quoted, width: width)
+                let box = quoted ? QuoteContainerView(palette: palette) : NSView()
+                box.translatesAutoresizingMaskIntoConstraints = false
+                let inner = NSStackView()
+                inner.orientation = .vertical
+                inner.alignment = .leading
+                inner.spacing = 8
+                inner.translatesAutoresizingMaskIntoConstraints = false
+                box.addSubview(inner)
+                buildSegmentViews(segments, ownerId: ownerId, width: layout.contentWidth, coordinator: coordinator, into: inner)
+                NSLayoutConstraint.activate([
+                    box.widthAnchor.constraint(equalToConstant: width),
+                    inner.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: layout.leading),
+                    inner.topAnchor.constraint(equalTo: box.topAnchor, constant: layout.verticalPadding),
+                    inner.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -layout.verticalPadding),
+                ])
+                destStack.addArrangedSubview(box)
             }
         }
     }
@@ -209,20 +264,13 @@ extension ConversationRowCellView {
         let card = NSView()
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
-        card.layer?.cornerRadius = 10
+        card.layer?.cornerRadius = CornerRadius.control
         card.layer?.backgroundColor = palette.surface.nsColor.cgColor
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
 
-        let header = ActionRowContainerView()
-        header.hoverFill = palette.hover.nsColor
-        header.focusRingColor = palette.accent.nsColor
-        header.accessibilityExpandedState = open
-        header.setAccessibilityLabel(title)
-        header.translatesAutoresizingMaskIntoConstraints = false
-        header.onTap = { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: scopedKey, currentlyOpen: open)
-        }
+        let header = ReaderActionRowView(label: title, palette: palette, hoverFill: palette.hover.nsColor, cornerRadius: CornerRadius.small)
+        header.toggles(scopedKey, open: open, in: coordinator)
         let hStack = NSStackView()
         hStack.orientation = .horizontal
         hStack.alignment = .centerY
@@ -304,9 +352,9 @@ extension ConversationRowCellView {
             let copyPath = target?.path ?? rawFileHref
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(copyPath, forType: .string)
-            coordinator.onCopyFeedback?(
+            coordinator.onCopyFeedback?(.success(
                 (target?.resolved == false) ? "已复制原路径；缺少工作目录，无法定位。" : "已复制路径"
-            )
+            ))
             return true
         }
         if let fileTarget = FileLinksAndPlanExport.fileLinkTarget(href, cwd: coordinator.cwd) {
@@ -316,15 +364,15 @@ extension ConversationRowCellView {
                     do {
                         try await FileOpenerService.revealPaths([targetPath])
                     } catch {
-                        coordinator?.onCopyFeedback?("无法在 Finder 中显示，请检查文件是否仍存在")
+                        coordinator?.onCopyFeedback?(.failure("无法在 Finder 中显示，请检查文件是否仍存在"))
                     }
                 }
             } else {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(fileTarget.path, forType: .string)
-                coordinator.onCopyFeedback?(
+                coordinator.onCopyFeedback?(.success(
                     fileTarget.resolved ? "已复制路径" : "已复制原路径；缺少工作目录，无法定位。"
-                )
+                ))
             }
             return true
         }
@@ -389,11 +437,11 @@ extension ConversationRowCellView {
         ) { [weak coordinator] in
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(normalizedCode, forType: .string)
-            coordinator?.onCopyFeedback?("已复制代码")
+            coordinator?.onCopyFeedback?(.success("已复制代码"))
         }
 
         let box = CodeBlockContainerView(copyButton: copyBtn)
-        box.layer?.cornerRadius = 12
+        box.layer?.cornerRadius = CornerRadius.panel
         box.layer?.backgroundColor = palette.codeBg.nsColor.cgColor
         box.layer?.borderWidth = 1
         box.layer?.borderColor = palette.borderSubtle.nsColor.cgColor

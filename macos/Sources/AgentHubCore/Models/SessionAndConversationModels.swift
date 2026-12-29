@@ -491,22 +491,6 @@ public struct ThreadSummary: Codable, Equatable, Sendable, Identifiable {
         self.rolloutPath = rolloutPath
         self.storageSize = storageSize
     }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        storageSize = try c.decodeIfPresent(SessionStorageSize.self, forKey: .storageSize)
-        id = try c.decode(String.self, forKey: .id)
-        title = try c.decode(String.self, forKey: .title)
-        status = try c.decode(String.self, forKey: .status)
-        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
-        archivedAt = try c.decodeIfPresent(String.self, forKey: .archivedAt)
-        messageCount = try c.decode(Int.self, forKey: .messageCount)
-        latestMessage = try c.decodeIfPresent(String.self, forKey: .latestMessage)
-        cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
-        workspaceRoot = try c.decodeIfPresent(String.self, forKey: .workspaceRoot)
-        model = try c.decodeIfPresent(String.self, forKey: .model)
-        rolloutPath = try c.decodeIfPresent(String.self, forKey: .rolloutPath)
-    }
 }
 
 public struct ThreadDetail: Codable, Equatable, Sendable {

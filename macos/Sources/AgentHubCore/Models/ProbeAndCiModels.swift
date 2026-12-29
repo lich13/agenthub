@@ -358,97 +358,64 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
         }
     }
 
-    /// Returns the raw per-platform master switch so turning off the last sub-category pill
-    /// never hides the inline category bar or prevents turning a single category back on.
-    public func isPlatformEnabled(_ platform: SessionProvider) -> Bool {
+    private static func platformSwitch(_ platform: SessionProvider) -> WritableKeyPath<ProbeSettingsDraft, Bool> {
         switch platform {
-        case .codex: notifyCodex
-        case .claudeCode: notifyClaude
-        case .grok: notifyGrok
-        case .grokbot: notifyGrokbot
-        case .antigravity: notifyAntigravity
-        case .dsh: notifyDsh
-        case .pi: notifyPi
+        case .codex: \.notifyCodex
+        case .claudeCode: \.notifyClaude
+        case .grok: \.notifyGrok
+        case .grokbot: \.notifyGrokbot
+        case .antigravity: \.notifyAntigravity
+        case .dsh: \.notifyDsh
+        case .pi: \.notifyPi
         }
     }
 
+    private static func categorySwitch(
+        _ platform: SessionProvider,
+        _ category: ProbeEventCategory
+    ) -> WritableKeyPath<ProbeSettingsDraft, Bool>? {
+        switch (platform, category) {
+        case (.codex, .completion): \.notifyCompletion
+        case (.codex, .replyNeeded): \.notifyReplyNeeded
+        case (.codex, .failure): \.notifyRecoverable
+        case (.claudeCode, .completion): \.notifyClaudeCompletion
+        case (.claudeCode, .replyNeeded): \.notifyClaudeReplyNeeded
+        case (.claudeCode, .failure): \.notifyClaudeFailure
+        case (.grok, .completion): \.notifyGrokCompletion
+        case (.grok, .replyNeeded): \.notifyGrokReplyNeeded
+        case (.grok, .failure): \.notifyGrokFailure
+        case (.antigravity, .completion): \.notifyAntigravityCompletion
+        case (.antigravity, .replyNeeded): \.notifyAntigravityReplyNeeded
+        case (.antigravity, .authorization): \.notifyAntigravityAuthorization
+        case (.antigravity, .failure): \.notifyAntigravityFailure
+        case (.dsh, .completion): \.notifyDshCompletion
+        case (.dsh, .replyNeeded): \.notifyDshReplyNeeded
+        case (.dsh, .authorization): \.notifyDshAuthorization
+        case (.dsh, .failure): \.notifyDshFailure
+        case (.pi, .completion): \.notifyPiCompletion
+        case (.pi, .replyNeeded): \.notifyPiReplyNeeded
+        case (.pi, .authorization): \.notifyPiAuthorization
+        case (.pi, .failure): \.notifyPiFailure
+        case (.codex, .authorization), (.claudeCode, .authorization), (.grok, .authorization), (.grokbot, _): nil
+        }
+    }
+
+    /// Returns the raw per-platform master switch so turning off the last sub-category pill
+    /// never hides the inline category bar or prevents turning a single category back on.
+    public func isPlatformEnabled(_ platform: SessionProvider) -> Bool {
+        self[keyPath: Self.platformSwitch(platform)]
+    }
+
     public mutating func setPlatformEnabled(_ platform: SessionProvider, enabled: Bool) {
-        switch platform {
-        case .codex:
-            notifyCodex = enabled
-            if enabled && !(notifyCompletion || notifyReplyNeeded || notifyRecoverable) {
-                notifyCompletion = true
-                notifyReplyNeeded = true
-                notifyRecoverable = true
-            }
-        case .claudeCode:
-            notifyClaude = enabled
-            if enabled && !(notifyClaudeCompletion || notifyClaudeFailure || notifyClaudeReplyNeeded) {
-                notifyClaudeCompletion = true
-                notifyClaudeFailure = true
-                notifyClaudeReplyNeeded = true
-            }
-        case .grok:
-            notifyGrok = enabled
-            if enabled && !(notifyGrokCompletion || notifyGrokFailure || notifyGrokReplyNeeded) {
-                notifyGrokCompletion = true
-                notifyGrokFailure = true
-                notifyGrokReplyNeeded = true
-            }
-        case .grokbot:
-            notifyGrokbot = enabled
-        case .antigravity:
-            notifyAntigravity = enabled
-            if enabled && !(notifyAntigravityCompletion || notifyAntigravityFailure || notifyAntigravityReplyNeeded || notifyAntigravityAuthorization) {
-                notifyAntigravityCompletion = true
-                notifyAntigravityFailure = true
-                notifyAntigravityReplyNeeded = true
-                notifyAntigravityAuthorization = true
-            }
-        case .dsh:
-            notifyDsh = enabled
-            if enabled && !(notifyDshCompletion || notifyDshFailure || notifyDshReplyNeeded || notifyDshAuthorization) {
-                notifyDshCompletion = true
-                notifyDshFailure = true
-                notifyDshReplyNeeded = true
-                notifyDshAuthorization = true
-            }
-        case .pi:
-            notifyPi = enabled
-            if enabled && !(notifyPiCompletion || notifyPiFailure || notifyPiReplyNeeded || notifyPiAuthorization) {
-                notifyPiCompletion = true
-                notifyPiFailure = true
-                notifyPiReplyNeeded = true
-                notifyPiAuthorization = true
-            }
+        self[keyPath: Self.platformSwitch(platform)] = enabled
+        let categories = Self.supportedCategories(for: platform)
+        if enabled && !categories.contains(where: { isCategoryEnabled(platform, $0) }) {
+            categories.forEach { setCategoryEnabled(platform, $0, enabled: true) }
         }
     }
 
     public func isCategoryEnabled(_ platform: SessionProvider, _ category: ProbeEventCategory) -> Bool {
-        switch (platform, category) {
-        case (.codex, .completion): notifyCompletion
-        case (.codex, .replyNeeded): notifyReplyNeeded
-        case (.codex, .failure): notifyRecoverable
-        case (.claudeCode, .completion): notifyClaudeCompletion
-        case (.claudeCode, .replyNeeded): notifyClaudeReplyNeeded
-        case (.claudeCode, .failure): notifyClaudeFailure
-        case (.grok, .completion): notifyGrokCompletion
-        case (.grok, .replyNeeded): notifyGrokReplyNeeded
-        case (.grok, .failure): notifyGrokFailure
-        case (.antigravity, .completion): notifyAntigravityCompletion
-        case (.antigravity, .replyNeeded): notifyAntigravityReplyNeeded
-        case (.antigravity, .authorization): notifyAntigravityAuthorization
-        case (.antigravity, .failure): notifyAntigravityFailure
-        case (.dsh, .completion): notifyDshCompletion
-        case (.dsh, .replyNeeded): notifyDshReplyNeeded
-        case (.dsh, .authorization): notifyDshAuthorization
-        case (.dsh, .failure): notifyDshFailure
-        case (.pi, .completion): notifyPiCompletion
-        case (.pi, .replyNeeded): notifyPiReplyNeeded
-        case (.pi, .authorization): notifyPiAuthorization
-        case (.pi, .failure): notifyPiFailure
-        case (.codex, .authorization), (.claudeCode, .authorization), (.grok, .authorization), (.grokbot, _): false
-        }
+        Self.categorySwitch(platform, category).map { self[keyPath: $0] } ?? false
     }
 
     public mutating func setCategoryEnabled(
@@ -456,30 +423,7 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
         _ category: ProbeEventCategory,
         enabled: Bool
     ) {
-        switch (platform, category) {
-        case (.codex, .completion): notifyCompletion = enabled
-        case (.codex, .replyNeeded): notifyReplyNeeded = enabled
-        case (.codex, .failure): notifyRecoverable = enabled
-        case (.claudeCode, .completion): notifyClaudeCompletion = enabled
-        case (.claudeCode, .replyNeeded): notifyClaudeReplyNeeded = enabled
-        case (.claudeCode, .failure): notifyClaudeFailure = enabled
-        case (.grok, .completion): notifyGrokCompletion = enabled
-        case (.grok, .replyNeeded): notifyGrokReplyNeeded = enabled
-        case (.grok, .failure): notifyGrokFailure = enabled
-        case (.antigravity, .completion): notifyAntigravityCompletion = enabled
-        case (.antigravity, .replyNeeded): notifyAntigravityReplyNeeded = enabled
-        case (.antigravity, .authorization): notifyAntigravityAuthorization = enabled
-        case (.antigravity, .failure): notifyAntigravityFailure = enabled
-        case (.dsh, .completion): notifyDshCompletion = enabled
-        case (.dsh, .replyNeeded): notifyDshReplyNeeded = enabled
-        case (.dsh, .authorization): notifyDshAuthorization = enabled
-        case (.dsh, .failure): notifyDshFailure = enabled
-        case (.pi, .completion): notifyPiCompletion = enabled
-        case (.pi, .replyNeeded): notifyPiReplyNeeded = enabled
-        case (.pi, .authorization): notifyPiAuthorization = enabled
-        case (.pi, .failure): notifyPiFailure = enabled
-        case (.codex, .authorization), (.claudeCode, .authorization), (.grok, .authorization), (.grokbot, _): break
-        }
+        if let path = Self.categorySwitch(platform, category) { self[keyPath: path] = enabled }
     }
 
     public func validationErrors(for scope: ProbeSettingsSaveScope = .settings) -> [String] {
@@ -594,64 +538,11 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
         }
     }
 
+    /// Two drafts agree on a scope when taking that scope from the other one changes nothing.
     public func subsetEquals(_ other: ProbeSettingsDraft, scope: ProbeSettingsSaveScope) -> Bool {
-        switch scope {
-        case .ci:
-            return notifyGithubCi == other.notifyGithubCi &&
-                githubCiRepositories == other.githubCiRepositories &&
-                githubCiFilterBots == other.githubCiFilterBots
-        case .bark:
-            return barkEnabled == other.barkEnabled &&
-                barkServerUrl == other.barkServerUrl &&
-                barkDeviceKey == other.barkDeviceKey &&
-                barkDeviceKeyConfigured == other.barkDeviceKeyConfigured
-        case .settings:
-            let runtimeEqual: Bool =
-                codexHome == other.codexHome &&
-                hostLabel == other.hostLabel &&
-                probeEnabled == other.probeEnabled &&
-                errorMonitorEnabled == other.errorMonitorEnabled
-            let limitsEqual: Bool =
-                pollSecondsText == other.pollSecondsText &&
-                recentLimitText == other.recentLimitText &&
-                eventRetentionDaysText == other.eventRetentionDaysText
-            let codexEqual: Bool =
-                notifyCompletion == other.notifyCompletion &&
-                notifyReplyNeeded == other.notifyReplyNeeded &&
-                notifyRecoverable == other.notifyRecoverable &&
-                notifyCodex == other.notifyCodex
-            let grokEqual: Bool =
-                notifyGrok == other.notifyGrok &&
-                notifyGrokCompletion == other.notifyGrokCompletion &&
-                notifyGrokFailure == other.notifyGrokFailure &&
-                notifyGrokReplyNeeded == other.notifyGrokReplyNeeded &&
-                notifyGrokbot == other.notifyGrokbot
-            let claudeEqual: Bool =
-                notifyClaude == other.notifyClaude &&
-                notifyClaudeCompletion == other.notifyClaudeCompletion &&
-                notifyClaudeFailure == other.notifyClaudeFailure &&
-                notifyClaudeReplyNeeded == other.notifyClaudeReplyNeeded
-            let antigravityEqual: Bool =
-                notifyAntigravity == other.notifyAntigravity &&
-                notifyAntigravityCompletion == other.notifyAntigravityCompletion &&
-                notifyAntigravityFailure == other.notifyAntigravityFailure &&
-                notifyAntigravityReplyNeeded == other.notifyAntigravityReplyNeeded &&
-                notifyAntigravityAuthorization == other.notifyAntigravityAuthorization
-            let dshEqual: Bool =
-                notifyDsh == other.notifyDsh &&
-                notifyDshCompletion == other.notifyDshCompletion &&
-                notifyDshFailure == other.notifyDshFailure &&
-                notifyDshReplyNeeded == other.notifyDshReplyNeeded &&
-                notifyDshAuthorization == other.notifyDshAuthorization
-            let piEqual: Bool =
-                notifyPi == other.notifyPi &&
-                notifyPiCompletion == other.notifyPiCompletion &&
-                notifyPiFailure == other.notifyPiFailure &&
-                notifyPiReplyNeeded == other.notifyPiReplyNeeded &&
-                notifyPiAuthorization == other.notifyPiAuthorization
-            let providersEqual: Bool = codexEqual && grokEqual && claudeEqual && antigravityEqual && dshEqual && piEqual
-            return runtimeEqual && limitsEqual && providersEqual
-        }
+        var merged = self
+        merged.applySubset(from: other, scope: scope)
+        return merged == self
     }
 
     public mutating func applySubset(from refreshed: ProbeSettingsDraft, scope: ProbeSettingsSaveScope) {
@@ -666,41 +557,11 @@ public struct ProbeSettingsDraft: Equatable, Sendable {
             barkDeviceKey = refreshed.barkDeviceKey
             barkDeviceKeyConfigured = refreshed.barkDeviceKeyConfigured
         case .settings:
-            codexHome = refreshed.codexHome
-            hostLabel = refreshed.hostLabel
-            probeEnabled = refreshed.probeEnabled
-            errorMonitorEnabled = refreshed.errorMonitorEnabled
-            pollSecondsText = refreshed.pollSecondsText
-            recentLimitText = refreshed.recentLimitText
-            eventRetentionDaysText = refreshed.eventRetentionDaysText
-            notifyCompletion = refreshed.notifyCompletion
-            notifyReplyNeeded = refreshed.notifyReplyNeeded
-            notifyRecoverable = refreshed.notifyRecoverable
-            notifyCodex = refreshed.notifyCodex
-            notifyGrok = refreshed.notifyGrok
-            notifyGrokCompletion = refreshed.notifyGrokCompletion
-            notifyGrokFailure = refreshed.notifyGrokFailure
-            notifyGrokReplyNeeded = refreshed.notifyGrokReplyNeeded
-            notifyGrokbot = refreshed.notifyGrokbot
-            notifyClaude = refreshed.notifyClaude
-            notifyClaudeCompletion = refreshed.notifyClaudeCompletion
-            notifyClaudeFailure = refreshed.notifyClaudeFailure
-            notifyClaudeReplyNeeded = refreshed.notifyClaudeReplyNeeded
-            notifyAntigravity = refreshed.notifyAntigravity
-            notifyAntigravityCompletion = refreshed.notifyAntigravityCompletion
-            notifyAntigravityFailure = refreshed.notifyAntigravityFailure
-            notifyAntigravityReplyNeeded = refreshed.notifyAntigravityReplyNeeded
-            notifyAntigravityAuthorization = refreshed.notifyAntigravityAuthorization
-            notifyDsh = refreshed.notifyDsh
-            notifyDshCompletion = refreshed.notifyDshCompletion
-            notifyDshFailure = refreshed.notifyDshFailure
-            notifyDshReplyNeeded = refreshed.notifyDshReplyNeeded
-            notifyDshAuthorization = refreshed.notifyDshAuthorization
-            notifyPi = refreshed.notifyPi
-            notifyPiCompletion = refreshed.notifyPiCompletion
-            notifyPiFailure = refreshed.notifyPiFailure
-            notifyPiReplyNeeded = refreshed.notifyPiReplyNeeded
-            notifyPiAuthorization = refreshed.notifyPiAuthorization
+            // Everything the two panels above do not own.
+            var next = refreshed
+            next.applySubset(from: self, scope: .ci)
+            next.applySubset(from: self, scope: .bark)
+            self = next
         }
     }
 }
@@ -868,22 +729,6 @@ public struct GithubCiRun: Codable, Equatable, Identifiable, Sendable {
         self.runAttempt = runAttempt
         self.isBot = isBot
     }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(UInt64.self, forKey: .id)
-        repositoryId = try c.decode(UInt64.self, forKey: .repositoryId)
-        repositoryName = try c.decode(String.self, forKey: .repositoryName)
-        name = try c.decodeIfPresent(String.self, forKey: .name)
-        headBranch = try c.decodeIfPresent(String.self, forKey: .headBranch)
-        headSha = try c.decode(String.self, forKey: .headSha)
-        status = try c.decode(String.self, forKey: .status)
-        conclusion = try c.decodeIfPresent(String.self, forKey: .conclusion)
-        htmlUrl = try c.decode(String.self, forKey: .htmlUrl)
-        updatedAt = try c.decode(String.self, forKey: .updatedAt)
-        runAttempt = try c.decodeIfPresent(UInt64.self, forKey: .runAttempt)
-        isBot = try c.decode(Bool.self, forKey: .isBot)
-    }
 }
 
 public struct GithubCiSnapshot: Codable, Equatable, Sendable {
@@ -933,17 +778,5 @@ public struct GithubCiSnapshot: Codable, Equatable, Sendable {
         repositories = try c.decodeIfPresent([GithubCiRepository].self, forKey: .repositories) ?? []
         runs = try c.decodeIfPresent([GithubCiRun].self, forKey: .runs) ?? []
         error = try c.decodeIfPresent(String.self, forKey: .error)
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(enabled, forKey: .enabled)
-        try c.encode(refreshing, forKey: .refreshing)
-        try c.encode(filterBots, forKey: .filterBots)
-        try c.encode(monitoredRepositories, forKey: .monitoredRepositories)
-        try c.encodeIfPresent(account, forKey: .account)
-        try c.encode(repositories, forKey: .repositories)
-        try c.encode(runs, forKey: .runs)
-        try c.encodeIfPresent(error, forKey: .error)
     }
 }

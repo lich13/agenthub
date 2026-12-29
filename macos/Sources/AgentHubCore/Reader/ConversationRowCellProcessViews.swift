@@ -47,10 +47,10 @@ extension ConversationRowCellView {
             open: isOpen,
             expandsChevronToTrailing: false,
             width: width,
-            palette: palette
-        ) { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: group.id, aliases: aliases, currentlyOpen: isOpen)
-        }
+            stateKey: group.id,
+            aliases: aliases,
+            coordinator: coordinator
+        )
         destStack.addArrangedSubview(summaryRow)
 
         // Lazy child creation: do NOT build inner views when collapsed!
@@ -89,10 +89,10 @@ extension ConversationRowCellView {
             open: isOpen,
             expandsChevronToTrailing: false,
             width: width,
-            palette: palette
-        ) { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: proc.stateKey, aliases: proc.stateAliases, currentlyOpen: isOpen)
-        }
+            stateKey: proc.stateKey,
+            aliases: proc.stateAliases,
+            coordinator: coordinator
+        )
         containerStack.addArrangedSubview(summaryRow)
 
         guard isOpen else { return }
@@ -186,10 +186,10 @@ extension ConversationRowCellView {
             open: isOpen,
             expandsChevronToTrailing: false,
             width: width,
-            palette: palette
-        ) { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: proc.stateKey, aliases: aliases, currentlyOpen: isOpen)
-        }
+            stateKey: proc.stateKey,
+            aliases: aliases,
+            coordinator: coordinator
+        )
         containerStack.addArrangedSubview(summaryRow)
 
         guard isOpen else { return }
@@ -228,10 +228,10 @@ extension ConversationRowCellView {
             open: isOpen,
             expandsChevronToTrailing: true,
             width: width,
-            palette: palette
-        ) { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: meta.id, aliases: aliases, currentlyOpen: isOpen)
-        }
+            stateKey: meta.id,
+            aliases: aliases,
+            coordinator: coordinator
+        )
         destStack.addArrangedSubview(summaryRow)
 
         guard isOpen else { return }
@@ -336,10 +336,10 @@ extension ConversationRowCellView {
             open: open,
             expandsChevronToTrailing: false,
             width: width,
-            palette: palette
-        ) { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: id, aliases: aliases, currentlyOpen: open)
-        }
+            stateKey: id,
+            aliases: aliases,
+            coordinator: coordinator
+        )
         containerStack.addArrangedSubview(summaryRow)
         guard open else { return }
         let thoughtView = makeThoughtProseView(markdown: text, width: max(120, width - 22), palette: palette, coordinator: coordinator)
@@ -383,18 +383,10 @@ extension ConversationRowCellView {
         itemCol.translatesAutoresizingMaskIntoConstraints = false
         itemCol.widthAnchor.constraint(equalToConstant: width).isActive = true
 
-        let header = HoverSummaryRowView(
-            open: false,
-            isEnabled: true,
-            hoverFill: palette.hover.nsColor.withAlphaComponent(0.55),
-            openFill: .clear,
-            focusRingColor: palette.accent.nsColor,
-            accessibilityExpanded: open,
-            accessibilityLabelText: "思考内容"
+        let header = ReaderActionRowView(
+            label: "思考内容", palette: palette, hoverFill: palette.hover.nsColor.withAlphaComponent(0.55)
         )
-        header.onTap = { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: stateKey, aliases: aliases, currentlyOpen: open)
-        }
+        header.toggles(stateKey, aliases: aliases, open: open, in: coordinator)
         let hStack = NSStackView()
         hStack.orientation = .horizontal
         hStack.alignment = .centerY
@@ -431,10 +423,7 @@ extension ConversationRowCellView {
                 )
             )
         }
-        let titleLbl = NSTextField(labelWithAttributedString: titleAttr)
-        titleLbl.lineBreakMode = .byTruncatingTail
-        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        hStack.addArrangedSubview(titleLbl)
+        hStack.addArrangedSubview(Self.singleLineTitle(titleAttr))
 
         hStack.addArrangedSubview(NSView())
         if running {
@@ -475,6 +464,18 @@ extension ConversationRowCellView {
         return itemCol
     }
 
+    /// Labels made from attributed text wrap unless the text says otherwise, and these headers have a
+    /// fixed height that would cut the extra lines.
+    private static func singleLineTitle(_ text: NSMutableAttributedString) -> NSTextField {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        text.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: text.length))
+        let label = NSTextField(labelWithAttributedString: text)
+        label.maximumNumberOfLines = 1
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return label
+    }
+
     private func makeThoughtProseView(
         markdown: String,
         width: CGFloat,
@@ -509,20 +510,19 @@ extension ConversationRowCellView {
         open: Bool,
         expandsChevronToTrailing: Bool,
         width: CGFloat,
-        palette: DesignPalette,
-        action: @escaping () -> Void
+        stateKey: String,
+        aliases: [String],
+        coordinator: ConversationTableCoordinator
     ) -> NSView {
-        let row = HoverSummaryRowView(
-            open: open,
-            isEnabled: true,
+        let palette = coordinator.palette
+        let row = ReaderActionRowView(
+            label: title,
+            palette: palette,
             hoverFill: palette.surface.nsColor,
-            openFill: palette.surface.nsColor,
-            focusRingColor: palette.accent.nsColor,
-            accessibilityExpanded: open,
-            accessibilityLabelText: title
+            restFill: open ? palette.surface.nsColor : .clear
         )
         row.clipsToBounds = false
-        row.onTap = action
+        row.toggles(stateKey, aliases: aliases, open: open, in: coordinator)
 
         if let gutterIcon, !nestedInRail {
             let iconView = NSImageView(
@@ -650,7 +650,7 @@ extension ConversationRowCellView {
         let box = CapsulePillBoxNSView()
         box.translatesAutoresizingMaskIntoConstraints = false
         box.wantsLayer = true
-        box.layer?.cornerRadius = 10
+        box.layer?.cornerRadius = CornerRadius.control
         box.layer?.backgroundColor = fill.cgColor
         box.layer?.borderWidth = 1
         box.layer?.borderColor = border.cgColor
@@ -727,18 +727,10 @@ extension ConversationRowCellView {
             itemCol.translatesAutoresizingMaskIntoConstraints = false
             itemCol.widthAnchor.constraint(equalToConstant: innerW).isActive = true
 
-            let header = HoverSummaryRowView(
-                open: false,
-                isEnabled: true,
-                hoverFill: palette.hover.nsColor.withAlphaComponent(0.55),
-                openFill: .clear,
-                focusRingColor: palette.accent.nsColor,
-                accessibilityExpanded: cmdOpen,
-                accessibilityLabelText: cmd.title
+            let header = ReaderActionRowView(
+                label: cmd.title, palette: palette, hoverFill: palette.hover.nsColor.withAlphaComponent(0.55)
             )
-            header.onTap = { [weak coordinator] in
-                coordinator?.toggleDisclosurePreservingAnchor(stateKey: cmd.id, aliases: cmd.sourceIds, currentlyOpen: cmdOpen)
-            }
+            header.toggles(cmd.id, aliases: cmd.sourceIds, open: cmdOpen, in: coordinator)
             let hStack = NSStackView()
             hStack.orientation = .horizontal
             hStack.alignment = .centerY
@@ -774,10 +766,7 @@ extension ConversationRowCellView {
                     ]))
                 }
             }
-            let titleLbl = NSTextField(labelWithAttributedString: titleAttr)
-            titleLbl.lineBreakMode = .byTruncatingTail
-            titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            hStack.addArrangedSubview(titleLbl)
+            hStack.addArrangedSubview(Self.singleLineTitle(titleAttr))
 
             hStack.addArrangedSubview(NSView())
             if cmd.status == .running {
@@ -816,16 +805,12 @@ extension ConversationRowCellView {
             itemCol.addArrangedSubview(header)
 
             if cmdOpen {
-                let detail = cmd.sections.map { sec in
-                    sec.label.isEmpty ? sec.text : "\(sec.label)\n\(sec.text)"
-                }.joined(separator: "\n\n")
                 itemCol.addArrangedSubview(
                     makeMonospaceDetailBox(
-                        text: detail.isEmpty ? "暂无输出" : detail,
+                        text: cmd.detailText,
                         width: innerW,
                         palette: palette,
-                        coordinator: coordinator,
-                        linkifyFiles: true
+                        coordinator: coordinator
                     )
                 )
             }
@@ -850,7 +835,7 @@ extension ConversationRowCellView {
         let card = NSView()
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
-        card.layer?.cornerRadius = 10
+        card.layer?.cornerRadius = CornerRadius.control
         card.layer?.backgroundColor = palette.surface.nsColor.cgColor
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
@@ -869,67 +854,49 @@ extension ConversationRowCellView {
         text: String,
         width: CGFloat,
         palette: DesignPalette,
-        coordinator: ConversationTableCoordinator,
-        linkifyFiles: Bool
+        coordinator: ConversationTableCoordinator
     ) -> NSView {
         let cleaned = VisibleMarkdownEngine.visibleMarkdown(text)
-        let pStyle = NSMutableParagraphStyle()
-        pStyle.minimumLineHeight = 19.2 // 12pt * 1.6
-        pStyle.maximumLineHeight = 19.2
-        let baseAttrs: [NSAttributedString.Key: Any] = [
-            .font: DesignFonts.nsMonoFont(size: 12),
-            .foregroundColor: palette.textSecondary.nsColor,
-            .paragraphStyle: pStyle,
-        ]
+        var baseAttrs = ConversationTableCoordinator.monospaceBoxAttributes
+        baseAttrs[.foregroundColor] = palette.textSecondary.nsColor
         let attr = NSMutableAttributedString()
-        if linkifyFiles {
-            let spans = FileLinksAndPlanExport.fileLinkSpans(cleaned)
-            let ns = cleaned as NSString
-            var cursor = 0
-            for span in spans where span.nsRange.location >= cursor {
-                if span.nsRange.location > cursor {
-                    let prefix = ns.substring(with: NSRange(location: cursor, length: span.nsRange.location - cursor))
-                    attr.append(NSAttributedString(string: prefix, attributes: baseAttrs))
-                }
-                var linkAttrs = baseAttrs
-                linkAttrs[.foregroundColor] = palette.accent.nsColor
-                linkAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                linkAttrs[.link] = span.href
-                attr.append(NSAttributedString(string: span.label, attributes: linkAttrs))
-                cursor = span.nsRange.location + span.nsRange.length
+        let ns = cleaned as NSString
+        var cursor = 0
+        for span in FileLinksAndPlanExport.fileLinkSpans(cleaned) where span.nsRange.location >= cursor {
+            if span.nsRange.location > cursor {
+                let prefix = ns.substring(with: NSRange(location: cursor, length: span.nsRange.location - cursor))
+                attr.append(NSAttributedString(string: prefix, attributes: baseAttrs))
             }
-            if cursor < ns.length {
-                attr.append(NSAttributedString(string: ns.substring(from: cursor), attributes: baseAttrs))
-            }
-        } else {
-            attr.append(NSAttributedString(string: cleaned, attributes: baseAttrs))
+            var linkAttrs = baseAttrs
+            linkAttrs[.foregroundColor] = palette.accent.nsColor
+            linkAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            linkAttrs[.link] = span.href
+            attr.append(NSAttributedString(string: span.label, attributes: linkAttrs))
+            cursor = span.nsRange.location + span.nsRange.length
+        }
+        if cursor < ns.length {
+            attr.append(NSAttributedString(string: ns.substring(from: cursor), attributes: baseAttrs))
         }
 
         let boxWidth = max(106, width)
-        let innerW = boxWidth - 26
-        let contentH = max(22, ReaderSelectableTextView.measureHeight(attributed: attr, width: innerW))
-        let boxH = min(240, max(48, contentH + 22))
+        let boxH = ConversationTableCoordinator.monospaceBoxHeight(attr, width: width)
 
         let scroll = PassthroughInnerScrollView(allowsVerticalScroll: true)
-        scroll.hasVerticalScroller = contentH + 22 > boxH
-        scroll.autohidesScrollers = true
         scroll.drawsBackground = true
         scroll.backgroundColor = palette.codeBg.nsColor
         scroll.wantsLayer = true
-        scroll.layer?.cornerRadius = 10
+        scroll.layer?.cornerRadius = CornerRadius.control
         scroll.layer?.borderWidth = 1
         scroll.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
 
-        let tv = ReaderSelectableTextView(
-            frame: NSRect(x: 0, y: 0, width: boxWidth, height: max(boxH, contentH + 22))
+        let tv = ReaderSelectableTextView.embed(
+            attr, in: scroll, width: boxWidth, height: boxH,
+            maxHeight: ConversationTableCoordinator.maxMonospaceBoxHeight, inset: NSSize(width: 13, height: 11)
         )
-        tv.textContainerInset = NSSize(width: 13, height: 11)
-        tv.applyAttributedText(attr, width: boxWidth)
         tv.onLinkActivated = { [weak self, weak coordinator] href in
             guard let self, let coordinator else { return false }
             return self.handleActivatedHref(href, coordinator: coordinator)
         }
-        scroll.documentView = tv
         scroll.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             scroll.widthAnchor.constraint(equalToConstant: boxWidth),

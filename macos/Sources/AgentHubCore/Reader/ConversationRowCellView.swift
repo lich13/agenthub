@@ -114,11 +114,11 @@ final class ConversationRowCellView: NSTableCellView {
         let focusedInside = firstRespView.map { $0 === self || $0.isDescendant(of: self) } ?? false
 
         if let btn = floatingSideCopyButton {
-            let visible = isRowHovered || btn.isShowingCopied || focusedInside || narrowColumn
+            let visible = isRowHovered || btn.feedback != nil || focusedInside || narrowColumn
             btn.alphaValue = visible ? 1.0 : 0.0
         }
         for qBtn in questionReplyCopyButtons {
-            let visible = isRowHovered || qBtn.isShowingCopied || focusedInside || narrowColumn
+            let visible = isRowHovered || qBtn.feedback != nil || focusedInside || narrowColumn
             qBtn.alphaValue = visible ? 1.0 : 0.0
         }
     }
@@ -146,7 +146,7 @@ final class ConversationRowCellView: NSTableCellView {
             highlighted: highlighted,
             scheme: coordinator.scheme,
             workspace: coordinator.workspace,
-            disclosureRev: coordinator.disclosureStore.revision,
+            disclosureRev: coordinator.disclosureRevision,
             scrollerStyle: ConversationTableCoordinator.effectiveScrollerStyle,
             loadedAttachmentState: coordinator.loadedAttachmentState(for: item)
         )
@@ -177,7 +177,7 @@ final class ConversationRowCellView: NSTableCellView {
         NSLayoutConstraint.activate(stackConstraints)
 
         let palette = coordinator.palette
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = CornerRadius.control
         layer?.backgroundColor = highlighted
             ? palette.accentBorder.nsColor.withAlphaComponent(0.28).cgColor
             : NSColor.clear.cgColor
@@ -205,7 +205,7 @@ final class ConversationRowCellView: NSTableCellView {
                 ) { [weak self, weak coordinator] in
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(cleanedReply, forType: .string)
-                    coordinator?.onCopyFeedback?("已复制答复")
+                    coordinator?.onCopyFeedback?(.success("已复制答复"))
                     self?.updateFloatingCopyVisibility()
                 }
                 floatBtn.onFeedbackStateChanged = { [weak self] in
@@ -288,10 +288,11 @@ final class ConversationRowCellView: NSTableCellView {
                 for entry in rowItems {
                     let att = entry.attachment
                     if !namesOnly && att.kind == "image" {
-                        let key = "\(coordinator.sessionScopeKey):\(msg?.id ?? item.id):\(att.id)"
+                        let messageId = msg?.id ?? item.id
+                        let key = coordinator.attachmentKey(messageId: messageId, attachmentId: att.id)
                         let thumbBtn = ActionButton(frame: NSRect(x: 0, y: 0, width: 96, height: 96))
                         thumbBtn.wantsLayer = true
-                        thumbBtn.layer?.cornerRadius = 12
+                        thumbBtn.layer?.cornerRadius = CornerRadius.panel
                         thumbBtn.layer?.masksToBounds = true
                         thumbBtn.layer?.backgroundColor = palette.surface.nsColor.cgColor
                         thumbBtn.layer?.borderWidth = 1
@@ -304,21 +305,28 @@ final class ConversationRowCellView: NSTableCellView {
                             thumbBtn.imageScaling = .scaleProportionallyUpOrDown
                             thumbBtn.title = ""
                             thumbBtn.toolTip = att.name
+                            thumbBtn.setAccessibilityLabel("图片附件：\(att.name)")
+                            thumbBtn.setAccessibilityHelp("打开预览")
                             thumbBtn.onTap = { [weak coordinator] in
-                                coordinator?.onPreviewImage?(att.name, img)
+                                coordinator?.previewAttachment(messageId: messageId, attachment: att)
                             }
                         } else {
                             let failed = (att.reason != nil) || coordinator.attachmentViewport.hasFailed(for: key)
-                            thumbBtn.image = LucideVectorCatalog.nsImage(
-                                for: .imageOff,
-                                size: 22,
-                                color: palette.textMuted.nsColor
-                            )
-                            thumbBtn.imagePosition = .imageAbove
+                            if failed {
+                                thumbBtn.image = LucideVectorCatalog.nsImage(
+                                    for: .imageOff,
+                                    size: 22,
+                                    color: palette.textMuted.nsColor
+                                )
+                                thumbBtn.imagePosition = .imageAbove
+                            }
                             thumbBtn.font = DesignFonts.nsBodyFont(size: 11)
                             thumbBtn.contentTintColor = palette.textMuted.nsColor
                             thumbBtn.title = failed ? "图片不可用" : "图片"
                             thumbBtn.toolTip = att.reason ?? (failed ? "图片不可用" : att.name)
+                            thumbBtn.setAccessibilityLabel(
+                                "图片附件：\(att.name)，\(failed ? att.reason ?? "图片不可用" : "正在加载")"
+                            )
                             thumbBtn.isEnabled = false
                         }
                         attRow.addArrangedSubview(thumbBtn)
@@ -412,7 +420,7 @@ final class ConversationRowCellView: NSTableCellView {
                 ) { [weak self, weak coordinator] in
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(a, forType: .string)
-                    coordinator?.onCopyFeedback?("已复制答复")
+                    coordinator?.onCopyFeedback?(.success("已复制答复"))
                     self?.updateFloatingCopyVisibility()
                 }
                 copyAnsBtn.onFeedbackStateChanged = { [weak self] in
@@ -449,15 +457,10 @@ final class ConversationRowCellView: NSTableCellView {
                     ).size().width) + 26
                     let targetInnerW = min(availBubbleTextW, max(computedAnsW, qSingleWidth))
 
-                    let qHeaderBox = ActionRowContainerView()
-                    qHeaderBox.hoverFill = palette.hover.nsColor
-                    qHeaderBox.focusRingColor = palette.accent.nsColor
-                    qHeaderBox.accessibilityExpandedState = qOpen
-                    qHeaderBox.setAccessibilityLabel(trimmedQ)
-                    qHeaderBox.translatesAutoresizingMaskIntoConstraints = false
-                    qHeaderBox.onTap = { [weak coordinator] in
-                        coordinator?.toggleDisclosurePreservingAnchor(stateKey: qKey, aliases: qAliases, currentlyOpen: qOpen)
-                    }
+                    let qHeaderBox = ReaderActionRowView(
+                        label: trimmedQ, palette: palette, hoverFill: palette.hover.nsColor, cornerRadius: CornerRadius.small
+                    )
+                    qHeaderBox.toggles(qKey, aliases: qAliases, open: qOpen, in: coordinator)
                     let qHeaderStack = NSStackView()
                     qHeaderStack.orientation = .horizontal
                     qHeaderStack.alignment = .centerY
@@ -562,20 +565,13 @@ final class ConversationRowCellView: NSTableCellView {
         let card = NSView()
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
-        card.layer?.cornerRadius = 10
+        card.layer?.cornerRadius = CornerRadius.control
         card.layer?.backgroundColor = palette.surface.nsColor.cgColor
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
 
-        let header = ActionRowContainerView()
-        header.hoverFill = palette.hover.nsColor
-        header.focusRingColor = palette.accent.nsColor
-        header.accessibilityExpandedState = open
-        header.setAccessibilityLabel("上下文")
-        header.translatesAutoresizingMaskIntoConstraints = false
-        header.onTap = { [weak coordinator] in
-            coordinator?.toggleDisclosurePreservingAnchor(stateKey: stateKey, aliases: aliases, currentlyOpen: open)
-        }
+        let header = ReaderActionRowView(label: "上下文", palette: palette, hoverFill: palette.hover.nsColor, cornerRadius: CornerRadius.small)
+        header.toggles(stateKey, aliases: aliases, open: open, in: coordinator)
         let hStack = NSStackView()
         hStack.orientation = .horizontal
         hStack.alignment = .centerY
@@ -632,19 +628,16 @@ final class ConversationRowCellView: NSTableCellView {
                 .paragraphStyle: para,
             ]
         )
-        let measuredH = max(24, ReaderSelectableTextView.measureHeight(attributed: attr, width: innerW))
-        let bodyBoxH = min(300, max(32, measuredH + 20))
+        let bodyBoxH = ConversationTableCoordinator.measureUserContextBodyHeight(text: text, width: innerW)
 
         let scroll = PassthroughInnerScrollView(allowsVerticalScroll: true)
-        scroll.hasVerticalScroller = measuredH + 20 > bodyBoxH
-        scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
-        let tv = ReaderSelectableTextView(frame: NSRect(x: 0, y: 0, width: innerW, height: max(bodyBoxH, measuredH + 16)))
-        tv.textContainerInset = NSSize(width: 0, height: 8)
-        tv.applyAttributedText(attr, width: innerW)
-        scroll.documentView = tv
+        _ = ReaderSelectableTextView.embed(
+            attr, in: scroll, width: innerW, height: bodyBoxH,
+            maxHeight: ConversationTableCoordinator.maxUserContextBodyHeight, inset: NSSize(width: 0, height: 8)
+        )
         card.addSubview(scroll)
 
         NSLayoutConstraint.activate([
@@ -674,7 +667,7 @@ final class ConversationRowCellView: NSTableCellView {
         card.spacing = 8
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
-        card.layer?.cornerRadius = 12
+        card.layer?.cornerRadius = CornerRadius.panel
         card.layer?.backgroundColor = palette.surface.nsColor.cgColor
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderStrong.nsColor.cgColor
@@ -748,7 +741,7 @@ final class ConversationRowCellView: NSTableCellView {
             ) { [weak coordinator] in
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(rawPath, forType: .string)
-                coordinator?.onCopyFeedback?("已复制路径")
+                coordinator?.onCopyFeedback?(.success("已复制路径"))
             }
             card.addArrangedSubview(copyPathBtn)
         }
@@ -769,7 +762,7 @@ final class ConversationRowCellView: NSTableCellView {
 
         let planCard = NSView()
         planCard.wantsLayer = true
-        planCard.layer?.cornerRadius = 12
+        planCard.layer?.cornerRadius = CornerRadius.panel
         planCard.layer?.masksToBounds = true
         planCard.layer?.backgroundColor = palette.surface.nsColor.cgColor
         planCard.layer?.borderWidth = 1
@@ -795,7 +788,7 @@ final class ConversationRowCellView: NSTableCellView {
         headerRow.spacing = 6
         headerRow.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
 
-        let badgeTitle = NSTextField(labelWithString: "Proposed Plan")
+        let badgeTitle = NSTextField(labelWithString: "计划")
         badgeTitle.font = DesignFonts.nsBodyFont(size: 12, weight: .medium)
         badgeTitle.textColor = palette.textMuted.nsColor
 
@@ -812,7 +805,7 @@ final class ConversationRowCellView: NSTableCellView {
         ) { [weak coordinator] in
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(cleanedPlan, forType: .string)
-            coordinator?.onCopyFeedback?("已复制")
+            coordinator?.onCopyFeedback?(.success("已复制"))
         }
 
         let saveBtn = IconFeedbackActionButton(
@@ -821,20 +814,21 @@ final class ConversationRowCellView: NSTableCellView {
             idleIcon: .download,
             palette: palette,
             toolTipText: "下载计划 Markdown"
-        ) { [weak coordinator] in
-            guard let coordinator else { return }
+        )
+        saveBtn.operation = { [weak coordinator] in
+            guard let coordinator else { return false }
             let filename = FileLinksAndPlanExport.planFilename(markdown: cleanedPlan, fallbackTitle: fallbackTitle)
-            Task { @MainActor in
-                do {
-                    let _: PlanSaveResult = try await coordinator.store.rpc(
-                        "plans.save",
-                        args: RPCRequestEnvelope(request: PlanSaveRequest(filename: filename, markdown: cleanedPlan)),
-                        localOnly: true
-                    )
-                    coordinator.onCopyFeedback?("已保存到下载文件夹")
-                } catch {
-                    coordinator.onCopyFeedback?("保存失败，请重试。")
-                }
+            do {
+                let _: PlanSaveResult = try await coordinator.store.rpc(
+                    "plans.save",
+                    args: RPCRequestEnvelope(request: PlanSaveRequest(filename: filename, markdown: cleanedPlan)),
+                    localOnly: true
+                )
+                coordinator.onCopyFeedback?(.success("已保存到下载文件夹"))
+                return true
+            } catch {
+                coordinator.onCopyFeedback?(.failure("保存失败，请重试。"))
+                return false
             }
         }
 
@@ -845,36 +839,15 @@ final class ConversationRowCellView: NSTableCellView {
         headerRow.addArrangedSubview(saveBtn)
         innerStack.addArrangedSubview(headerRow)
 
-        let segs = GfmLayoutCache.shared.getOrRender(
+        buildMarkdownViews(
+            ownerId: "",
             markdown: cleanedPlan,
             foldInstructions: false,
-            scheme: coordinator.scheme,
-            workspace: coordinator.workspace,
-            transport: coordinator.store.transport,
+            width: innerWidth,
+            coordinator: coordinator,
+            into: innerStack,
             alreadyCleaned: true
         )
-        for seg in segs {
-            switch seg {
-            case let .prose(attr):
-                innerStack.addArrangedSubview(makeProseTextView(attr: attr, width: innerWidth, coordinator: coordinator))
-            case let .codeBlock(lang, code):
-                innerStack.addArrangedSubview(makeCodeBlockView(lang: lang, code: code, width: innerWidth, coordinator: coordinator))
-            case let .table(_, headers, rows):
-                innerStack.addArrangedSubview(makeTableView(headers: headers, rows: rows, width: innerWidth, palette: palette, coordinator: coordinator))
-            case .thematicBreak:
-                let rule = NSView()
-                rule.wantsLayer = true
-                rule.layer?.backgroundColor = palette.borderSubtle.nsColor.cgColor
-                rule.translatesAutoresizingMaskIntoConstraints = false
-                NSLayoutConstraint.activate([
-                    rule.widthAnchor.constraint(equalToConstant: innerWidth),
-                    rule.heightAnchor.constraint(equalToConstant: 1),
-                ])
-                innerStack.addArrangedSubview(rule)
-            case .instructionsFold:
-                break
-            }
-        }
 
         planCard.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -902,7 +875,7 @@ final class ConversationRowCellView: NSTableCellView {
         let card = NSView()
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
-        card.layer?.cornerRadius = 12
+        card.layer?.cornerRadius = CornerRadius.panel
         card.layer?.backgroundColor = palette.surface.nsColor.cgColor
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
@@ -919,7 +892,7 @@ final class ConversationRowCellView: NSTableCellView {
         metaRow.orientation = .horizontal
         metaRow.alignment = .centerY
         metaRow.spacing = 8
-        let metaPrimary = NSTextField(labelWithString: "Questions")
+        let metaPrimary = NSTextField(labelWithString: answers == nil ? "提问" : "回答")
         metaPrimary.font = DesignFonts.nsBodyFont(size: 12, weight: .medium)
         metaPrimary.textColor = palette.textMuted.nsColor
         let metaSub = NSTextField(labelWithString: header)
@@ -1013,12 +986,12 @@ final class ConversationRowCellView: NSTableCellView {
                     let ansBox = NSView()
                     ansBox.translatesAutoresizingMaskIntoConstraints = false
                     ansBox.wantsLayer = true
-                    ansBox.layer?.cornerRadius = 10
+                    ansBox.layer?.cornerRadius = CornerRadius.control
                     ansBox.layer?.backgroundColor = palette.elevated.nsColor.cgColor
                     ansBox.layer?.borderWidth = 1
                     ansBox.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
 
-                    let qIdLbl = NSTextField(labelWithString: ans.questionId)
+                    let qIdLbl = NSTextField(labelWithString: Self.answerLabel(for: ans, in: questions))
                     qIdLbl.font = DesignFonts.nsBodyFont(size: 12)
                     qIdLbl.textColor = palette.textMuted.nsColor
                     qIdLbl.lineBreakMode = .byTruncatingTail
@@ -1048,7 +1021,7 @@ final class ConversationRowCellView: NSTableCellView {
                 }
                 innerStack.addArrangedSubview(ansList)
             } else {
-                let pLbl = NSTextField(labelWithString: "Questions answered")
+                let pLbl = NSTextField(labelWithString: "已回答")
                 pLbl.font = DesignFonts.nsBodyFont(size: 13)
                 pLbl.textColor = palette.textMuted.nsColor
                 innerStack.addArrangedSubview(pLbl)
@@ -1063,6 +1036,15 @@ final class ConversationRowCellView: NSTableCellView {
             innerStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
         ])
         containerStack.addArrangedSubview(card)
+    }
+
+    /// Answers carry only the native question ID; readers get the question's own header or its position.
+    static func answerLabel(for answer: UserInputAnswer, in questions: [UserInputQuestion]) -> String {
+        guard let index = questions.firstIndex(where: { $0.id == answer.questionId }) else { return "回答" }
+        if let header = questions[index].header?.trimmingCharacters(in: .whitespacesAndNewlines), !header.isEmpty {
+            return header
+        }
+        return questions.count > 1 ? "问题 \(index + 1)" : "回答"
     }
 
     static func subagentActivityVerb(_ sub: SubagentActivity) -> String {
@@ -1103,14 +1085,11 @@ final class ConversationRowCellView: NSTableCellView {
         wrapper.translatesAutoresizingMaskIntoConstraints = false
         wrapper.widthAnchor.constraint(equalToConstant: width).isActive = true
 
-        let rowBox = HoverSummaryRowView(
-            open: false,
-            isEnabled: available,
+        let rowBox = ReaderActionRowView(
+            label: sub.name,
+            palette: palette,
             hoverFill: palette.hover.nsColor.withAlphaComponent(0.5),
-            openFill: .clear,
-            focusRingColor: palette.accent.nsColor,
-            accessibilityExpanded: false,
-            accessibilityLabelText: sub.name
+            isEnabled: available
         )
         rowBox.clipsToBounds = false
         rowBox.toolTip = reason
@@ -1203,7 +1182,7 @@ final class ConversationRowCellView: NSTableCellView {
         let card = NSView()
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
-        card.layer?.cornerRadius = 12
+        card.layer?.cornerRadius = CornerRadius.panel
         card.layer?.backgroundColor = palette.surface.nsColor.cgColor
         card.layer?.borderWidth = 1
         card.layer?.borderColor = palette.borderSubtle.nsColor.cgColor
@@ -1231,7 +1210,7 @@ final class ConversationRowCellView: NSTableCellView {
         btn.font = DesignFonts.nsBodyFont(size: 13, weight: .medium)
         btn.contentTintColor = palette.textPrimary.nsColor
         btn.wantsLayer = true
-        btn.layer?.cornerRadius = 8
+        btn.layer?.cornerRadius = CornerRadius.control
         btn.layer?.backgroundColor = palette.elevated.nsColor.cgColor
         btn.layer?.borderWidth = 1
         btn.layer?.borderColor = palette.borderStrong.nsColor.cgColor

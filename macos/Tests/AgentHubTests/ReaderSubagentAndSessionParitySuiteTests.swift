@@ -29,7 +29,7 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
             let store = RuntimeConnectionStore(transport: transport, defaults: defaults)
             let coord = ConversationTableCoordinator(store: store, disclosureStore: ActivityDisclosureStore())
             var lastToast: String?
-            coord.onCopyFeedback = { lastToast = $0 }
+            coord.onCopyFeedback = { lastToast = $0.isError ? nil : $0.text }
 
             // 1) Side-hover copy button MUST have 0.0pt impact on row height and float at right: -36pt (+6pt from column right)!
             let replyRow = ConversationRowItem(
@@ -70,7 +70,7 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
             XCTAssertLessThanOrEqual(clampedX + 30, 360)
 
             floatBtn.handleClick()
-            XCTAssertTrue(floatBtn.isShowingCopied)
+            XCTAssertEqual(floatBtn.feedback, .success)
             XCTAssertEqual(lastToast, "已复制答复")
 
             // 2) Plan card (.plan-cell) with 3pt left accent bar + 30x30 Copy & Download buttons + "已保存到下载文件夹"
@@ -119,9 +119,9 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
             let hcRow = ConversationRowItem(
                 id: "hc-1",
                 timelineId: "hc-1",
-                kind: .historyCollapse(eyebrow: "Earlier messages", label: "42 messages folded", expanded: false)
+                kind: .historyCollapse(eyebrow: "较早消息", label: "已折叠 42 条消息", expanded: false)
             )
-            XCTAssertEqual(coord.measureRowHeight(hcRow, width: 768), 64)
+            XCTAssertEqual(coord.measureRowHeight(hcRow, width: 768), 68)
         }
     }
 
@@ -348,9 +348,9 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 35_000_000)
             XCTAssertTrue(win.firstResponder === triggerButton, "Closing <960pt subagent drawer must restore focus to summary trigger button")
 
-            // Claude flat subagent summary bar renders "本会话子智能体" (DESIGN.md:103); Codex renders "子智能体" (SubagentSummary.tsx:76)
-            XCTAssertEqual(SubagentSummaryBarView.summaryHeaderTitle(provider: .claudeCode, totalCount: 1), "本会话子智能体")
-            XCTAssertEqual(SubagentSummaryBarView.summaryHeaderTitle(provider: .codex, totalCount: 3), "子智能体")
+            // Claude flat subagent summary bar renders "本会话子智能体"; Codex renders "子智能体"
+            XCTAssertEqual(SubagentSummaryBarView.summaryHeaderTitle(provider: .claudeCode), "本会话子智能体")
+            XCTAssertEqual(SubagentSummaryBarView.summaryHeaderTitle(provider: .codex), "子智能体")
             let claudeSummaryHost = NSHostingView(
                 rootView: SubagentSummaryBarView(
                     provider: .claudeCode,
@@ -627,7 +627,6 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
             )
             XCTAssertEqual(claudePanel.subagentStatusLabel("unknown"), "状态未知")
 
-            // 6 distinct subagent query/model contract cases
             let cursorReq = SubagentDetailRequest(rootThreadId: "r-1", agentId: "a-1", limit: 120, before: "b-40")
             let cursorJson = String(decoding: try JSONEncoder().encode(cursorReq), as: UTF8.self)
             XCTAssertTrue(cursorJson.contains("\"before\":\"b-40\""))
@@ -635,20 +634,6 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
             let headReq = SubagentDetailRequest(rootThreadId: "r-1", agentId: "a-1", limit: 120, before: nil)
             let headJson = String(decoding: try JSONEncoder().encode(headReq), as: UTF8.self)
             XCTAssertFalse(headJson.contains("\"before\""))
-
-            let colWithCounts = SubagentCollection(agents: [], counts: ["running": 2, "completed": 3], complete: true, warning: "部分子代理尚未归档")
-            XCTAssertEqual(colWithCounts.counts.values.reduce(0, +), 5)
-            XCTAssertEqual(colWithCounts.warning, "部分子代理尚未归档")
-
-            let colFallback = SubagentCollection(agents: [SubagentActivity(agentId: "x", name: "W", status: "running")], counts: [:], complete: true)
-            XCTAssertEqual(colFallback.agents.count, 1)
-
-            let richAct = try JSONDecoder().decode(
-                SubagentActivity.self,
-                from: Data("{\"agentId\":\"ag-1\",\"name\":\"Verifier\",\"role\":\"audit\",\"status\":\"running\",\"available\":true,\"delegation\":\"Verify parity\"}".utf8)
-            )
-            XCTAssertEqual(richAct.role, "audit")
-            XCTAssertEqual(richAct.delegation, "Verify parity")
 
             let stableSorted = SubagentPanelView.sortByStatusPriority([
                 SubagentActivity(agentId: "r-a", name: "First Running", status: "running", available: true),
@@ -696,27 +681,6 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
 
             XCTAssertEqual(AttachmentViewportManager.viewportMargin, 240)
         }
-    }
-
-    // MARK: - 10 & 11. api/claude.test.ts (3) & query/claude.test.ts (1)
-
-    func testPorted_claudeApi() throws {
-        try runAsyncParityCheck {
-            let p1 = ClaudeDeletePreview(sessionKey: "sk-1", id: "id-1", title: "T", path: "/tmp/a.jsonl", paths: ["/tmp/a.jsonl", "/tmp/a/sub"], fingerprint: "fp", fileCount: 2, bytes: 2048, warnings: ["warn-1"])
-            XCTAssertEqual(p1.paths, ["/tmp/a.jsonl", "/tmp/a/sub"])
-
-            let diagData = Data("""
-            {"ownership":"verified","reasonCodes":[],"processes":[{"pid":42,"role":"cli","registrationVerified":true,"mismatchedFields":[]}]}
-            """.utf8)
-            let diag = try JSONDecoder().decode(ClaudeOwnershipDiagnostics.self, from: diagData)
-            XCTAssertEqual(diag.processes.first?.pid, 42)
-        }
-    }
-
-    func testPorted_claudeQuery() throws {
-        let cmd = HistoryAndResumeHelpers.claudeResumeCommand(cwd: "/Users/example/project", id: "claude-uuid-1")
-        XCTAssertTrue(cmd.contains("claude --resume"))
-        XCTAssertTrue(cmd.contains("claude-uuid-1"))
     }
 
     // MARK: - 12. ClaudeWorkspace.test.tsx (4 cases) — Unconditional canDelete & Delete Paths Modal

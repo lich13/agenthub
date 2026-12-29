@@ -7,14 +7,20 @@ enum SessionSearchMatchKind {
     static func label(for kind: String) -> String {
         switch kind {
         case "metadata", "session", "thread_info": "线程信息"
-        case "user", "user_message": "用户消息"
-        case "assistant", "assistant_message": "助手回复"
-        case "thinking", "reasoning": "思考"
+        case "message": "消息"
+        case "user", "user_message", "user_message_chunk": "用户消息"
+        case "assistant", "assistant_message", "agent_message_chunk": "助手回复"
+        case "thinking", "reasoning", "agent_thought_chunk": "思考"
         case "plan": "计划"
-        case "tool", "tool_call": "工具"
+        case "tool", "tool_call", "tool_call_update", "tool_reference": "工具"
         case "tool_result": "工具结果"
         case "command": "命令"
-        default: kind
+        case "request_user_input", "interaction": "提问"
+        case "request_user_input_result": "回答"
+        case "subagent", "subagent_activity": "子智能体"
+        case "compaction", "branch_summary", "chat_history_collapsed": "压缩摘要"
+        case "system": "系统"
+        default: "内容"
         }
     }
 }
@@ -41,11 +47,11 @@ struct FloatingSearchPillButton: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                             .fill(palette.surface.color)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: CornerRadius.small, style: .continuous)
                             .strokeBorder(palette.borderSubtle.color, lineWidth: 1)
                     )
             }
@@ -83,13 +89,38 @@ struct SessionSearchModalView: View {
     @State private var query: String = ""
     @State private var scope: SearchScope
     @State private var results: [SessionSearchResult] = []
-    @State private var nextCursor: String?
+    @State private var resultsTarget: SearchTarget?
+    @State private var warnings: [String] = []
     @State private var truncated: Bool = false
     @State private var loading: Bool = false
     @State private var errorText: String?
     @State private var selectedIndex: Int = 0
     @State private var searchTask: Task<Void, Never>?
     @State private var searchEpoch: UInt64 = 0
+
+    /// Everything a result list depends on. The previous list stays visible while a new search runs,
+    /// but it can only be opened when it still answers the current target.
+    private struct SearchTarget: Equatable {
+        let machineScope: String
+        let revision: UInt64
+        let provider: SessionProvider
+        let scope: SearchScope
+        let sessionKey: String?
+        let query: String
+    }
+
+    private var currentTarget: SearchTarget {
+        SearchTarget(
+            machineScope: store.machineScope,
+            revision: store.revision,
+            provider: provider,
+            scope: scope,
+            sessionKey: scope == .thread ? currentSessionKey : nil,
+            query: query.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    private var resultsAreCurrent: Bool { resultsTarget == currentTarget }
 
     init(
         store: RuntimeConnectionStore,
@@ -136,16 +167,8 @@ struct SessionSearchModalView: View {
                                 autoFocus: true,
                                 onSubmit: { confirmCurrentSelection() },
                                 onCancel: { onClose() },
-                                onMoveUp: {
-                                    if !results.isEmpty {
-                                        selectedIndex = max(0, selectedIndex - 1)
-                                    }
-                                },
-                                onMoveDown: {
-                                    if !results.isEmpty {
-                                        selectedIndex = min(results.count - 1, selectedIndex + 1)
-                                    }
-                                }
+                                onMoveUp: { moveSelection(-1) },
+                                onMoveDown: { moveSelection(1) }
                             )
                             if !query.isEmpty {
                                 Button {
@@ -154,6 +177,7 @@ struct SessionSearchModalView: View {
                                     LucideIcon(.x, size: 14)
                                 }
                                 .buttonStyle(IconButtonStyle(dimension: 24))
+                                .accessibilityLabel("清除搜索内容")
                             }
                         }
                         .padding(.horizontal, 14)
@@ -189,11 +213,18 @@ struct SessionSearchModalView: View {
                             .font(DesignFonts.body(12))
                             .foregroundStyle(palette.errFg.color)
                     }
+                    if !warnings.isEmpty {
+                        Text(warnings.joined(separator: "；"))
+                            .font(DesignFonts.body(12))
+                            .foregroundStyle(palette.warnFg.color)
+                            .lineLimit(3)
+                            .opacity(resultsAreCurrent ? 1 : 0.5)
+                    }
 
                     ScrollViewReader { scrollProxy in
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 6) {
-                                if !loading && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && results.isEmpty && errorText == nil {
+                                if resultsAreCurrent && results.isEmpty {
                                     Text("未找到匹配内容")
                                         .font(DesignFonts.body(13))
                                         .foregroundStyle(palette.textMuted.color)
@@ -203,8 +234,7 @@ struct SessionSearchModalView: View {
                                     let active = (index == selectedIndex)
                                     Button {
                                         selectedIndex = index
-                                        onSelectResult(item)
-                                        onClose()
+                                        confirmCurrentSelection()
                                     } label: {
                                         VStack(alignment: .leading, spacing: 4) {
                                             HStack(spacing: 6) {
@@ -223,24 +253,18 @@ struct SessionSearchModalView: View {
                                         .padding(10)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .background(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                                                 .fill((active ? palette.selected : palette.surface).color)
                                         )
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(PlainHitButtonStyle())
+                                    .accessibilityAddTraits(active ? .isSelected : [])
                                     .id(item.resultId)
                                 }
-
-                                if nextCursor != nil && results.count < 200 {
-                                    Button("加载更多") {
-                                        loadMore()
-                                    }
-                                    .buttonStyle(SecondaryButtonStyle())
-                                    .disabled(loading)
-                                    .padding(.top, 4)
-                                }
                             }
+                            .opacity(resultsAreCurrent ? 1 : 0.5)
+                            .disabled(!resultsAreCurrent)
                         }
                         .onChange(of: selectedIndex) { nextIdx in
                             if results.indices.contains(nextIdx) {
@@ -252,24 +276,22 @@ struct SessionSearchModalView: View {
                     // Footer Navigation Controls
                     HStack(spacing: 8) {
                         Button {
-                            if !results.isEmpty {
-                                selectedIndex = max(0, selectedIndex - 1)
-                            }
+                            moveSelection(-1)
                         } label: {
                             LucideIcon(.arrowUp, size: 15)
                         }
                         .buttonStyle(IconButtonStyle(dimension: 30))
-                        .disabled(results.isEmpty)
+                        .disabled(results.isEmpty || !resultsAreCurrent)
+                        .accessibilityLabel("上一条结果")
 
                         Button {
-                            if !results.isEmpty {
-                                selectedIndex = min(results.count - 1, selectedIndex + 1)
-                            }
+                            moveSelection(1)
                         } label: {
                             LucideIcon(.arrowDown, size: 15)
                         }
                         .buttonStyle(IconButtonStyle(dimension: 30))
-                        .disabled(results.isEmpty)
+                        .disabled(results.isEmpty || !resultsAreCurrent)
+                        .accessibilityLabel("下一条结果")
 
                         Text("↑↓ 切换 · Enter 跳转 · Esc 关闭")
                             .font(DesignFonts.body(11))
@@ -280,14 +302,15 @@ struct SessionSearchModalView: View {
                 .padding(18)
                 .frame(width: modalWidth, height: modalHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                         .fill(palette.elevated.color)
+                        // On the whole window every row and button would cast one too.
+                        .shadow(color: Color.black.opacity(0.24), radius: 16, x: 0, y: 6)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                         .strokeBorder(palette.borderStrong.color, lineWidth: 1)
                 )
-                .shadow(color: Color.black.opacity(0.24), radius: 16, x: 0, y: 6)
                 .padding(.top, topInset)
             }
         }
@@ -296,18 +319,9 @@ struct SessionSearchModalView: View {
                 onClose()
             }
         }
-        .task(id: store.machineScope) {
-            searchTask?.cancel()
-            searchEpoch &+= 1
-            results = []
-            nextCursor = nil
-            truncated = false
-            errorText = nil
-            selectedIndex = 0
-            loading = false
-            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                scheduleDebouncedSearch()
-            }
+        .task(id: "\(store.machineScope)#\(store.revision)") {
+            clearResults()
+            scheduleDebouncedSearch()
         }
         .onChange(of: query) { _ in scheduleDebouncedSearch() }
         .onChange(of: scope) { _ in scheduleDebouncedSearch() }
@@ -340,78 +354,67 @@ struct SessionSearchModalView: View {
         .disabled(disabled)
     }
 
+    private func moveSelection(_ step: Int) {
+        guard resultsAreCurrent, !results.isEmpty else { return }
+        selectedIndex = max(0, min(results.count - 1, selectedIndex + step))
+    }
+
     private func confirmCurrentSelection() {
-        guard results.indices.contains(selectedIndex) else { return }
+        guard resultsAreCurrent, results.indices.contains(selectedIndex) else { return }
         onSelectResult(results[selectedIndex])
         onClose()
+    }
+
+    private func clearResults() {
+        results = []
+        resultsTarget = nil
+        warnings = []
+        truncated = false
+        selectedIndex = 0
     }
 
     private func scheduleDebouncedSearch() {
         searchTask?.cancel()
         searchEpoch &+= 1
         let epoch = searchEpoch
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        results = []
-        nextCursor = nil
-        truncated = false
+        let target = currentTarget
         errorText = nil
-        selectedIndex = 0
-        loading = !trimmed.isEmpty
-        guard !trimmed.isEmpty else { return }
+        if target.query.isEmpty { clearResults() }
+        loading = !target.query.isEmpty && !resultsAreCurrent
+        guard loading else { return }
         searchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled, searchEpoch == epoch else { return }
-            await runSearch(trimmed: trimmed, cursor: nil, append: false, epoch: epoch)
+            await runSearch(target, epoch: epoch)
         }
     }
 
-    private func loadMore() {
-        guard !loading, let cursor = nextCursor, results.count < 200 else { return }
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        searchEpoch &+= 1
-        let epoch = searchEpoch
-        loading = true
-        searchTask = Task { await runSearch(trimmed: trimmed, cursor: cursor, append: true, epoch: epoch) }
-    }
-
-    private func runSearch(trimmed: String, cursor: String?, append: Bool, epoch: UInt64) async {
-        let rev = store.revision
-        loading = true
-        errorText = nil
+    private func runSearch(_ target: SearchTarget, epoch: UInt64) async {
         defer {
             if searchEpoch == epoch {
                 loading = false
             }
         }
         let req = SessionSearchRequest(
-            provider: provider,
-            scope: scope,
-            sessionKey: scope == .thread ? currentSessionKey : nil,
-            query: trimmed,
-            cursor: cursor,
-            limit: min(50, max(1, 200 - (append ? results.count : 0)))
+            provider: target.provider,
+            scope: target.scope,
+            sessionKey: target.sessionKey,
+            query: target.query,
+            limit: 200 // The service returns at most 200 matches in total.
         )
         do {
-            let resp: SessionSearchResponse = try await store.rpc("sessions.search", args: RPCRequestEnvelope(request: req), at: rev)
-            guard !Task.isCancelled,
-                  searchEpoch == epoch,
-                  store.revision == rev,
-                  req.query == query.trimmingCharacters(in: .whitespacesAndNewlines),
-                  req.scope == scope
-            else { return }
-            if append {
-                let existingIds = Set(results.map(\.resultId))
-                let added = resp.results.filter { !existingIds.contains($0.resultId) }
-                results = Array((results + added).prefix(200))
-            } else {
-                results = Array(resp.results.prefix(200))
-                selectedIndex = 0
-            }
-            nextCursor = results.count >= 200 ? nil : resp.nextCursor
-            truncated = resp.truncated || results.count >= 200
+            let resp: SessionSearchResponse = try await store.rpc(
+                "sessions.search", args: RPCRequestEnvelope(request: req), at: target.revision
+            )
+            guard !Task.isCancelled, searchEpoch == epoch, target == currentTarget else { return }
+            results = resp.results
+            resultsTarget = target
+            warnings = resp.warnings ?? []
+            truncated = resp.truncated
+            selectedIndex = 0
         } catch {
-            guard !Task.isCancelled, searchEpoch == epoch, store.revision == rev else { return }
+            guard !Task.isCancelled, searchEpoch == epoch, store.revision == target.revision else { return }
+            clearResults()
             errorText = error.localizedDescription
         }
     }

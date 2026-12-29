@@ -17,6 +17,14 @@ struct TimelineRailView: View {
     @State private var focusedIndex: Int?
     @State private var activeTickScrollY: CGFloat?
     @State private var windowStart: Int = 0
+    @State private var scrollPosition = RailScrollPosition()
+
+    /// Reference storage: scrolling must not re-render the rail unless the mounted window moves.
+    private final class RailScrollPosition {
+        var offset: CGFloat = 0
+    }
+
+    private static let tickHeight: CGFloat = 12
 
     init(
         entries: [TimelineEntry],
@@ -48,7 +56,7 @@ struct TimelineRailView: View {
             let railHeight = max(48, geo.size.height)
             let usableHeight = max(24, railHeight - topPadding - 20)
             let windowCapacity = Self.virtualWindowCapacity(usableHeight: usableHeight)
-            let first = min(windowStart, max(0, entries.count - 1))
+            let first = min(windowStart, max(0, entries.count - windowCapacity))
             let last = min(entries.count, first + windowCapacity)
             let visibleSlice: ArraySlice<TimelineEntry> = (first < last) ? entries[first ..< last] : []
             ZStack(alignment: .topLeading) {
@@ -71,7 +79,7 @@ struct TimelineRailView: View {
                         VStack(alignment: .leading, spacing: 0) {
                             if first > 0 {
                                 Color.clear
-                                    .frame(width: LayoutMetrics.timelineRailWidth, height: CGFloat(first) * 12)
+                                    .frame(width: LayoutMetrics.timelineRailWidth, height: CGFloat(first) * Self.tickHeight)
                             }
 
                             let effectiveActiveId = (activeId != nil && entries.contains(where: { $0.id == activeId }))
@@ -144,9 +152,19 @@ struct TimelineRailView: View {
 
                             if last < entries.count {
                                 Color.clear
-                                    .frame(width: LayoutMetrics.timelineRailWidth, height: CGFloat(entries.count - last) * 12)
+                                    .frame(width: LayoutMetrics.timelineRailWidth, height: CGFloat(entries.count - last) * Self.tickHeight)
                             }
                         }
+                        .background(TimelineRailScrollObserver { offset in
+                            scrollPosition.offset = offset
+                            let next = Self.windowStart(
+                                current: windowStart,
+                                scrollOffset: offset,
+                                usableHeight: usableHeight,
+                                count: entries.count
+                            )
+                            if next != windowStart { windowStart = next }
+                        })
                     }
                     .frame(width: LayoutMetrics.timelineRailWidth, height: usableHeight)
                     .padding(.top, topPadding)
@@ -171,14 +189,14 @@ struct TimelineRailView: View {
             .overlay(alignment: .topLeading) {
                 if let hovered = previewEntry, let idx = previewIdx {
                     let previewMax: CGFloat = Self.previewMaxWidth(for: availableWidth)
-                    let visibleOffset: Int = max(0, idx - first)
+                    let visibleOffset = max(0, idx - Int(scrollPosition.offset / Self.tickHeight))
                     let centerY: CGFloat = if let convertedScrollY = activeTickScrollY {
                         max(12, min(max(12, railHeight - 12), topPadding + convertedScrollY))
                     } else {
                         Self.previewTopY(
                             forTickIndex: visibleOffset,
                             topPadding: topPadding,
-                            tickHeight: 12,
+                            tickHeight: Self.tickHeight,
                             railHeight: railHeight
                         )
                     }
@@ -203,8 +221,20 @@ struct TimelineRailView: View {
             hoveredIndex = nil
             focusedIndex = nil
             activeTickScrollY = nil
-            windowStart = 0
         }
+    }
+
+    /// Moves the mounted window only when the visible ticks come close to its edge.
+    static func windowStart(current: Int, scrollOffset: CGFloat, usableHeight: CGFloat, count: Int) -> Int {
+        let capacity = virtualWindowCapacity(usableHeight: usableHeight)
+        let start = min(current, max(0, count - capacity))
+        let firstVisible = max(0, Int(scrollOffset / tickHeight))
+        let lastVisible = min(count, Int(((scrollOffset + usableHeight) / tickHeight).rounded(.up)))
+        let margin = 8
+        let coversTop = start == 0 || firstVisible - margin >= start
+        let coversBottom = start + capacity >= count || lastVisible + margin <= start + capacity
+        guard !(coversTop && coversBottom) else { return start }
+        return clampedWindowStart(targetIndex: (firstVisible + lastVisible) / 2, count: count, capacity: capacity)
     }
 
     private static func clampedWindowStart(targetIndex: Int, count: Int, capacity: Int) -> Int {
@@ -281,21 +311,62 @@ struct TimelinePreviewCardView: View {
         .padding(.trailing, 10)
         .frame(maxWidth: maxWidth, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                 .fill(palette.elevated.color)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous)
                 .strokeBorder(palette.borderStrong.color, lineWidth: 1)
         )
         .overlay(alignment: .leading) {
             Rectangle()
                 .fill(palette.accent.color)
                 .frame(width: 3)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous))
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous))
         .shadow(color: Color.black.opacity(0.14), radius: 8, x: 0, y: 2)
+    }
+}
+
+/// SwiftUI on macOS 12 has no scroll-offset callback, so the rail listens to its own clip view.
+private struct TimelineRailScrollObserver: NSViewRepresentable {
+    let onScroll: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.onScroll = onScroll
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        nsView.onScroll = onScroll
+    }
+
+    final class ObserverView: FlippedDocumentView {
+        var onScroll: ((CGFloat) -> Void)?
+        private weak var clipView: NSClipView?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let next = window == nil ? nil : enclosingScrollView?.contentView
+            guard next !== clipView else { return }
+            NotificationCenter.default.removeObserver(self)
+            clipView = next
+            guard let next else { return }
+            next.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(clipBoundsDidChange),
+                name: NSView.boundsDidChangeNotification,
+                object: next
+            )
+        }
+
+        @objc private func clipBoundsDidChange() {
+            guard let clipView else { return }
+            onScroll?(convert(clipView.bounds, from: clipView).minY)
+        }
     }
 }
 
@@ -680,8 +751,8 @@ struct WorkspaceStageHeaderView<TrailingContent: View>: View {
                         )
                         .frame(height: 32)
                         .padding(.horizontal, 8)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(palette.elevated.color))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderStrong.color, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.elevated.color))
+                        .overlay(RoundedRectangle(cornerRadius: CornerRadius.control).strokeBorder(palette.borderStrong.color, lineWidth: 1))
 
                         Button {
                             Task { await submitInlineRename() }
@@ -955,15 +1026,15 @@ struct ImagePreviewModalView: View {
                     .resizable()
                     .scaledToFit()
                     .frame(maxWidth: 880, maxHeight: 620)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: CornerRadius.control, style: .continuous))
             }
             .padding(18)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                     .fill(palette.elevated.color)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: CornerRadius.modal, style: .continuous)
                     .strokeBorder(palette.borderStrong.color, lineWidth: 1)
             )
             .padding(32)

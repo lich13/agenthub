@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Subagent Summary Bar Below Detail Glass Header (DESIGN.md:113)
+// MARK: - Subagent Summary Bar Below Detail Glass Header
 
 struct SubagentSummaryBarView: View {
     @Environment(\.agentHubPalette) private var palette
@@ -48,9 +48,8 @@ struct SubagentSummaryBarView: View {
         return !collection.agents.isEmpty || !collection.complete
     }
 
-    static func summaryHeaderTitle(provider: SessionProvider, totalCount: Int) -> String {
-        _ = totalCount
-        return provider == .claudeCode ? "本会话子智能体" : "子智能体"
+    static func summaryHeaderTitle(provider: SessionProvider) -> String {
+        provider == .claudeCode ? "本会话子智能体" : "子智能体"
     }
 
     @State private var isHovered: Bool = false
@@ -86,18 +85,14 @@ struct SubagentSummaryBarView: View {
                             .foregroundStyle(baseFg)
 
                         FlowButtonRow(spacing: 8, lineSpacing: 4) {
+                            Text(Self.summaryHeaderTitle(provider: provider))
+                                .font(DesignFonts.body(12, weight: .medium))
+                                .foregroundStyle(baseFg)
                             if provider == .claudeCode {
-                                Text(Self.summaryHeaderTitle(provider: provider, totalCount: totalCount))
-                                    .font(DesignFonts.body(12, weight: .medium))
-                                    .foregroundStyle(baseFg)
                                 Text("\(totalCount)")
                                     .font(DesignFonts.body(12, weight: .medium))
                                     .foregroundStyle(baseFg)
                             } else {
-                                Text(Self.summaryHeaderTitle(provider: provider, totalCount: totalCount))
-                                    .font(DesignFonts.body(12, weight: .medium))
-                                    .foregroundStyle(baseFg)
-
                                 let segments: [(id: String, text: String, isRunning: Bool, isError: Bool)] = {
                                     var items: [(String, String, Bool, Bool)] = []
                                     if runningCount > 0 { items.append(("running", "\(runningCount) 个运行中", true, false)) }
@@ -170,6 +165,27 @@ struct SubagentSummaryBarView: View {
                 }
             }
         }
+    }
+}
+
+/// Grows to eight lines, then scrolls, so a long delegation stays readable without pushing the conversation out.
+struct SubagentDelegationTextView: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(DesignFonts.body(12))
+            .lineLimit(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hidden()
+            .overlay(
+                ScrollView {
+                    Text(text)
+                        .font(DesignFonts.body(12))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            )
     }
 }
 
@@ -265,7 +281,7 @@ struct SubagentPanelView: View {
                         LucideIcon(.arrowLeft, size: 16)
                     }
                     .buttonStyle(IconButtonStyle(dimension: 30))
-                    .background(SubagentKeyTargetView(enabled: true, onActivate: { popAgent() }))
+                    .overlay(SubagentKeyTargetView(cornerRadius: CornerRadius.control, onActivate: { popAgent() }))
                     .accessibilityLabel("返回上一级")
                 }
 
@@ -294,7 +310,7 @@ struct SubagentPanelView: View {
                     LucideIcon(.x, size: 16)
                 }
                 .buttonStyle(IconButtonStyle(dimension: 30))
-                .background(SubagentKeyTargetView(enabled: true, onActivate: onClose))
+                .overlay(SubagentKeyTargetView(cornerRadius: CornerRadius.control, onActivate: onClose))
                 .accessibilityLabel("关闭子智能体面板")
             }
             .padding(.horizontal, 14)
@@ -334,14 +350,16 @@ struct SubagentPanelView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(PlainHitButtonStyle())
-                        .background(SubagentKeyTargetView(enabled: true, onActivate: { panelController.delegationExpanded.toggle() }))
+                        .overlay(
+                            SubagentKeyTargetView(cornerRadius: CornerRadius.small) { panelController.delegationExpanded.toggle() }
+                                .padding(.horizontal, -6)
+                                .padding(.vertical, -4)
+                        )
+                        .accessibilityValue(panelController.delegationExpanded ? "已展开" : "已折叠")
 
                         if panelController.delegationExpanded {
-                            Text(VisibleMarkdownEngine.visibleMarkdown(del))
-                                .font(DesignFonts.body(12))
+                            SubagentDelegationTextView(text: VisibleMarkdownEngine.visibleMarkdown(del))
                                 .foregroundStyle(palette.textSecondary.color)
-                                .textSelection(.enabled)
-                                .lineLimit(8)
                         }
                     }
                     .padding(.horizontal, 14)
@@ -365,7 +383,7 @@ struct SubagentPanelView: View {
                             rows: panelController.rows,
                             scheme: scheme,
                             workspace: workspace,
-                            sessionScopeKey: "\(store.machineScope):subagent:\(rootSessionKey):\(current.agentId ?? current.id)",
+                            sessionScopeKey: panelController.readerScopeKey(for: current),
                             sessionProvider: provider,
                             sessionKey: current.agentId ?? rootSessionKey,
                             rootThreadId: (provider == .codex || provider == .antigravity) ? rootSessionKey : nil,
@@ -418,7 +436,7 @@ struct SubagentPanelView: View {
                     }
                 }
             } else {
-                // Agent List (sorted by status priority; omits generic collection.warning per AGENTS.md:109)
+                // Agent List (sorted by status priority; omits generic collection.warning)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         let agents = Self.sortByStatusPriority(activeListCollection?.agents ?? [])
@@ -466,14 +484,14 @@ struct SubagentPanelView: View {
                                     }
                                     .padding(10)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(RoundedRectangle(cornerRadius: 10).fill(palette.surface.color))
-                                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
+                                    .background(RoundedRectangle(cornerRadius: CornerRadius.control).fill(palette.surface.color))
+                                    .overlay(RoundedRectangle(cornerRadius: CornerRadius.control).strokeBorder(palette.borderSubtle.color, lineWidth: 1))
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(PlainHitButtonStyle())
                                 .disabled(!agent.available)
-                                .background(
-                                    SubagentKeyTargetView(enabled: agent.available) {
+                                .overlay(
+                                    SubagentKeyTargetView(enabled: agent.available, cornerRadius: CornerRadius.control) {
                                         pushAgent(agent)
                                     }
                                 )
@@ -638,9 +656,10 @@ private final class SubagentPanelController: ObservableObject {
     @Published var errorText: String?
     @Published private(set) var navigationGeneration: UInt64 = 0
 
-    private var scrollAnchorStack: [ConversationTableCoordinator.ScrollAnchorSnapshot?] = []
-    private var pendingRestoreAnchor: ConversationTableCoordinator.ScrollAnchorSnapshot?
+    /// One entry per frame: where the frame below it was scrolled when it was covered.
+    private var coveredAnchors: [ConversationTableCoordinator.ScrollAnchorSnapshot?] = []
     private var lastPollSignature: SubagentPollSignature?
+    private var cachedConnection: UInt64
 
     private struct SubagentPollSignature: Equatable {
         let scopeKey: String
@@ -662,6 +681,7 @@ private final class SubagentPanelController: ObservableObject {
         self.provider = provider
         self.rootSessionKey = rootSessionKey
         self.coordinator = coord
+        self.cachedConnection = store.revision
 
         coord.onOpenSubagent = { [weak self] nextSub in
             guard let self, self.provider == .codex || self.provider == .antigravity else { return }
@@ -696,9 +716,16 @@ private final class SubagentPanelController: ObservableObject {
         rootSessionKey = nextRoot
         navigationGeneration &+= 1
         frameStack = []
-        scrollAnchorStack = []
-        pendingRestoreAnchor = nil
+        coveredAnchors = []
         resetDetailSlice()
+    }
+
+    func readerScopeKey(for agent: SubagentActivity) -> String {
+        "\(store.machineScope):subagent:\(rootSessionKey):\(agent.agentId ?? agent.id)"
+    }
+
+    private func historyKey(agentId: String) -> String {
+        "\(store.machineScope):sub:\(rootSessionKey):\(agentId)"
     }
 
     private func resetDetailSlice() {
@@ -716,10 +743,7 @@ private final class SubagentPanelController: ObservableObject {
     }
 
     func pushChildList(parent: SubagentActivity, collection: SubagentCollection) {
-        navigationGeneration &+= 1
-        scrollAnchorStack.append(coordinator.captureScrollAnchor())
-        frameStack.append(.list(parent: parent, collection: collection))
-        resetDetailSlice()
+        push(.list(parent: parent, collection: collection))
     }
 
     func pushAgent(_ agent: SubagentActivity) {
@@ -729,16 +753,13 @@ private final class SubagentPanelController: ObservableObject {
                   return false
               })
         else { return }
+        push(.detail(agent))
+    }
+
+    private func push(_ frame: SubagentPanelView.NavigationFrame) {
         navigationGeneration &+= 1
-        if let top = frameStack.last {
-            if case .detail = top {
-                scrollAnchorStack.append(coordinator.captureScrollAnchor())
-            } else {
-                scrollAnchorStack.append(nil)
-            }
-        }
-        pendingRestoreAnchor = nil
-        frameStack.append(.detail(agent))
+        coveredAnchors.append(currentAgent == nil ? nil : coordinator.captureScrollAnchor())
+        frameStack.append(frame)
         resetDetailSlice()
     }
 
@@ -746,14 +767,95 @@ private final class SubagentPanelController: ObservableObject {
         guard !frameStack.isEmpty else { return }
         navigationGeneration &+= 1
         let popped = frameStack.removeLast()
+        let anchor = coveredAnchors.popLast() ?? nil
         SubagentPanelView.propagateUpdatedChildToParentList(popped: popped, into: &frameStack)
         resetDetailSlice()
-        let poppedAnchor = scrollAnchorStack.isEmpty ? nil : scrollAnchorStack.removeLast()
-        if case .detail? = frameStack.last {
-            pendingRestoreAnchor = poppedAnchor
-        } else {
-            pendingRestoreAnchor = nil
+        guard let agent = currentAgent else { return }
+        if let anchor {
+            coordinator.restoreAnchor(anchor, whenShowing: readerScopeKey(for: agent))
         }
+        showCachedDetail(of: agent)
+    }
+
+    /// The poll for the reopened frame still runs; until it answers, show what was already loaded.
+    private func showCachedDetail(of agent: SubagentActivity) {
+        guard let agentId = agent.agentId, store.revision == cachedConnection else { return }
+        switch provider {
+        case .codex:
+            let slot = subagentThreadStore.slot(for: agentId)
+            if !slot.blocks.isEmpty { show(slot, agentName: agent.name) }
+        case .claudeCode:
+            let slot = subagentClaudeStore.slot(for: historyKey(agentId: agentId))
+            if !slot.events.isEmpty { show(slot) }
+        case .antigravity:
+            let slot = subagentProviderStore.slot(for: historyKey(agentId: agentId))
+            if !slot.events.isEmpty { show(slot, status: agent.status) }
+        default:
+            break
+        }
+    }
+
+    private func show(_ slot: ThreadMessageSlot, agentName: String, olderPage: Bool = false) {
+        showDetail(
+            rows: ConversationRowBuilder.buildCodexRows(
+                blocks: slot.blocks,
+                showAllHistory: true,
+                planFallbackTitle: agentName,
+                subagentsSupported: true
+            ),
+            timeline: slot.timeline ?? [],
+            subagents: slot.subagents,
+            beforeCursor: slot.beforeCursor,
+            hasMore: slot.hasMoreBlocks,
+            olderPage: olderPage
+        )
+    }
+
+    private func show(_ slot: PagedEventSlot<ClaudeHistoryEvent>, olderPage: Bool = false) {
+        showDetail(
+            rows: ConversationRowBuilder.buildClaudeRows(
+                events: slot.events,
+                recordedOnly: true,
+                attachmentsAsNamesOnly: true
+            ),
+            timeline: [],
+            subagents: nil,
+            beforeCursor: slot.beforeCursor,
+            hasMore: slot.hasMore,
+            olderPage: olderPage
+        )
+    }
+
+    private func show(_ slot: PagedEventSlot<ProviderHistoryEvent>, status: String?, olderPage: Bool = false) {
+        showDetail(
+            rows: ConversationRowBuilder.buildProviderRows(
+                events: slot.events,
+                providerLabel: "Antigravity",
+                sessionRunning: status == "running",
+                subagentsSupported: true
+            ),
+            timeline: slot.timeline ?? [],
+            subagents: slot.subagents,
+            beforeCursor: slot.beforeCursor,
+            hasMore: slot.hasMore,
+            olderPage: olderPage
+        )
+    }
+
+    private func showDetail(
+        rows nextRows: [ConversationRowItem],
+        timeline: [TimelineEntry],
+        subagents: SubagentCollection?,
+        beforeCursor cursor: String?,
+        hasMore: Bool,
+        olderPage: Bool
+    ) {
+        if olderPage { coordinator.updateRowsPreservingAnchor(nextRows, preferAutoFollowBottom: false) }
+        if currentDetailSubagents != subagents { currentDetailSubagents = subagents }
+        if hasMoreOlder != hasMore { hasMoreOlder = hasMore }
+        if beforeCursor != cursor { beforeCursor = cursor }
+        if rows != nextRows { rows = nextRows }
+        if timelineEntries != timeline { timelineEntries = timeline }
     }
 
     private func isCurrentSubagent(
@@ -788,7 +890,7 @@ private final class SubagentPanelController: ObservableObject {
     }
 
     private func shouldSkipUnchangedPoll(_ candidate: SubagentPollSignature?) -> Bool {
-        !rows.isEmpty && pendingRestoreAnchor == nil && candidate != nil && candidate == lastPollSignature
+        !rows.isEmpty && candidate != nil && candidate == lastPollSignature
     }
 
     private func updateCurrentFrameAgent(_ incoming: SubagentActivity) {
@@ -804,54 +906,24 @@ private final class SubagentPanelController: ObservableObject {
         }
     }
 
-    private func buildCodexSubagentRows(blocks: [MessageBlock], agentName: String) -> [ConversationRowItem] {
-        ConversationRowBuilder.buildCodexRows(
-            blocks: blocks,
-            showAllHistory: true,
-            planFallbackTitle: agentName,
-            subagentsSupported: true
-        )
-    }
-
-    private func buildClaudeSubagentRows(events: [ClaudeHistoryEvent]) -> [ConversationRowItem] {
-        ConversationRowBuilder.buildClaudeRows(
-            events: events,
-            recordedOnly: true,
-            attachmentsAsNamesOnly: true
-        )
-    }
-
-    private func buildAntigravitySubagentRows(
-        events: [ProviderHistoryEvent],
-        latestAgent: SubagentActivity?
-    ) -> [ConversationRowItem] {
-        let resolvedStatus: String? = latestAgent?.status ?? currentAgent?.status
-        let subRunning: Bool = (resolvedStatus == "running")
-        return ConversationRowBuilder.buildProviderRows(
-            events: events,
-            providerLabel: "Antigravity",
-            sessionRunning: subRunning,
-            subagentsSupported: true
-        )
-    }
-
-    private func applyOlderPageRows(_ nextRows: [ConversationRowItem]) {
-        coordinator.updateRowsPreservingAnchor(nextRows, preferAutoFollowBottom: false)
-        rows = nextRows
-    }
-
     func fetchSubagentDetail(_ agent: SubagentActivity, generation: UInt64) async {
         guard let agentId = agent.agentId, !agentId.isEmpty else { return }
         let capturedRev = store.revision
         let capturedRoot = rootSessionKey
         guard isCurrentSubagent(agentId: agentId, generation: generation, revision: capturedRev, rootKey: capturedRoot) else { return }
+        if cachedConnection != capturedRev {
+            cachedConnection = capturedRev
+            subagentThreadStore.clearAll()
+            subagentClaudeStore.clearAll()
+            subagentProviderStore.clearAll()
+        }
         if rows.isEmpty { loading = true }
         defer {
             if isCurrentSubagent(agentId: agentId, generation: generation, revision: capturedRev, rootKey: capturedRoot), loading {
                 loading = false
             }
         }
-        let scopeKey = "\(store.machineScope):sub:\(capturedRoot):\(agentId)"
+        let scopeKey = historyKey(agentId: agentId)
         do {
             if provider == .codex {
                 let resp: SubagentDetailResponse = try await store.rpc(
@@ -871,18 +943,7 @@ private final class SubagentPanelController: ObservableObject {
                     subagentUpdates: resp.detail.subagentUpdates
                 )
                 if !shouldSkipUnchangedPoll(candidateSig) {
-                    let slot = subagentThreadStore.applyDetail(resp.detail)
-                    let nextSubs = slot.subagents ?? resp.detail.subagents
-                    if currentDetailSubagents != nextSubs { currentDetailSubagents = nextSubs }
-                    if hasMoreOlder != slot.hasMoreBlocks { hasMoreOlder = slot.hasMoreBlocks }
-                    if beforeCursor != slot.beforeCursor { beforeCursor = slot.beforeCursor }
-                    let nextRows = buildCodexSubagentRows(blocks: slot.blocks, agentName: resp.agent.name)
-                    if rows != nextRows { rows = nextRows }
-                    let nextTimeline = slot.timeline ?? TimelineViewModel.userTimelineEntries(
-                        provider: .codex,
-                        sources: slot.blocks.map { TimelineSourceItem(id: $0.id, role: $0.role, kind: $0.kind, text: $0.text, userMessage: $0.userMessage) }
-                    )
-                    if timelineEntries != nextTimeline { timelineEntries = nextTimeline }
+                    show(subagentThreadStore.applyDetail(resp.detail), agentName: resp.agent.name)
                     lastPollSignature = candidateSig
                 }
             } else if provider == .claudeCode {
@@ -914,12 +975,7 @@ private final class SubagentPanelController: ObservableObject {
                         hasMore: detail.hasMore,
                         timeline: detail.timeline
                     )
-                    if currentDetailSubagents != nil { currentDetailSubagents = nil }
-                    if hasMoreOlder != slot.hasMore { hasMoreOlder = slot.hasMore }
-                    if beforeCursor != slot.beforeCursor { beforeCursor = slot.beforeCursor }
-                    let nextRows = buildClaudeSubagentRows(events: slot.events)
-                    if rows != nextRows { rows = nextRows }
-                    if !timelineEntries.isEmpty { timelineEntries = [] }
+                    show(slot)
                     lastPollSignature = candidateSig
                 }
             } else if provider == .antigravity {
@@ -953,25 +1009,11 @@ private final class SubagentPanelController: ObservableObject {
                         subagents: detail.subagents,
                         subagentUpdates: detail.subagentUpdates
                     )
-                    if currentDetailSubagents != slot.subagents { currentDetailSubagents = slot.subagents }
-                    if hasMoreOlder != slot.hasMore { hasMoreOlder = slot.hasMore }
-                    if beforeCursor != slot.beforeCursor { beforeCursor = slot.beforeCursor }
-                    let nextRows = buildAntigravitySubagentRows(events: slot.events, latestAgent: detail.agent)
-                    if rows != nextRows { rows = nextRows }
-                    let nextTimeline = slot.timeline ?? TimelineViewModel.userTimelineEntries(
-                        provider: .antigravity,
-                        sources: slot.events.map { TimelineSourceItem(id: $0.id, role: $0.role, kind: $0.kind, text: $0.text, userMessage: $0.userMessage) }
-                    )
-                    if timelineEntries != nextTimeline { timelineEntries = nextTimeline }
+                    show(slot, status: detail.agent?.status ?? currentAgent?.status)
                     lastPollSignature = candidateSig
                 }
             }
             if errorText != nil { errorText = nil }
-            if let restore = pendingRestoreAnchor {
-                pendingRestoreAnchor = nil
-                coordinator.updateRowsPreservingAnchor(rows, preferAutoFollowBottom: false)
-                coordinator.restoreExplicitAnchor(restore)
-            }
         } catch {
             guard isCurrentSubagent(agentId: agentId, generation: generation, revision: capturedRev, rootKey: capturedRoot) else { return }
             errorText = error.localizedDescription
@@ -1051,7 +1093,7 @@ private final class SubagentPanelController: ObservableObject {
                 loadingOlder = false
             }
         }
-        let scopeKey = "\(store.machineScope):sub:\(rootKey):\(agentId)"
+        let scopeKey = historyKey(agentId: agentId)
 
         do {
             if provider == .codex {
@@ -1073,9 +1115,11 @@ private final class SubagentPanelController: ObservableObject {
                 )
                 let slot = subagentThreadStore.applyBlockPage(page, expectedCursor: cursor)
                 let advanced = !resp.detail.blocks.isEmpty && slot.beforeCursor != cursor
-                hasMoreOlder = advanced ? slot.hasMoreBlocks : false
-                beforeCursor = hasMoreOlder ? slot.beforeCursor : nil
-                applyOlderPageRows(buildCodexSubagentRows(blocks: slot.blocks, agentName: resp.agent.name))
+                show(slot, agentName: resp.agent.name, olderPage: true)
+                if !advanced {
+                    hasMoreOlder = false
+                    beforeCursor = nil
+                }
                 return advanced || !resp.detail.blocks.isEmpty
             } else if provider == .claudeCode {
                 let reqLimit = limitOverride ?? 160
@@ -1101,9 +1145,7 @@ private final class SubagentPanelController: ObservableObject {
                     beforeCursor: page.beforeCursor,
                     hasMore: page.hasMore
                 )
-                hasMoreOlder = slot.hasMore
-                beforeCursor = slot.beforeCursor
-                applyOlderPageRows(buildClaudeSubagentRows(events: slot.events))
+                show(slot, olderPage: true)
                 return !page.events.isEmpty && slot.beforeCursor != cursor
             } else if provider == .antigravity {
                 let reqLimit = limitOverride ?? 160
@@ -1127,12 +1169,7 @@ private final class SubagentPanelController: ObservableObject {
                     hasMore: page.hasMore,
                     subagentUpdates: page.subagentUpdates
                 )
-                if let subs = page.subagents ?? slot.subagents, currentDetailSubagents != subs {
-                    currentDetailSubagents = subs
-                }
-                hasMoreOlder = slot.hasMore
-                beforeCursor = slot.beforeCursor
-                applyOlderPageRows(buildAntigravitySubagentRows(events: slot.events, latestAgent: page.agent))
+                show(slot, status: page.agent?.status ?? currentAgent?.status, olderPage: true)
                 return !page.events.isEmpty && slot.beforeCursor != cursor
             }
             loadOlderError = nil
@@ -1156,9 +1193,27 @@ final class SubagentOverlayRootNSView: NSView {}
 final class SubagentKeyTargetNSView: NSView {
     var isTargetEnabled: Bool = true
     var onActivate: (() -> Void)?
+    var focusRingColor: NSColor = .controlAccentColor
 
     override var acceptsFirstResponder: Bool { isTargetEnabled }
     override var canBecomeKeyView: Bool { isTargetEnabled }
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        // Opening the drawer with the mouse also lands here; as elsewhere on macOS, that draws no ring.
+        if ok, ![.leftMouseDown, .leftMouseUp].contains(NSApp?.currentEvent?.type) {
+            wantsLayer = true
+            layer?.borderWidth = 1.5
+            layer?.borderColor = focusRingColor.cgColor
+        }
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok { layer?.borderWidth = 0 }
+        return ok
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
@@ -1173,20 +1228,24 @@ final class SubagentKeyTargetNSView: NSView {
     }
 }
 
+/// Transparent keyboard target laid over a SwiftUI button; clicks pass through to the button itself.
 private struct SubagentKeyTargetView: NSViewRepresentable {
-    var enabled: Bool
+    @Environment(\.agentHubPalette) private var palette
+    var enabled: Bool = true
+    var cornerRadius: CGFloat
     var onActivate: () -> Void
 
     func makeNSView(context: Context) -> SubagentKeyTargetNSView {
-        let v = SubagentKeyTargetNSView(frame: .zero)
-        v.isTargetEnabled = enabled
-        v.onActivate = onActivate
-        return v
+        let view = SubagentKeyTargetNSView(frame: .zero)
+        view.wantsLayer = true
+        return view
     }
 
     func updateNSView(_ nsView: SubagentKeyTargetNSView, context: Context) {
         nsView.isTargetEnabled = enabled
         nsView.onActivate = onActivate
+        nsView.focusRingColor = palette.accent.nsColor
+        nsView.layer?.cornerRadius = cornerRadius
     }
 }
 

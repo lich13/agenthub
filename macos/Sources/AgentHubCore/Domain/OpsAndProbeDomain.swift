@@ -377,8 +377,12 @@ enum ProbeFormatting {
         if bool("sent") == true || status == "sent" {
             return ("Bark 已受理", .success)
         }
+        let reason = str("reason") ?? event.reason ?? ""
         if bool("skipped") == true || status == "skipped" {
-            return ("已跳过", .muted)
+            return (reason == "superseded_by_new_turn" ? "已由新回合替代" : "已跳过", .muted)
+        }
+        if status == "held" {
+            return ("等待后台命令", .muted)
         }
         if status == "waiting_retry" {
             if let nextMs = int("next_retry_ms"), nextMs > 0 {
@@ -394,7 +398,6 @@ enum ProbeFormatting {
             return ("重试中", .warning)
         }
 
-        let reason = str("reason") ?? event.reason ?? ""
         let isUnknown = status == "unknown" || ((status == nil || status?.isEmpty == true) && unknownReasons.contains(reason))
         let base = isUnknown ? "结果未确认" : "发送失败"
         if let cat = safeBarkCategories[reason] {
@@ -614,17 +617,6 @@ struct ProbeDisclosureRules: Equatable, Sendable {
         openSections.contains(section)
     }
 
-    mutating func reset(machineScope: String) {
-        self.machineScope = machineScope
-        self.openSections = Self.defaultExpandedSections
-        self.activeIssueTokens = [:]
-    }
-
-    mutating func resetIfMachineChanged(_ nextScope: String) {
-        guard machineScope != nextScope else { return }
-        reset(machineScope: nextScope)
-    }
-
     mutating func setExpanded(_ section: ProbeDisclosureSection, _ expanded: Bool) {
         if expanded {
             openSections.insert(section)
@@ -639,7 +631,9 @@ struct ProbeDisclosureRules: Equatable, Sendable {
         section: ProbeDisclosureSection,
         tokens: Set<String>
     ) -> Bool {
-        resetIfMachineChanged(nextScope)
+        if machineScope != nextScope {
+            self = ProbeDisclosureRules(machineScope: nextScope)
+        }
         let cleaned = Set(
             tokens
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -744,15 +738,6 @@ struct ProbeSettingsSyncState: Equatable, Sendable {
         self.draftRevision = revision
     }
 
-    mutating func reset(revision: UInt64) {
-        settingsFence &+= 1
-        settingsView = nil
-        settingsError = nil
-        loadedDraft = nil
-        draft = nil
-        draftRevision = revision
-    }
-
     func beginSettingsRead() -> UInt64 {
         settingsFence
     }
@@ -844,11 +829,6 @@ struct ProbeIntegrationStatusState: Equatable, Sendable {
     private(set) var statuses: [String: ClaudeHooksStatus] = [:]
     private(set) var errors: [String: String] = [:]
     private var writeGenerations: [String: UInt64] = [:]
-
-    mutating func reset() {
-        statuses = [:]
-        errors = [:]
-    }
 
     func beginRead() -> ReadFence {
         writeGenerations

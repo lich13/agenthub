@@ -212,16 +212,30 @@ enum ConversationViewModel {
     static func toolBlockDetailText(_ block: MessageBlock) -> String {
         var sections: [String] = []
         if let input = block.input?.trimmingCharacters(in: .whitespacesAndNewlines), !input.isEmpty {
-            sections.append("Input\n\(input)")
+            sections.append("输入\n\(input)")
         }
         let rawOut = block.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !rawOut.isEmpty {
-            sections.append(sections.isEmpty ? rawOut : "Output\n\(rawOut)")
+            sections.append(sections.isEmpty ? rawOut : "输出\n\(rawOut)")
         }
         if block.truncated == true {
-            sections.append("[output truncated]")
+            sections.append("[输出已截断]")
         }
-        return sections.isEmpty ? "No output" : sections.joined(separator: "\n\n")
+        return sections.isEmpty ? "暂无输出" : sections.joined(separator: "\n\n")
+    }
+
+    /// Plan and question states as readers see them; an unknown native value is left out rather than shown raw.
+    static func nativeStatusLabel(_ status: String?) -> String {
+        switch (status ?? "").lowercased().replacingOccurrences(of: "_", with: "") {
+        case "completed", "succeeded", "success": "已完成"
+        case "streaming", "running", "inprogress", "active": "进行中"
+        case "pending": "待处理"
+        case "failed", "error": "失败"
+        case "interrupted", "cancelled", "canceled": "已中断"
+        case "approved", "accepted": "已批准"
+        case "rejected", "declined": "已拒绝"
+        default: ""
+        }
     }
 
     static func messageBlockText(_ block: MessageBlock) -> String {
@@ -282,6 +296,12 @@ struct ExecutionCommand: Equatable, Sendable, Identifiable {
         self.status = status
         self.instructionFile = instructionFile
         self.sections = sections
+    }
+
+    /// Shown in the expanded box; the row height is measured from the same text.
+    var detailText: String {
+        let text = sections.map { $0.label.isEmpty ? $0.text : "\($0.label)\n\($0.text)" }.joined(separator: "\n\n")
+        return text.isEmpty ? "暂无输出" : text
     }
 }
 
@@ -1356,11 +1376,14 @@ enum ClaudeProcessGroupingEngine {
     }
 }
 
-// MARK: - Pure In-Memory FIFO 2000-Key Activity Disclosure Store (Cleared on Relaunch)
+// MARK: - In-Memory Activity Disclosure Store (Cleared on Relaunch)
 
+/// Explicit open/closed choices by session scope and activity identity. Each scope has its own bounded
+/// set and revision, so one session can neither push out nor invalidate another session's choices.
 @MainActor
-final class ActivityDisclosureStore: ObservableObject {
-    static let maxEntries = 2000
+final class ActivityDisclosureStore {
+    static let maxEntriesPerScope = 2000
+    static let maxScopes = 100
     static let shared = ActivityDisclosureStore()
 
     private struct Entry {
@@ -1368,11 +1391,21 @@ final class ActivityDisclosureStore: ObservableObject {
         var seq: UInt64
     }
 
-    private var values = BoundedLRUCache<String, Entry>(maxEntries: maxEntries)
+    @MainActor
+    private final class ScopeState {
+        var values = BoundedLRUCache<String, Entry>(maxEntries: maxEntriesPerScope)
+        var revision: UInt64 = 0
+    }
+
+    private var scopes = BoundedLRUCache<String, ScopeState>(maxEntries: maxScopes)
     private var nextSeq: UInt64 = 0
-    @Published private(set) var revision: UInt64 = 0
 
     init() {}
+
+    /// Changes whenever a choice in `scope` changes; never repeats, even after the scope was evicted.
+    func revision(scope: String) -> UInt64 {
+        scopes.peek(scope)?.revision ?? 0
+    }
 
     func isOpen(
         scope: String,
@@ -1380,11 +1413,12 @@ final class ActivityDisclosureStore: ObservableObject {
         aliases: [String] = [],
         initiallyOpen: Bool
     ) -> Bool {
+        guard let values = scopes.peek(scope)?.values else { return initiallyOpen }
         var latest: Entry?
         var minSeq: UInt64 = .max
         var hasOpen = false
         for candidate in [stateKey] + aliases where !candidate.isEmpty {
-            guard let entry = values.peek("\(scope)::\(candidate)") else { continue }
+            guard let entry = values.peek(candidate) else { continue }
             if entry.open { hasOpen = true }
             if entry.seq < minSeq { minSeq = entry.seq }
             if let current = latest {
@@ -1409,19 +1443,12 @@ final class ActivityDisclosureStore: ObservableObject {
         isOpen: Bool
     ) {
         nextSeq &+= 1
+        let state = scopes.value(forKey: scope) ?? ScopeState()
         let entry = Entry(open: isOpen, seq: nextSeq)
         for candidate in ProcessGroupingEngine.uniqueStrings([stateKey] + aliases) {
-            let fullKey = "\(scope)::\(candidate)"
-            values.setValue(entry, forKey: fullKey)
+            state.values.setValue(entry, forKey: candidate)
         }
-        revision &+= 1
-    }
-
-    var count: Int { values.count }
-
-    func clearAll() {
-        values.removeAll()
-        nextSeq = 0
-        revision &+= 1
+        state.revision = nextSeq
+        scopes.setValue(state, forKey: scope)
     }
 }

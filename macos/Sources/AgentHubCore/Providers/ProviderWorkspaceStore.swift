@@ -164,9 +164,8 @@ final class ProviderWorkspaceStore: ObservableObject {
                 self.threadStore.setHistoryExpanded(threadId: item.sessionKey, expanded: true)
             }
         }
-        coord.onCopyFeedback = { [weak self] text in
-            // The reader reports successes and failures through one text callback; every success reads "已…".
-            self?.feedback = text.hasPrefix("已") ? .success(text) : .failure(text)
+        coord.onCopyFeedback = { [weak self] notice in
+            self?.feedback = notice
         }
     }
 

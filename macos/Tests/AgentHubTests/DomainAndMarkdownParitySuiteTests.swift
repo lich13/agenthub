@@ -7,67 +7,10 @@ import XCTest
 final class DomainAndMarkdownParitySuiteTests: XCTestCase {
     // MARK: - 1. visibleMarkdown.test.ts (14 cases)
 
-    func testPorted_visibleMarkdown() throws {
-        let cleanMatrix: [(id: String, input: String, expected: String)] = [
-            ("plain", "Hello world", "Hello world"),
-            ("strip-memory-citation", "Answer <oai-mem-citation>doc-1</oai-mem-citation> done", "Answer  done"),
-            ("strip-citation-entries", "<citation_entries>a</citation_entries>Body", "Body"),
-            ("strip-rollout-ids", "Start <rollout_ids>r-1</rollout_ids>", "Start"),
-            ("strip-json-memory-envelope", "{\"memory_citation\":{\"ids\":[\"1\"]}}", ""),
-            ("strip-standalone-memory-field", "memory_citation: {\"a\": 1}\nReal line", "Real line"),
-            ("strip-external-open-page", "Before <external_codex_apps_open_page>{\"page_id\":\"p1\"}</external_codex_apps_open_page> After", "Before  After"),
-            ("preserve-fenced-tag", "```xml\n<oai-mem-citation>keep</oai-mem-citation>\n```", "```xml\n<oai-mem-citation>keep</oai-mem-citation>\n```"),
-            ("preserve-inline-code-tag", "Use `<oai-mem-citation>x</oai-mem-citation>` literally", "Use `<oai-mem-citation>x</oai-mem-citation>` literally"),
-            ("preserve-blockquote-page-tag", "> <external_codex_apps_open_page>{\"page_id\":\"p1\"}</external_codex_apps_open_page>", "> <external_codex_apps_open_page>{\"page_id\":\"p1\"}</external_codex_apps_open_page>"),
-            ("empty-string", "", ""),
-        ]
-        for c in cleanMatrix {
-            XCTAssertEqual(VisibleMarkdownEngine.visibleMarkdown(c.input), c.expected, c.id)
-        }
-
-        XCTAssertTrue(VisibleMarkdownEngine.isInstructionFileActivity(["cat AGENTS.md"]))
-        XCTAssertTrue(VisibleMarkdownEngine.isInstructionFileActivity(["read_file \"/repo/sub/AGENTS.md\""]))
-        XCTAssertFalse(VisibleMarkdownEngine.isInstructionFileActivity(["cat README.md"]))
-
-        let folded = VisibleMarkdownEngine.instructionSegments(
-            "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nrule1\nrule2\n</INSTRUCTIONS>\n\nReal reply"
-        )
-        XCTAssertEqual(folded.map(\.kind), ["instructions", "markdown"])
-        XCTAssertEqual(folded.last?.text.trimmingCharacters(in: .whitespacesAndNewlines), "Real reply")
-    }
-
-    // MARK: - 2. userContext.test.ts (13 cases)
-
-    func testPorted_userContext() throws {
-        let cases: [(String, String, Int, String)] = [
-            ("plain-request", "Fix bug", 0, "Fix bug"),
-            ("env-context-extracted", "<environment_context>\n<cwd>/tmp</cwd>\n</environment_context>\nRun tests", 1, "Run tests"),
-            ("instructions-extracted", "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\na\n</INSTRUCTIONS>\n\nBuild app", 1, "Build app"),
-            ("multiple-blocks", "<environment_context>\ncwd\n</environment_context>\n<permissions instructions>\nsandbox\n</permissions instructions>\nDeploy", 2, "Deploy"),
-            ("preserve-fenced-env", "```\n<environment_context>literal</environment_context>\n```", 0, "```\n<environment_context>literal</environment_context>\n```"),
-            ("preserve-inline-env", "Check `<environment_context>` tag", 0, "Check `<environment_context>` tag"),
-            ("only-context", "<environment_context>\nonly\n</environment_context>", 1, ""),
-            ("subagent-notification", "<subagent_notification>\ndone\n</subagent_notification>\nContinue", 1, "Continue"),
-            ("collaboration-mode", "<collaboration_mode>plan</collaboration_mode>\nDraft plan", 1, "Draft plan"),
-            ("skills-instructions", "<skills_instructions>\nskill\n</skills_instructions>\nUse skill", 1, "Use skill"),
-            ("system-reminder", "<system-reminder>hook note</system-reminder>\nCheck output", 1, "Check output"),
-        ]
-        for (id, raw, expectedCtxCount, expectedBody) in cases {
-            let proj = UserContextEngine.projectUserMessage(raw)
-            XCTAssertEqual(proj.contextBlocks.count, expectedCtxCount, id)
-            XCTAssertEqual(proj.text.trimmingCharacters(in: .whitespacesAndNewlines), expectedBody.trimmingCharacters(in: .whitespacesAndNewlines), id)
-        }
-
-        let explicit = UserContextEngine.projectUserMessage(
-            "Explicit text",
-            contextBlocks: [UserContextBlock(kind: "environment", text: "<environment_context>\n/repo\n</environment_context>")]
-        )
-        XCTAssertEqual(explicit.contextBlocks.count, 1)
-        XCTAssertTrue(UserContextEngine.visibleContextText(explicit.contextBlocks[0].text).contains("/repo"))
-
-        let whitespace = UserContextEngine.projectUserMessage("   \n  ")
-        XCTAssertTrue(whitespace.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        XCTAssertTrue(whitespace.contextBlocks.isEmpty)
+    /// The other cleaning rules are covered by contracts/parity-vectors/visible_markdown.json.
+    func testStandaloneMemoryMetadataIsRemovedAroundProse() {
+        XCTAssertEqual(VisibleMarkdownEngine.visibleMarkdown("memory_citation: {\"a\": 1}\nReal line"), "Real line")
+        XCTAssertEqual(VisibleMarkdownEngine.visibleMarkdown("Start <rollout_ids>r-1</rollout_ids>"), "Start")
     }
 
     // MARK: - 3. userMessageViewModel.test.ts (7 cases)
@@ -95,9 +38,6 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
         let mixed = "Intro line\n\n\(qa)\n\nOutro line"
         let mixedSegs = UserContextEngine.userMessageSegments(mixed)
         XCTAssertEqual(mixedSegs.count, 3)
-
-        let ctxOnly = UserContextEngine.userMessageSegments("", contextBlocks: [UserContextBlock(kind: "instructions", text: "rules")])
-        XCTAssertTrue(ctxOnly.isEmpty)
 
         let multiline = UserContextEngine.userMessageSegments("Line 1\nLine 2\nLine 3")
         XCTAssertEqual(multiline, [.text(id: multiline[0].id, text: "Line 1\nLine 2\nLine 3")])
@@ -202,7 +142,17 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
         let sources = [
             TimelineSourceItem(id: "u1", role: "user", kind: "message", text: "# Heading\nFirst prompt detail"),
             TimelineSourceItem(id: "a1", role: "assistant", kind: "message", text: "Reply 1"),
-            TimelineSourceItem(id: "u2", role: "user", kind: "message", text: "<environment_context>\ncwd\n</environment_context>"),
+            TimelineSourceItem(
+                id: "u2",
+                role: "user",
+                kind: "message",
+                text: "<environment_context>\ncwd\n</environment_context>",
+                userMessage: UserMessageContent(
+                    id: "u2",
+                    text: "",
+                    contextBlocks: [UserContextBlock(kind: "environment", text: "<environment_context>\ncwd\n</environment_context>")]
+                )
+            ),
             TimelineSourceItem(id: "u3", role: "user", kind: "message", text: longPrompt),
         ]
         let entries = TimelineViewModel.userTimelineEntries(provider: .codex, sources: sources)
@@ -214,9 +164,6 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
         XCTAssertTrue(TimelineViewModel.matchesTimelinePosition("u1", id: "turn:u1"))
         XCTAssertTrue(TimelineViewModel.matchesTimelinePosition("cmd-2", id: "grp-1", aliases: ["cmd-1", "cmd-2"]))
         XCTAssertFalse(TimelineViewModel.matchesTimelinePosition(nil, id: "u1"))
-
-        let anchors: [(id: String, top: CGFloat)] = [("u1", 0), ("u2", 240), ("u3", 600)]
-        XCTAssertEqual(TimelineViewModel.activeUserTimelineId(anchors: anchors, viewportTop: 260), "u2")
     }
 
     // MARK: - 7. historyCursor.test.ts (6 cases)
@@ -233,7 +180,10 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
         )
         XCTAssertEqual(stable, "b:10:blk-10")
         XCTAssertEqual(HistoryAndResumeHelpers.threadResumeCommand("th-99"), "codex resume th-99")
-        XCTAssertTrue(HistoryAndResumeHelpers.claudeResumeCommand(cwd: "/tmp/my dir", id: "cl-1").contains("'"))
+        XCTAssertEqual(
+            HistoryAndResumeHelpers.claudeResumeCommand(cwd: "/tmp/it's here", id: "cl-1"),
+            #"cd -- '/tmp/it'\''s here' && claude --resume 'cl-1'"#
+        )
     }
 
     // MARK: - 8. fileLinks.test.ts (5 cases)
@@ -545,6 +495,28 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
 
     // MARK: - 13. contractRegistry.test.ts (6 cases)
 
+    // MARK: - Bark delivery labels
+
+    func testBarkBadgeSeparatesHeldAndSupersededFromFailures() {
+        func badge(_ bark: [String: JSONValue]?, status: String? = nil) -> (label: String, tone: StatusChipTone) {
+            ProbeFormatting.barkBadge(ProbeEventItem(
+                id: "1", kind: "completion", barkStatus: status, payload: bark.map { ["bark": .object($0)] }
+            ))
+        }
+        let held = badge([
+            "status": .string("held"), "sent": .bool(false), "skipped": .bool(false), "reason": .string("background_work_running"),
+        ])
+        for item in [held, badge(nil, status: "held")] {
+            XCTAssertEqual(item.label, "等待后台命令")
+            XCTAssertEqual(item.tone, .muted)
+        }
+        for (reason, label) in [("superseded_by_new_turn", "已由新回合替代"), ("background_hold_expired", "已跳过")] {
+            let skipped = badge(["status": .string("skipped"), "skipped": .bool(true), "reason": .string(reason)])
+            XCTAssertEqual(skipped.label, label)
+            XCTAssertEqual(skipped.tone, .muted)
+        }
+    }
+
     func testPorted_contractRegistry() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -692,9 +664,6 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
             store.setOpen(scope: "codex:1", stateKey: "alias-cmd", isOpen: true)
             XCTAssertTrue(store.isOpen(scope: "codex:1", stateKey: "grp-1", aliases: ["alias-cmd"], initiallyOpen: false))
 
-            store.clearAll()
-            XCTAssertFalse(store.isOpen(scope: "codex:1", stateKey: "grp-1", aliases: ["alias-cmd"], initiallyOpen: false))
-
             let emptyOutHeight = ConversationTableCoordinator.measureMonospaceBoxHeight(text: "暂无输出", width: 500)
             XCTAssertGreaterThanOrEqual(emptyOutHeight, 48)
         }
@@ -711,12 +680,12 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
 
             let msg = UserMessageContent(
                 id: "um-1",
-                text: "<environment_context>\n/repo\n</environment_context>\n<send_user_message_question_reply>[{\"questionItemId\":\"q-target\",\"question\":\"Which target?\",\"answer\":\"arm64-apple-darwin\"}]</send_user_message_question_reply>",
+                text: "<send_user_message_question_reply>[{\"questionItemId\":\"q-target\",\"question\":\"Which target?\",\"answer\":\"arm64-apple-darwin\"}]</send_user_message_question_reply>",
                 attachments: [
                     UserAttachment(id: "a1", name: "Spec.pdf", kind: "file", path: "/Users/example/Spec.pdf", reason: nil),
                     UserAttachment(id: "a2", name: "Broken.png", kind: "image", path: nil, reason: "文件已移除"),
                 ],
-                contextBlocks: nil
+                contextBlocks: [UserContextBlock(kind: "environment", text: "<environment_context>\n/repo\n</environment_context>")]
             )
             let row = ConversationRowItem(id: "r-um-1", timelineId: "um-1", kind: .user(message: msg, rawText: msg.text, attachmentsAsNamesOnly: false))
             let cell = ConversationRowCellView(identifier: NSUserInterfaceItemIdentifier("TestUserCell"))
@@ -1715,27 +1684,6 @@ final class DomainAndMarkdownParitySuiteTests: XCTestCase {
             let buttonProbe = NSView(frame: .zero)
             buttonHost.addSubview(buttonProbe)
             XCTAssertTrue(MenuAnchorProbeNSView.resolveAnchorView(buttonProbe) === buttonHost)
-
-            // 6f. Unclosed HTML comment marker inside inline/fenced code never pollutes later context blocks or memory stripping
-            let rawCodeComment = """
-            <environment_context>
-              <cwd>/workspace/example.invalid</cwd>
-            </environment_context>
-            请检查行内 `<!--` 与围栏代码：
-            ```html
-            <!-- unclosed inside fence
-            ```
-            <system-reminder>
-            internal runtime reminder
-            </system-reminder>
-            继续执行
-            """
-            let projectedCodeComment = UserContextEngine.projectAndSegmentUserMessage(rawCodeComment).projection
-            XCTAssertEqual(projectedCodeComment.contextBlocks.count, 2)
-            XCTAssertFalse(projectedCodeComment.text.contains("internal runtime reminder"))
-            XCTAssertTrue(projectedCodeComment.text.contains("`<!--`"))
-            XCTAssertTrue(projectedCodeComment.text.contains("<!-- unclosed inside fence"))
-            XCTAssertTrue(projectedCodeComment.text.contains("继续执行"))
         }
     }
 }

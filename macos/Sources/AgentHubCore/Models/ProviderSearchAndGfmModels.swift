@@ -125,47 +125,6 @@ public struct ClaudeSessionDetail: Codable, Equatable, Sendable {
     }
 }
 
-public struct ClaudeDeletePreview: Codable, Equatable, Sendable {
-    public var sessionKey: String
-    public var id: String
-    public var title: String
-    public var path: String
-    public var paths: [String]?
-    public var fingerprint: String
-    public var fileCount: Int
-    public var bytes: Int64
-    public var warnings: [String]?
-
-    public init(
-        sessionKey: String,
-        id: String,
-        title: String,
-        path: String,
-        paths: [String]? = nil,
-        fingerprint: String,
-        fileCount: Int,
-        bytes: Int64,
-        warnings: [String]? = nil
-    ) {
-        self.sessionKey = sessionKey
-        self.id = id
-        self.title = title
-        self.path = path
-        self.paths = paths
-        self.fingerprint = fingerprint
-        self.fileCount = fileCount
-        self.bytes = bytes
-        self.warnings = warnings
-    }
-}
-
-public struct ClaudeDeleteResult: Codable, Equatable, Sendable {
-    public var sessionKey: String
-    public var deleted: Bool
-    public var bytes: Int64
-    public var residuals: [String]?
-}
-
 public struct ClaudeOwnershipProcess: Codable, Equatable, Sendable {
     public var pid: Int
     public var role: String
@@ -270,38 +229,6 @@ public struct GrokSessionDetail: Codable, Equatable, Sendable {
         summary = try c.decode(GrokSessionSummary.self, forKey: .summary)
         events = try c.decodeIfPresent([GrokHistoryEvent].self, forKey: .events) ?? []
     }
-}
-
-public struct GrokDeletePreview: Codable, Equatable, Sendable {
-    public var id: String
-    public var title: String
-    public var path: String
-    public var fingerprint: String
-    public var fileCount: Int
-    public var bytes: Int64
-
-    public init(
-        id: String,
-        title: String,
-        path: String,
-        fingerprint: String,
-        fileCount: Int,
-        bytes: Int64
-    ) {
-        self.id = id
-        self.title = title
-        self.path = path
-        self.fingerprint = fingerprint
-        self.fileCount = fileCount
-        self.bytes = bytes
-    }
-}
-
-public struct GrokDeleteResult: Codable, Equatable, Sendable {
-    public var id: String
-    public var deleted: Bool
-    public var bytes: Int64
-    public var residuals: [String]?
 }
 
 public struct ProviderSessionSummary: Codable, Equatable, Sendable, Identifiable {
@@ -850,7 +777,7 @@ public struct PlanSaveResult: Codable, Equatable, Sendable {
 
 // MARK: - Rust pulldown-cmark GFM AST Models
 
-public struct GfmDocument: Codable, Equatable, Sendable {
+public struct GfmDocument: Decodable, Equatable, Sendable {
     public var blocks: [GfmBlock]
 
     public init(blocks: [GfmBlock] = []) {
@@ -858,19 +785,19 @@ public struct GfmDocument: Codable, Equatable, Sendable {
     }
 }
 
-public enum GfmAlignment: String, Codable, Equatable, Sendable {
+public enum GfmAlignment: String, Decodable, Equatable, Sendable {
     case none
     case left
     case center
     case right
 }
 
-public struct GfmListItem: Codable, Equatable, Sendable {
+public struct GfmListItem: Decodable, Equatable, Sendable {
     public var checked: Bool?
     public var blocks: [GfmBlock]
 }
 
-public enum GfmBlock: Codable, Equatable, Sendable {
+public enum GfmBlock: Decodable, Equatable, Sendable {
     case paragraph(inlines: [GfmInline])
     case heading(level: UInt8, inlines: [GfmInline])
     case codeBlock(language: String?, code: String)
@@ -917,41 +844,9 @@ public enum GfmBlock: Codable, Equatable, Sendable {
             self = .thematicBreak
         }
     }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        switch self {
-        case let .paragraph(inlines):
-            try c.encode("paragraph", forKey: .type)
-            try c.encode(inlines, forKey: .inlines)
-        case let .heading(level, inlines):
-            try c.encode("heading", forKey: .type)
-            try c.encode(level, forKey: .level)
-            try c.encode(inlines, forKey: .inlines)
-        case let .codeBlock(language, code):
-            try c.encode("codeBlock", forKey: .type)
-            try c.encodeIfPresent(language, forKey: .language)
-            try c.encode(code, forKey: .code)
-        case let .blockQuote(blocks):
-            try c.encode("blockQuote", forKey: .type)
-            try c.encode(blocks, forKey: .blocks)
-        case let .list(ordered, start, items):
-            try c.encode("list", forKey: .type)
-            try c.encode(ordered, forKey: .ordered)
-            try c.encodeIfPresent(start, forKey: .start)
-            try c.encode(items, forKey: .items)
-        case let .table(alignments, headers, rows):
-            try c.encode("table", forKey: .type)
-            try c.encode(alignments, forKey: .alignments)
-            try c.encode(headers, forKey: .headers)
-            try c.encode(rows, forKey: .rows)
-        case .thematicBreak:
-            try c.encode("thematicBreak", forKey: .type)
-        }
-    }
 }
 
-public enum GfmInline: Codable, Equatable, Sendable {
+public enum GfmInline: Decodable, Equatable, Sendable {
     case text(String)
     case code(String)
     case strong([GfmInline])
@@ -996,41 +891,6 @@ public enum GfmInline: Codable, Equatable, Sendable {
             self = .softBreak
         default:
             self = .hardBreak
-        }
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        switch self {
-        case let .text(text):
-            try c.encode("text", forKey: .type)
-            try c.encode(text, forKey: .text)
-        case let .code(code):
-            try c.encode("code", forKey: .type)
-            try c.encode(code, forKey: .code)
-        case let .strong(children):
-            try c.encode("strong", forKey: .type)
-            try c.encode(children, forKey: .children)
-        case let .emphasis(children):
-            try c.encode("emphasis", forKey: .type)
-            try c.encode(children, forKey: .children)
-        case let .strikethrough(children):
-            try c.encode("strikethrough", forKey: .type)
-            try c.encode(children, forKey: .children)
-        case let .link(url, title, children):
-            try c.encode("link", forKey: .type)
-            try c.encode(url, forKey: .url)
-            try c.encodeIfPresent(title, forKey: .title)
-            try c.encode(children, forKey: .children)
-        case let .image(url, alt, title):
-            try c.encode("image", forKey: .type)
-            try c.encode(url, forKey: .url)
-            try c.encode(alt, forKey: .alt)
-            try c.encodeIfPresent(title, forKey: .title)
-        case .softBreak:
-            try c.encode("softBreak", forKey: .type)
-        case .hardBreak:
-            try c.encode("hardBreak", forKey: .type)
         }
     }
 }

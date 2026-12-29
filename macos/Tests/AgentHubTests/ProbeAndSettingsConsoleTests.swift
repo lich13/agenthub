@@ -318,7 +318,7 @@ final class ProbeAndSettingsConsoleTests: XCTestCase {
         // Switching machineScope resets to defaultExpandedSections & clears seen issue signatures
         rules.setExpanded(.bark, false)
         rules.setExpanded(.live, true)
-        rules.resetIfMachineChanged("remote:prod")
+        XCTAssertFalse(rules.observeIssue(machineScope: "remote:prod", section: .ci, issueSignature: nil))
         XCTAssertEqual(rules.openSections, [.ci, .bark, .hosts])
         XCTAssertFalse(rules.isExpanded(.live))
         rules.setExpanded(.ci, false)
