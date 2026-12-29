@@ -7,6 +7,8 @@ use crate::{claude, codex, grok, platform::PlatformPaths, services::sessions::Se
 const MAX_QUERY_BYTES: usize = 512;
 const MAX_RESULTS: usize = 200;
 const MAX_SESSIONS: usize = 200;
+/// One more than is searched, so that a longer list is noticed.
+const LISTED_SESSIONS: usize = MAX_SESSIONS + 1;
 const MAX_CLAUDE_PAGES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +165,7 @@ impl SearchUseCases {
                 .into_iter()
                 .collect()
         } else {
-            codex::list_threads_without_storage(&self.codex, false, None, MAX_SESSIONS)?
+            codex::list_threads_without_storage(&self.codex, false, None, LISTED_SESSIONS)?
         };
         Self::search_summaries(
             needle,
@@ -217,7 +219,7 @@ impl SearchUseCases {
                 request.session_key.as_deref().unwrap(),
             )?]
         } else {
-            grok::list_grok_sessions_without_storage(&self.grok, MAX_SESSIONS, None)?
+            grok::list_grok_sessions_without_storage(&self.grok, LISTED_SESSIONS, None)?
         };
         Self::search_summaries(
             needle,
@@ -278,7 +280,7 @@ impl SearchUseCases {
                 request.session_key.as_deref().unwrap(),
             )?]
         } else {
-            claude::list_claude_sessions_without_storage(&self.claude, MAX_SESSIONS, None)?
+            claude::list_claude_sessions_without_storage(&self.claude, LISTED_SESSIONS, None)?
         };
         Self::search_summaries(
             needle,
@@ -342,7 +344,7 @@ impl SearchUseCases {
             crate::antigravity::sessions::list_sessions_without_storage(
                 &self.antigravity,
                 &crate::provider_sessions::ProviderListRequest {
-                    limit: Some(MAX_SESSIONS),
+                    limit: Some(LISTED_SESSIONS),
                     ..Default::default()
                 },
             )?
@@ -374,7 +376,7 @@ impl SearchUseCases {
             crate::dsh::sessions::list_sessions_without_storage(
                 &self.dsh,
                 &crate::provider_sessions::ProviderListRequest {
-                    limit: Some(MAX_SESSIONS),
+                    limit: Some(LISTED_SESSIONS),
                     ..Default::default()
                 },
             )?
@@ -406,7 +408,7 @@ impl SearchUseCases {
             crate::pi::sessions::list_sessions_without_storage(
                 &self.pi,
                 &crate::provider_sessions::ProviderListRequest {
-                    limit: Some(MAX_SESSIONS),
+                    limit: Some(LISTED_SESSIONS),
                     ..Default::default()
                 },
             )?
@@ -437,7 +439,7 @@ impl SearchUseCases {
             (request.scope == SearchScope::Thread).then(|| request.session_key.as_deref().unwrap());
         for _ in 0..crate::grokbot::GROKBOT_VERIFY_ATTEMPTS {
             let (summaries, mut search_roster) =
-                crate::grokbot::prepare_search(paths, thread_key, MAX_SESSIONS)?;
+                crate::grokbot::prepare_search(paths, thread_key, LISTED_SESSIONS)?;
             let mut attempt_matches = Vec::new();
             let mut attempt_warnings = Vec::new();
             match self.search_provider_events(
@@ -526,7 +528,10 @@ impl SearchUseCases {
         output: &mut Vec<SessionSearchResult>,
         warnings: &mut Vec<String>,
     ) -> Result<()> {
-        for summary in summaries {
+        if summaries.len() > MAX_SESSIONS {
+            push_warning(warnings, "会话较多，仅搜索最近 200 个会话");
+        }
+        for summary in summaries.into_iter().take(MAX_SESSIONS) {
             if output.len() >= MAX_RESULTS {
                 break;
             }
@@ -557,7 +562,7 @@ impl SearchUseCases {
                 Err(err) if err.is::<crate::grokbot::GrokBotAccountChanged>() => {
                     return Err(err);
                 }
-                Err(_) => push_warning(warnings),
+                Err(_) => push_warning(warnings, "部分记录无法读取，已跳过"),
             }
         }
         Ok(())
@@ -772,13 +777,9 @@ fn grok_event_corpus(event: &grok::GrokHistoryEvent) -> String {
     strip_memory_metadata(&buf)
 }
 
-fn push_warning(warnings: &mut Vec<String>) {
-    if warnings.len() < 8
-        && !warnings
-            .iter()
-            .any(|warning| warning == "部分记录无法读取，已跳过")
-    {
-        warnings.push("部分记录无法读取，已跳过".to_string());
+fn push_warning(warnings: &mut Vec<String>, text: &str) {
+    if !warnings.iter().any(|warning| warning == text) {
+        warnings.push(text.to_owned());
     }
 }
 
@@ -1345,6 +1346,116 @@ mod tests {
             .unwrap();
         assert_eq!(result.results.len(), 1);
         assert_eq!(result.results[0].native_id, old_id);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn provider_search_says_when_older_sessions_are_not_searched() {
+        let root =
+            std::env::temp_dir().join(format!("agenthub-search-cap-{}", uuid::Uuid::new_v4()));
+        let service = isolated_service(&root);
+        let write = |path: std::path::PathBuf, rows: &[Value]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            std::fs::write(path, rows).unwrap();
+        };
+        std::fs::create_dir_all(&service.codex.home).unwrap();
+        let codex = rusqlite::Connection::open(service.codex.state_db()).unwrap();
+        codex.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,rollout_path TEXT,source TEXT,archived INTEGER,created_at INTEGER,updated_at INTEGER,cwd TEXT);").unwrap();
+        let add = |provider: SessionProvider, i: usize| {
+            let id = format!("00000000-0000-4000-8000-{i:012}");
+            let time = "2026-01-01T00:00:00Z";
+            match provider {
+                SessionProvider::Codex => {
+                    let path = service.codex.sessions_dir().join(format!("{id}.jsonl"));
+                    codex
+                        .execute(
+                            "INSERT INTO threads VALUES(?1,'Fixture',?2,'cli',0,1,1,'/workspace')",
+                            [&id, path.to_str().unwrap()],
+                        )
+                        .unwrap();
+                    write(
+                        path,
+                        &[json!({"type":"session_meta","payload":{"id":id,"source":"cli"}})],
+                    );
+                }
+                SessionProvider::Grok => write(
+                    service
+                        .grok
+                        .sessions()
+                        .join("fixture")
+                        .join(&id)
+                        .join("summary.json"),
+                    &[
+                        json!({"info":{"id":id,"cwd":"/workspace"},"generated_title":"Fixture","num_messages":1}),
+                    ],
+                ),
+                SessionProvider::Claude => write(
+                    service
+                        .claude
+                        .projects
+                        .join("fixture")
+                        .join(format!("{id}.jsonl")),
+                    &[
+                        json!({"type":"user","uuid":id,"sessionId":id,"cwd":"/workspace","version":"2.1.0","timestamp":time,"message":{"role":"user","content":"fixture"}}),
+                    ],
+                ),
+                SessionProvider::Dsh => write(
+                    service
+                        .dsh
+                        .home
+                        .join("sessions/fixture")
+                        .join(&id)
+                        .join("session.v4.jsonl"),
+                    &[
+                        json!({"type":"session","version":4,"id":id,"createdAt":1,"cwd":"/workspace"}),
+                    ],
+                ),
+                _ => write(
+                    service
+                        .pi
+                        .sessions
+                        .join("fixture")
+                        .join(format!("{id}.jsonl")),
+                    &[
+                        json!({"type":"session","version":3,"id":id,"timestamp":time,"cwd":"/workspace"}),
+                    ],
+                ),
+            }
+        };
+        for provider in [
+            SessionProvider::Codex,
+            SessionProvider::Grok,
+            SessionProvider::Claude,
+            SessionProvider::Dsh,
+            SessionProvider::Pi,
+        ] {
+            let search = |query: &str| {
+                service
+                    .search(SessionSearchRequest {
+                        provider,
+                        scope: SearchScope::Provider,
+                        session_key: None,
+                        query: query.into(),
+                        cursor: None,
+                        limit: Some(200),
+                    })
+                    .unwrap()
+            };
+            (0..200).for_each(|i| add(provider, i));
+            let complete = search("/workspace");
+            assert_eq!(complete.results.len(), 200, "{provider:?}");
+            assert!(complete.warnings.is_empty(), "{provider:?}");
+            add(provider, 200);
+            let partial = search("absent");
+            assert!(partial.results.is_empty());
+            assert_eq!(
+                partial.warnings,
+                ["会话较多，仅搜索最近 200 个会话"],
+                "{provider:?}"
+            );
+        }
+        drop(codex);
         std::fs::remove_dir_all(root).unwrap();
     }
 
