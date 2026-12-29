@@ -100,26 +100,13 @@ fn list_threads_inner(
 ) -> Result<Vec<ThreadSummary>> {
     let rows = read_thread_rows_filtered(paths, archived)?;
     let session_index = read_session_index(paths).unwrap_or_default();
-    let canonical_home = (!is_macos_network_volume_path(&paths.home))
-        .then(|| fs::canonicalize(&paths.home).ok())
-        .flatten();
-    let storage_canonical_home = canonical_home.as_deref().filter(|_| {
-        fs::symlink_metadata(&paths.home)
-            .map(|m| !m.file_type().is_symlink())
-            .unwrap_or(false)
-    });
+    let canonical_home = canonical_codex_home(paths);
     let mut enriched = Vec::with_capacity(rows.len());
     for mut row in rows {
         let index_entry = session_index.get(&row.summary.id);
-        if let Some(storage_valid) = enrich_local_thread_row_with_home(
-            paths,
-            canonical_home.as_deref(),
-            storage_canonical_home,
-            &mut row,
-            index_entry,
-            true,
-            false,
-        ) {
+        if let Some(storage_valid) =
+            enrich_local_thread_row(paths, canonical_home.as_deref(), &mut row, index_entry)
+        {
             enriched.push((row.summary, storage_valid));
         }
     }
@@ -141,32 +128,10 @@ fn list_threads_inner(
     }
     enriched.sort_by_cached_key(|(row, _)| row.message_time_sort_key());
     enriched.truncate(limit.max(1));
-    let mut workspace_root_memo: std::collections::HashMap<String, Option<String>> =
-        std::collections::HashMap::new();
-    for (row, _) in &mut enriched {
-        row.workspace_root = row.cwd.as_deref().and_then(|cwd| {
-            if let Some(cached) = workspace_root_memo.get(cwd) {
-                return cached.clone();
-            }
-            let resolved = crate::workspace_root::resolve_workspace_root(cwd);
-            workspace_root_memo.insert(cwd.to_owned(), resolved.clone());
-            resolved
-        });
-    }
-    if include_storage {
-        use crate::session_storage::{self, SessionStorageSize, StorageScope};
-        for (row, storage_valid) in &mut enriched {
-            if let Some(path) = row.rollout_path.as_deref() {
-                row.storage_size = Some(if *storage_valid {
-                    session_storage::file_size_with_canonical_root(
-                        &paths.home,
-                        storage_canonical_home,
-                        path,
-                    )
-                } else {
-                    SessionStorageSize::unavailable(StorageScope::File)
-                });
-            }
+    for (row, storage_valid) in &mut enriched {
+        row.workspace_root = workspace_root(row);
+        if include_storage {
+            row.storage_size = storage_size(paths, canonical_home.as_deref(), row, *storage_valid);
         }
     }
     Ok(enriched.into_iter().map(|(row, _)| row).collect())
@@ -177,8 +142,49 @@ pub fn local_thread_summary(paths: &CodexPaths, id: &str) -> Result<Option<Threa
         return Ok(None);
     };
     let index = read_session_index(paths).unwrap_or_default();
-    let visible = enrich_local_thread_row(paths, &mut row, index.get(id));
-    Ok(visible.then_some(row.summary))
+    let home = canonical_codex_home(paths);
+    let Some(storage_valid) =
+        enrich_local_thread_row(paths, home.as_deref(), &mut row, index.get(id))
+    else {
+        return Ok(None);
+    };
+    let mut summary = row.summary;
+    summary.workspace_root = workspace_root(&summary);
+    summary.storage_size = storage_size(paths, home.as_deref(), &summary, storage_valid);
+    Ok(Some(summary))
+}
+
+fn canonical_codex_home(paths: &CodexPaths) -> Option<PathBuf> {
+    (!is_macos_network_volume_path(&paths.home))
+        .then(|| fs::canonicalize(&paths.home).ok())
+        .flatten()
+}
+
+fn workspace_root(row: &ThreadSummary) -> Option<String> {
+    row.cwd
+        .as_deref()
+        .and_then(crate::workspace_root::resolve_workspace_root)
+}
+
+fn storage_size(
+    paths: &CodexPaths,
+    canonical_home: Option<&Path>,
+    row: &ThreadSummary,
+    storage_valid: bool,
+) -> Option<crate::session_storage::SessionStorageSize> {
+    use crate::session_storage::{self, SessionStorageSize, StorageScope};
+    let path = row.rollout_path.as_deref()?;
+    if !storage_valid {
+        return Some(SessionStorageSize::unavailable(StorageScope::File));
+    }
+    let real_home = canonical_home.filter(|_| {
+        fs::symlink_metadata(&paths.home).is_ok_and(|home| !home.file_type().is_symlink())
+    });
+    Some(session_storage::file_size_with_canonical_root(
+        &paths.home,
+        real_home,
+        path,
+    ))
 }
 
 fn resolve_missing_notification_rollout_path(
@@ -193,11 +199,7 @@ fn resolve_missing_notification_rollout_path(
         return;
     }
     let home = canonical_home
-        .get_or_insert_with(|| {
-            (!is_macos_network_volume_path(&paths.home))
-                .then(|| fs::canonicalize(&paths.home).ok())
-                .flatten()
-        })
+        .get_or_insert_with(|| canonical_codex_home(paths))
         .as_deref();
     if let Some(resolved) = resolve_existing_rollout_path_with_home(paths, home, raw_path, false) {
         summary.rollout_path = Some(resolved);
@@ -228,47 +230,12 @@ pub fn notification_thread_header(paths: &CodexPaths, id: &str) -> Result<Option
         }))
 }
 
+/// None hides the row; otherwise whether its rollout is verified as this thread's own.
 fn enrich_local_thread_row(
     paths: &CodexPaths,
-    row: &mut thread_rows::LocalThreadRow,
-    index_entry: Option<&SessionIndexEntry>,
-) -> bool {
-    let canonical_home = (!is_macos_network_volume_path(&paths.home))
-        .then(|| fs::canonicalize(&paths.home).ok())
-        .flatten();
-    let storage_canonical_home = canonical_home.as_deref().filter(|_| {
-        fs::symlink_metadata(&paths.home)
-            .map(|m| !m.file_type().is_symlink())
-            .unwrap_or(false)
-    });
-    let visible = enrich_local_thread_row_with_home(
-        paths,
-        canonical_home.as_deref(),
-        storage_canonical_home,
-        row,
-        index_entry,
-        true,
-        true,
-    )
-    .is_some();
-    if visible {
-        row.summary.workspace_root = row
-            .summary
-            .cwd
-            .as_deref()
-            .and_then(crate::workspace_root::resolve_workspace_root);
-    }
-    visible
-}
-
-fn enrich_local_thread_row_with_home(
-    paths: &CodexPaths,
     canonical_home: Option<&Path>,
-    storage_canonical_home: Option<&Path>,
     row: &mut thread_rows::LocalThreadRow,
     index_entry: Option<&SessionIndexEntry>,
-    cwd_already_resolved: bool,
-    compute_storage_immediately: bool,
 ) -> Option<bool> {
     // Native updated_at also changes on metadata writes; only messages order the list.
     row.summary.updated_at = None;
@@ -304,14 +271,8 @@ fn enrich_local_thread_row_with_home(
             })
             .unwrap_or_else(|| "未命名线程".to_string());
     }
-    let (is_subagent, storage_valid) = enrich_thread_from_rollout_inner(
-        &mut row.summary,
-        Some(paths),
-        storage_canonical_home,
-        cwd_already_resolved,
-        compute_storage_immediately,
-    )
-    .unwrap_or((false, false));
+    let (is_subagent, storage_valid) =
+        enrich_thread_from_rollout_inner(&mut row.summary, Some(paths)).unwrap_or((false, false));
     (!is_subagent).then_some(storage_valid)
 }
 
@@ -429,31 +390,18 @@ fn turn_background(
 }
 
 pub fn enrich_thread_from_rollout(row: &mut ThreadSummary) -> Result<bool> {
-    enrich_thread_from_rollout_inner(row, None, None, false, false).map(|(sub, _)| sub)
+    enrich_thread_from_rollout_inner(row, None).map(|(sub, _)| sub)
 }
 
 fn enrich_thread_from_rollout_inner(
     row: &mut ThreadSummary,
     paths: Option<&CodexPaths>,
-    canonical_root: Option<&Path>,
-    cwd_already_resolved: bool,
-    compute_storage_immediately: bool,
 ) -> Result<(bool, bool)> {
     let Some(path) = &row.rollout_path else {
         return Ok((false, false));
     };
     let scan = scan_rollout(path)?;
     let storage_valid = !scan.identity_conflict && scan.session_id.as_deref() == Some(&row.id);
-    if compute_storage_immediately {
-        if let Some(paths) = paths {
-            use crate::session_storage::{self, SessionStorageSize, StorageScope};
-            row.storage_size = Some(if storage_valid {
-                session_storage::file_size_with_canonical_root(&paths.home, canonical_root, path)
-            } else {
-                SessionStorageSize::unavailable(StorageScope::File)
-            });
-        }
-    }
     row.message_count = scan.message_count;
     row.latest_message = scan.latest_message;
     if row.activity_updated_at.is_none() {
@@ -480,21 +428,11 @@ fn enrich_thread_from_rollout_inner(
             row.status = ThreadStatus::Recent;
         }
     }
-    let mut cwd_changed = false;
-    if let Some(scan_cwd) = scan.cwd {
-        if row.cwd.as_deref() != Some(scan_cwd.as_str()) {
-            row.cwd = Some(scan_cwd);
-            cwd_changed = true;
-        }
+    if scan.cwd.is_some() {
+        row.cwd = scan.cwd;
     }
     if scan.model.is_some() {
         row.model = scan.model;
-    }
-    if cwd_changed || (!cwd_already_resolved && row.workspace_root.is_none()) {
-        row.workspace_root = row
-            .cwd
-            .as_deref()
-            .and_then(crate::workspace_root::resolve_workspace_root);
     }
     if !is_usable_thread_title(&row.title) {
         row.title = scan
