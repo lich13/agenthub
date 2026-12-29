@@ -209,27 +209,7 @@ pub(crate) async fn run_with_fresh_loader(
     db: &PanelDb,
     schedule: &mut ScanSchedule,
 ) -> Result<()> {
-    static LAST_IDLE_EVICT: std::sync::Mutex<Option<std::time::Instant>> =
-        std::sync::Mutex::new(None);
     let config = &tick_config()?;
-    let should_evict = LAST_IDLE_EVICT
-        .lock()
-        .ok()
-        .is_some_and(|mut guard| match *guard {
-            Some(last) if last.elapsed() < Duration::from_secs(60) => false,
-            _ => {
-                *guard = Some(std::time::Instant::now());
-                true
-            }
-        });
-    if should_evict {
-        let idle_ttl = agenthub_core::resource_limits::DETAIL_CACHE_IDLE_TTL;
-        super::antigravity::evict_idle_cache(idle_ttl).await;
-        let _ = agenthub_core::read_tasks::spawn_blocking(move || {
-            agenthub_core::evict_idle_detail_caches(idle_ttl);
-        })
-        .await;
-    }
     let retired = db.recover_interrupted_native_deliveries(None)?;
     if retired > 0 {
         tracing::warn!(retired, "retired unreadable interrupted native deliveries");
