@@ -387,6 +387,7 @@ impl Server {
         let mut m = Monitor::new().unwrap();
         m.api = self.url.clone();
         m.token = zeroize::Zeroizing::new("fixture-only".into());
+        m.hosts_file = None;
         m
     }
 }
@@ -1168,6 +1169,88 @@ async fn due_repositories_use_five_or_sixty_seconds_and_reuse_credentials_and_30
         snapshot.scanned_repository_ids,
         BTreeSet::from([10, 11, 12])
     );
+}
+
+#[tokio::test]
+async fn gh_credentials_are_reread_only_when_they_may_have_changed() {
+    let fixture = Database::new();
+    let server = Server::new().await;
+    let mut config = Config::current_defaults().unwrap();
+    config.probe.notifications.notify_github_ci = true;
+    server.set("/user", json!(account()));
+    server.set("/user/repos?affiliation=owner&per_page=100", json!([]));
+    let hosts = fixture.root.join("hosts.yml");
+    std::fs::write(&hosts, "github.com:\n    user: fixture\n").unwrap();
+    let mut monitor = server.monitor();
+    monitor.hosts_file = Some(hosts.clone());
+    monitor.token.clear();
+    let gh_reads = std::sync::atomic::AtomicUsize::new(0);
+    // Runs the due account check and reports whether it asked gh, and how
+    // often it asked GitHub who the account is.
+    async fn check(
+        monitor: &mut Monitor,
+        fixture: &Database,
+        server: &Server,
+        config: &Config,
+        gh_reads: &std::sync::atomic::AtomicUsize,
+        token: &str,
+    ) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        monitor.credentials_due_ms = 0;
+        monitor.next_poll_ms = 0;
+        gh_reads.store(0, Relaxed);
+        server.requests.lock().unwrap().clear();
+        monitor
+            .tick_with_token(&fixture.db, &|| Ok(config.clone()), async {
+                gh_reads.fetch_add(1, Relaxed);
+                Ok(token.into())
+            })
+            .await
+            .unwrap();
+        let requests = server.requests.lock().unwrap();
+        let accounts = requests.iter().filter(|r| r.starts_with("GET /user "));
+        (gh_reads.load(Relaxed), accounts.count())
+    }
+    macro_rules! check {
+        ($token:expr) => {
+            check(&mut monitor, &fixture, &server, &config, &gh_reads, $token).await
+        };
+    }
+    assert_eq!(check!("first"), (1, 1));
+    // The account is still verified, with the credential already in memory.
+    assert_eq!(check!("unused"), (0, 1));
+    assert_eq!(*monitor.token, "first");
+
+    // `gh auth switch` only changes the active user when a keyring holds the
+    // tokens.
+    std::fs::write(&hosts, "github.com:\n    user: changed\n").unwrap();
+    server.set("/user", json!({"id":2,"login":"changed"}));
+    assert_eq!(check!("second"), (1, 1));
+    assert_eq!(*monitor.token, "second");
+    let stored = load(&fixture.db).unwrap();
+    assert_eq!(stored.snapshot.account.unwrap().id, 2);
+
+    // A manual refresh and the periodic full read always ask gh.
+    fixture
+        .db
+        .set_setting(REFRESH, &(now() + 1).to_string())
+        .unwrap();
+    assert_eq!(check!("second"), (1, 1));
+    assert_eq!(check!("second"), (0, 1));
+    monitor.token_due_ms = now() - 1;
+    assert_eq!(check!("second"), (1, 1));
+
+    // A rejected credential is replaced within the same check.
+    server.reply("/user", 401, json!({}), "");
+    assert_eq!(check!("third"), (1, 2));
+    assert_eq!(*monitor.token, "third");
+    server.set("/user", json!({"id":2,"login":"changed"}));
+    assert_eq!(check!("fourth"), (1, 1));
+
+    // Without a readable account file there is nothing to compare.
+    std::fs::remove_file(&hosts).unwrap();
+    assert_eq!(check!("fourth"), (1, 1));
+    assert_eq!(check!("fourth"), (1, 1));
 }
 
 #[tokio::test]

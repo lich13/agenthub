@@ -1,11 +1,12 @@
 //! GitHub Actions summaries. gh credentials stay in the source process.
-use crate::{config::Config, db::PanelDb};
+use crate::{config::Config, db::PanelDb, file_stamp::FileStamp};
 use anyhow::{Context, Result};
 use reqwest::{header, Client, StatusCode};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::PathBuf,
     time::Duration,
 };
 use tokio::process::Command;
@@ -23,6 +24,7 @@ const STATE: &str = "github_ci_state";
 const REFRESH: &str = "github_ci_refresh";
 pub const POLL_SECONDS: i64 = 60;
 pub const ACTIVE_POLL_SECONDS: i64 = 5;
+const TOKEN_READ_MS: i64 = 600_000;
 fn now() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
@@ -485,10 +487,16 @@ struct Cached {
     value: CachedValue,
     next: Option<String>,
 }
+/// The state of gh's account file, without its contents.
+type CredentialSource = (FileStamp, String);
 pub struct Monitor {
     client: Client,
     cache: HashMap<String, Cached>,
     token: zeroize::Zeroizing<String>,
+    hosts_file: Option<PathBuf>,
+    /// What `hosts_file` was when gh returned `token`.
+    token_source: Option<CredentialSource>,
+    token_due_ms: i64,
     retry_at: i64,
     api: String,
     credentials_due_ms: i64,
@@ -508,6 +516,9 @@ impl Monitor {
                 .build()?,
             cache: HashMap::new(),
             token: zeroize::Zeroizing::new(String::new()),
+            hosts_file: gh_hosts_file(),
+            token_source: None,
+            token_due_ms: 0,
             retry_at: 0,
             api: "https://api.github.com".into(),
             credentials_due_ms: 0,
@@ -596,6 +607,7 @@ impl Monitor {
             }
             if !self.token.is_empty() {
                 self.token = zeroize::Zeroizing::new(String::new());
+                self.token_source = None;
             }
             self.credentials_due_ms = 0;
             if !state.snapshot.enabled
@@ -623,18 +635,10 @@ impl Monitor {
                 || time >= self.credentials_due_ms
                 || state.snapshot.account.is_none();
             let result = async {
-                if check_account {
+                let account = if check_account {
                     // Only a verified account can extend the credential lease.
                     self.credentials_due_ms = 0;
-                    let token = zeroize::Zeroizing::new(token.await?);
-                    if *token != *self.token {
-                        self.cache.clear();
-                        self.repository_due_ms.clear();
-                        self.token = token;
-                    }
-                }
-                let account = if check_account {
-                    let account = self.account().await?;
+                    let account = self.verified_account(token, refresh, time).await?;
                     self.credentials_due_ms = time + POLL_SECONDS * 1000;
                     account
                 } else {
@@ -760,6 +764,12 @@ impl Monitor {
             return Ok((c.value.clone(), c.next.clone()));
         }
         let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            self.token_due_ms = 0;
+            self.credentials_due_ms = self
+                .credentials_due_ms
+                .min(now() + ACTIVE_POLL_SECONDS * 1000);
+        }
         if status == StatusCode::TOO_MANY_REQUESTS
             || (status == StatusCode::FORBIDDEN
                 && (response.headers().contains_key(header::RETRY_AFTER)
@@ -841,6 +851,44 @@ impl Monitor {
         let account = self.account().await?;
         self.scan_due(state, config, account, active, time, true)
             .await
+    }
+    /// Asking gh starts a process, so its last answer is used again while
+    /// neither its account file nor GitHub suggests that it changed.
+    async fn verified_account(
+        &mut self,
+        token: impl std::future::Future<Output = Result<String>>,
+        refresh: bool,
+        time: i64,
+    ) -> Result<Account> {
+        // Taken before gh runs, so a switch meanwhile shows up next time.
+        let source = self.credential_source();
+        if !refresh
+            && !self.token.is_empty()
+            && time < self.token_due_ms
+            && source.is_some()
+            && source == self.token_source
+        {
+            let account = self.account().await;
+            if account.is_ok() || self.token_due_ms != 0 {
+                return account;
+            }
+        }
+        self.token_due_ms = 0;
+        let token = zeroize::Zeroizing::new(token.await?);
+        if *token != *self.token {
+            self.cache.clear();
+            self.repository_due_ms.clear();
+            self.token = token;
+        }
+        self.token_source = source;
+        self.token_due_ms = time + TOKEN_READ_MS;
+        self.account().await
+    }
+    fn credential_source(&self) -> Option<CredentialSource> {
+        let path = self.hosts_file.as_deref()?;
+        let stamp = FileStamp::of_followed(path)?;
+        let content = zeroize::Zeroizing::new(std::fs::read(path).ok()?);
+        Some((stamp, crate::sha256_hex(content.as_slice())))
     }
     async fn account(&mut self) -> Result<Account> {
         let (CachedValue::Account(account), _) = self
@@ -1219,6 +1267,19 @@ fn retain_summaries(runs: &mut [Run]) {
             std::cmp::Reverse(r.id),
         )
     });
+}
+/// Where gh records the active account of each host. Without a system keyring
+/// it holds the tokens as well.
+fn gh_hosts_file() -> Option<PathBuf> {
+    let dir = |key| {
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    dir("GH_CONFIG_DIR")
+        .or_else(|| dir("XDG_CONFIG_HOME").map(|config| config.join("gh")))
+        .or_else(|| dirs::home_dir().map(|home| home.join(".config/gh")))
+        .map(|config| config.join("hosts.yml"))
 }
 async fn gh_token() -> Result<String> {
     let program = std::env::var_os("PATH")
