@@ -798,6 +798,8 @@ pub(crate) struct ConvDbMetadata {
     pub(crate) parent_ids: Vec<String>,
     pub(crate) root_id: Option<String>,
     pub(crate) is_subagent: bool,
+    /// The database names this conversation as its own root.
+    pub(crate) self_rooted: bool,
     pub(crate) cwd: Option<String>,
     pub(crate) step_count: usize,
 }
@@ -840,6 +842,52 @@ pub(crate) fn inspect_conv_db_metadata_checked(
         CONV_DB_META_CACHE.insert(db_path, stamp, computed.clone(), weight);
     }
     Ok(computed)
+}
+
+/// Whether `child`'s own records rule `parent` out: they name other parents, or
+/// they name the child a conversation of its own.
+pub(crate) fn recorded_parent_conflicts(
+    store: &AntigravityPaths,
+    aux: &StoreAuxiliaryIndex,
+    child: &str,
+    parent: &str,
+) -> bool {
+    let meta = inspect_conv_db_metadata(store, child);
+    let row = aux.summary_rows.iter().find(|row| row.id == child);
+    let raw = row
+        .and_then(|row| row.parsed_raw.as_ref())
+        .map(|raw| &raw.trajectory_meta);
+    let mut parents: BTreeSet<&str> = aux
+        .db_parent_edges
+        .iter()
+        .filter(|(cid, _)| cid == child)
+        .map(|(_, pid)| pid.as_str())
+        .collect();
+    parents.extend(
+        aux.sidecar_children
+            .iter()
+            .filter(|(_, kids)| kids.iter().any(|kid| kid == child))
+            .map(|(pid, _)| pid.as_str()),
+    );
+    parents.extend(
+        meta.iter()
+            .flat_map(|meta| meta.parent_ids.iter().map(String::as_str)),
+    );
+    parents.extend(row.map(|row| row.parent_conversation_id.as_str()));
+    parents.extend(raw.and_then(|raw| raw.parent_conversation_id.as_deref()));
+    parents.extend(
+        aux.conv_meta
+            .get(child)
+            .and_then(|entry| entry.parent_id.as_deref()),
+    );
+    parents.retain(|pid| !pid.is_empty() && *pid != child);
+    if !parents.is_empty() {
+        return !parents.contains(parent);
+    }
+    meta.is_some_and(|meta| meta.self_rooted)
+        || raw.is_some_and(|raw| {
+            !raw.is_subagent(child) && raw.root_conversation_id.as_deref() == Some(child)
+        })
 }
 
 fn inspect_conv_db_metadata_uncached(db_path: &Path, id: &str) -> Result<Option<ConvDbMetadata>> {
@@ -889,6 +937,8 @@ fn inspect_conv_db_metadata_uncached(db_path: &Path, id: &str) -> Result<Option<
         if let Some(raw) = blob {
             let parsed = parse_trajectory_metadata_blob(&raw);
             out.is_subagent |= parsed.is_subagent(id);
+            out.self_rooted =
+                !out.is_subagent && parsed.root_conversation_id.as_deref() == Some(id);
             if let Some(pid) = parsed
                 .parent_conversation_id
                 .as_deref()

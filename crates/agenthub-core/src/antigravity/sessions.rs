@@ -582,10 +582,23 @@ fn read_transcript_tail_rows(
     Some((chosen, arc_rows))
 }
 
+/// Conversations this one's transcript says it created. The transcript is the
+/// weakest evidence of a parent, so a child whose own records name another
+/// parent, or name it a conversation of its own, is left out.
 pub(crate) fn extract_transcript_spawned_subagents(
     paths: &AntigravityPaths,
     id: &str,
 ) -> Vec<String> {
+    let mut spawned = transcript_spawned_subagents(paths, id);
+    if !spawned.is_empty() {
+        let aux = load_store_auxiliary_index_for_store(paths);
+        spawned.retain(|child| !cli_meta::recorded_parent_conflicts(paths, &aux, child, id));
+    }
+    spawned
+}
+
+fn transcript_spawned_subagents(paths: &AntigravityPaths, id: &str) -> Vec<String> {
+    use std::{io::Seek, ops::ControlFlow};
     let logs = paths.brain_dir().join(id).join(".system_generated/logs");
     let full = logs.join("transcript_full.jsonl");
     let compact = logs.join("transcript.jsonl");
@@ -607,22 +620,29 @@ pub(crate) fn extract_transcript_spawned_subagents(
     };
     let mut reader = BufReader::new(file);
     let mut spawned = BTreeSet::new();
-    let read_ok = prompt::for_each_bounded_jsonl_line(&mut reader, |line| {
-        if let Ok(line_str) = std::str::from_utf8(line) {
-            if line_str.contains("conversationId") || line_str.contains("conversation_id") {
-                if let Ok(row) = serde_json::from_str::<Value>(line_str) {
-                    if row["type"].as_str() != Some("SYSTEM_MESSAGE") {
-                        super::collect_spawned_subagent_ids(&row, &mut spawned);
-                    }
-                }
-            }
+    let mut mentioned = false;
+    // Pairing needs every row, so transcripts without a subagent stop here.
+    let mut read = prompt::for_each_bounded_jsonl_line(&mut reader, |line| {
+        mentioned = std::str::from_utf8(line)
+            .is_ok_and(|line| line.contains("subagent") || line.contains("SUBAGENT"));
+        if mentioned {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-        std::ops::ControlFlow::Continue(())
-    })
-    .is_ok();
-    spawned.remove(id);
+    });
+    if mentioned {
+        let mut calls = super::SpawnedByCall::default();
+        read = reader.rewind().and_then(|()| {
+            prompt::for_each_bounded_jsonl_row(&mut reader, |row| {
+                spawned.extend(calls.from_row(&row));
+                ControlFlow::Continue(())
+            })
+        });
+        spawned.remove(id);
+    }
     let result: Vec<String> = spawned.into_iter().collect();
-    if read_ok && FileStamp::of_nofollow(&chosen).as_ref() == Some(&stamp) {
+    if read.is_ok() && FileStamp::of_nofollow(&chosen).as_ref() == Some(&stamp) {
         let weight = 64 + result.iter().map(|s| 24 + s.len() as u64).sum::<u64>();
         TRANSCRIPT_SPAWNED_CACHE.insert(chosen, stamp, result.clone(), weight);
     }
@@ -800,6 +820,7 @@ fn inspect_transcript_tail_status(
     let mut open_tool_calls = 0usize;
     let mut open_waiting_tool = false;
     let mut pending_subagents: BTreeSet<String> = BTreeSet::new();
+    let mut calls = super::SpawnedByCall::default();
     for row in turn_rows {
         let rtype = row["type"].as_str().unwrap_or("");
         let rsource = row["source"].as_str().unwrap_or("");
@@ -821,12 +842,7 @@ fn inspect_transcript_tail_status(
             }
             continue;
         }
-        let mut row_spawned = BTreeSet::new();
-        super::collect_spawned_subagent_ids(row, &mut row_spawned);
-        row_spawned.remove(id);
-        for cid in row_spawned {
-            pending_subagents.insert(cid);
-        }
+        pending_subagents.extend(calls.from_row(row).into_iter().filter(|cid| cid != id));
         if rtype == "PLANNER_RESPONSE" {
             if let Some(calls) = row["tool_calls"].as_array() {
                 for call in calls {
@@ -2408,6 +2424,9 @@ pub(crate) fn probe_live_stream_snapshots_batch(
     }
     out
 }
+
+#[cfg(test)]
+mod offline_tests;
 
 #[cfg(test)]
 mod tests {

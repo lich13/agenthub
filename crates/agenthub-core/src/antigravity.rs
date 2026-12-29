@@ -6,7 +6,7 @@ use crate::native_probe::{self, NativeProvider, NativeStreamSnapshot, NativeTurn
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use trajectory::evaluate_trajectory;
 
 pub fn identity(id: &str, summary: &Value) -> Result<String> {
@@ -236,6 +236,79 @@ pub(crate) fn collect_spawned_subagent_ids(value: &Value, out: &mut BTreeSet<Str
         }
         _ => {}
     }
+}
+
+/// Tells the conversations an `invoke_subagent` call created from the ones a
+/// tool merely printed. Native calls carry no ID, so results answer the latest
+/// planner step's calls in order unless a row names its call.
+#[derive(Default)]
+pub(crate) struct SpawnedByCall {
+    open: VecDeque<(Option<String>, bool)>,
+}
+
+impl SpawnedByCall {
+    pub(crate) fn from_row(&mut self, row: &Value) -> BTreeSet<String> {
+        let mut spawned = BTreeSet::new();
+        match row["type"].as_str().unwrap_or("") {
+            "PLANNER_RESPONSE" => {
+                self.open.clear();
+                for call in row["tool_calls"].as_array().into_iter().flatten() {
+                    let name = call["name"]
+                        .as_str()
+                        .or_else(|| call["tool_name"].as_str())
+                        .unwrap_or("");
+                    let spawns = name.rsplit(':').next() == Some("invoke_subagent");
+                    match call
+                        .get("output")
+                        .or_else(|| call.get("result"))
+                        .filter(|value| value.as_str().is_none_or(|s| !s.trim().is_empty()))
+                    {
+                        Some(inline) if spawns => {
+                            collect_spawned_subagent_ids(inline, &mut spawned)
+                        }
+                        Some(_) => {}
+                        None => self
+                            .open
+                            .push_back((call["id"].as_str().map(str::to_owned), spawns)),
+                    }
+                }
+            }
+            "USER_INPUT" | "SYSTEM_MESSAGE" | "FINISH" | "CHECKPOINT" | "EPHEMERAL_MESSAGE"
+            | "" => {}
+            "ERROR_MESSAGE" => self.open.clear(),
+            _ => {
+                let answered = match row["tool_call_id"].as_str() {
+                    Some(id) => self
+                        .open
+                        .iter()
+                        .position(|(call, _)| call.as_deref() == Some(id))
+                        .and_then(|at| self.open.remove(at)),
+                    None => self.open.pop_front(),
+                };
+                // Older transcripts hold results without their calls; only the
+                // tool's own wording identifies those.
+                if answered.map_or_else(|| reports_created_subagent(row), |(_, spawns)| spawns) {
+                    collect_spawned_subagent_ids(row, &mut spawned);
+                }
+            }
+        }
+        spawned
+    }
+}
+
+fn reports_created_subagent(row: &Value) -> bool {
+    row["type"] == "INVOKE_SUBAGENT"
+        || row["content"].as_str().is_some_and(|content| {
+            content
+                .lines()
+                .map(str::trim)
+                .find(|line| {
+                    !line.is_empty()
+                        && !line.starts_with("Created At:")
+                        && !line.starts_with("Completed At:")
+                })
+                .is_some_and(|line| line.starts_with("Created ") && line.contains("subagent"))
+        })
 }
 
 fn cascade_status_is_active(status: Option<&str>) -> bool {
