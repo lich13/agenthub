@@ -724,18 +724,19 @@ struct GrokEvents {
     dirty: std::collections::BTreeSet<String>,
 }
 
-fn extract_event_timestamp(value: &Value) -> Option<String> {
-    value.get("timestamp").and_then(|ts| {
-        if ts.is_null() {
-            None
-        } else {
-            Some(
-                ts.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| ts.to_string()),
-            )
-        }
-    })
+/// The App and list ordering read RFC 3339. Grok writes whole epoch seconds,
+/// with the exact time in `_meta.agentTimestampMs`.
+fn record_time(value: &Value) -> Option<String> {
+    let written = value.get("timestamp")?;
+    if let Some(text) = written.as_str() {
+        return Some(text.to_owned());
+    }
+    let at = value
+        .pointer("/params/_meta/agentTimestampMs")
+        .and_then(crate::native_probe::timestamp)
+        .or_else(|| crate::native_probe::timestamp(written))?;
+    let at = jiff::Timestamp::from_millisecond(at).ok()?;
+    Some(crate::timestamps::format_utc(at, true))
 }
 
 impl GrokReader {
@@ -802,10 +803,7 @@ impl GrokReader {
                         continue;
                     }
                     if self.last_message_at.is_none() {
-                        self.last_message_at = value
-                            .get("timestamp")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
+                        self.last_message_at = record_time(&value);
                     }
                     if self.summary_only {
                         return;
@@ -813,10 +811,7 @@ impl GrokReader {
                     prepended.push(Arc::new(GrokHistoryEvent {
                         id: id.clone(),
                         user_message: Some(message.clone()),
-                        timestamp: value
-                            .get("timestamp")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
+                        timestamp: record_time(&value),
                         kind: "user_message_chunk".into(),
                         text: Some(message.text),
                         method: None,
@@ -862,10 +857,7 @@ impl GrokReader {
                 .join("\n"),
             _ => String::new(),
         };
-        let ts_str = value
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let ts_str = record_time(&value);
         match kind {
             "user" => {
                 self.flush_pending_user();
@@ -910,7 +902,7 @@ impl GrokReader {
                 }
                 let tool_calls = value.get("tool_calls").and_then(Value::as_array);
                 let has_tool_calls = tool_calls.is_some_and(|calls| !calls.is_empty());
-                let ts_event = extract_event_timestamp(&value);
+                let ts_event = record_time(&value);
                 if !text.is_empty() {
                     let update_kind = if has_tool_calls {
                         "thinking"
@@ -1020,7 +1012,7 @@ impl GrokReader {
                     self.events.events.push(Arc::new(GrokHistoryEvent {
                         id: format!("grok:{start}"),
                         user_message: None,
-                        timestamp: extract_event_timestamp(&value),
+                        timestamp: record_time(&value),
                         kind: "tool_call_update".into(),
                         text: None,
                         method: None,
@@ -1117,10 +1109,7 @@ impl GrokReader {
                 .or_else(|| params.get("prompt_id"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let ts = value
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let ts = record_time(&value);
             let content = update.get("content").cloned().unwrap_or_else(
                 || serde_json::json!({"type":"text", "text":text.clone().unwrap_or_default()}),
             );
@@ -1209,10 +1198,7 @@ impl GrokReader {
         if matches!(kind, "agent_message_chunk" | "thinking")
             && text.as_ref().is_some_and(|text| !text.trim().is_empty())
         {
-            self.last_message_at = value
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            self.last_message_at = record_time(&value);
         }
         if self.summary_only {
             return;
@@ -1291,7 +1277,7 @@ impl GrokReader {
         events.push(Arc::new(GrokHistoryEvent {
             id: format!("grok:{line_start}"),
             user_message: None,
-            timestamp: extract_event_timestamp(&value),
+            timestamp: record_time(&value),
             kind,
             text,
             method: value

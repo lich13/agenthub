@@ -1410,3 +1410,57 @@ fn unsettled_ending_asks_for_a_follow_up_scan_but_a_running_turn_does_not() {
     assert_eq!(scan.streams[0].events.len(), 1);
     fs::remove_dir_all(paths.home).unwrap();
 }
+
+/// Grok writes `timestamp` as whole epoch seconds with the exact time in
+/// `_meta.agentTimestampMs`; only older records and hand-made fixtures carry
+/// a string.
+#[test]
+fn numeric_native_timestamps_order_sessions_and_date_their_events() {
+    let (paths, first_id, first) = fixture();
+    let second_id = uuid::Uuid::new_v4().to_string();
+    let second = first.parent().unwrap().join(&second_id);
+    fs::create_dir_all(&second).unwrap();
+    let row = |seconds: i64, millis: Option<i64>, update: Value| {
+        let mut row = serde_json::json!({"timestamp":seconds,"method":"session/update","params":{"update":update}});
+        if let Some(millis) = millis {
+            row["params"]["_meta"] = serde_json::json!({"agentTimestampMs": millis});
+        }
+        format!("{row}\n")
+    };
+    let user = serde_json::json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Fixture request"}});
+    let answer = serde_json::json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fixture answer"}});
+    fs::write(
+        first.join("updates.jsonl"),
+        row(1_790_000_000, Some(1_790_000_000_250), user.clone())
+            + &row(1_790_000_009, None, answer),
+    )
+    .unwrap();
+    fs::write(
+        second.join("updates.jsonl"),
+        row(1_790_000_005, Some(1_790_000_005_000), user),
+    )
+    .unwrap();
+
+    let listed = list_grok_sessions(&paths, 10, None).unwrap();
+    assert_eq!(
+        listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        [first_id.as_str(), second_id.as_str()]
+    );
+    assert_eq!(
+        listed[0].updated_at.as_deref(),
+        Some("2026-09-21T14:13:29Z")
+    );
+    let page = grok_session_page(&paths, &first_id, None, None, None, None).unwrap();
+    assert_eq!(page.summary.updated_at, listed[0].updated_at);
+    assert_eq!(
+        page.events
+            .iter()
+            .map(|event| event.timestamp.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            Some("2026-09-21T14:13:20.250Z"),
+            Some("2026-09-21T14:13:29Z")
+        ]
+    );
+    fs::remove_dir_all(paths.home).unwrap();
+}
