@@ -774,7 +774,7 @@ async fn probe_settings_rejects_invalid_server_url_before_storing_device_key() {
     let status = request_rpc_status(
         app,
         "probe.settings.save",
-        r#"{"settings":{"notifications":{"server_url":"http://example.com","device_key":"secret-device"}}}"#)
+        r#"{"settings":{"probe":{"notifications":{"server_url":"http://example.com","device_key":"secret-device"}}}}"#)
     .await;
 
     assert!(status.is_err());
@@ -857,8 +857,7 @@ async fn probe_settings_patch_rejects_missing_config_file() {
 }
 
 #[tokio::test]
-async fn github_ci_rpc_and_single_notification_switch_patches_work_for_nested_and_top_level_inputs()
-{
+async fn github_ci_rpc_and_single_notification_switch_patches_work() {
     let (state, _dir, config_path) = rpc_test_state_with_config_file();
     let _config_env = AsyncEnvGuard::set_config(&config_path).await;
     let cached = request_rpc_json(
@@ -876,30 +875,20 @@ async fn github_ci_rpc_and_single_notification_switch_patches_work_for_nested_an
     assert_eq!(initial["repositories"], json!([]));
     assert!(initial.get("token").is_none());
     for field in ["notify_github_ci", "notify_grokbot"] {
-        for nested in [true, false] {
-            for enabled in [true, false] {
-                let notifications = json!({(field):enabled});
-                let settings = if nested {
-                    json!({"probe":{"enabled":true,"notifications":notifications}})
-                } else {
-                    json!({"probe":{"enabled":true},"notifications":notifications})
-                };
-                let saved = request_rpc_json(
-                    state.clone(),
-                    "probe.settings.save",
-                    &json!({"settings":settings}).to_string(),
-                )
-                .await;
-                assert_eq!(
-                    saved["notifications"][field], enabled,
-                    "{field}, nested={nested}"
-                );
-                if field == "notify_github_ci" {
-                    let status =
-                        request_rpc_json(state.clone(), "github.ci.status", r#"{"refresh":true}"#)
-                            .await;
-                    assert_eq!(status["enabled"], enabled);
-                }
+        for enabled in [true, false] {
+            let settings = json!({"probe":{"enabled":true,"notifications":{(field):enabled}}});
+            let saved = request_rpc_json(
+                state.clone(),
+                "probe.settings.save",
+                &json!({"settings":settings}).to_string(),
+            )
+            .await;
+            assert_eq!(saved["notifications"][field], enabled, "{field}");
+            if field == "notify_github_ci" {
+                let status =
+                    request_rpc_json(state.clone(), "github.ci.status", r#"{"refresh":true}"#)
+                        .await;
+                assert_eq!(status["enabled"], enabled);
             }
         }
     }

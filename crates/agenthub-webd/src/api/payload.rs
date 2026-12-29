@@ -70,20 +70,21 @@ mod tests {
             "settings": {
                 "probe": {
                     "poll_seconds": 20,
-                    "recent_limit": 50
-                    },
+                    "recent_limit": 50,
                     "notifications": {
                         "server_url": "https://example.invalid",
                         "device_key": "bark",
                         "notify_reply_needed": true
                     }
                 }
+            }
             }),
             &["settings"],
         ));
 
-        assert_eq!(payload.probe.unwrap().poll_seconds, Some(20));
-        let notifications = payload.notifications.unwrap();
+        let probe = payload.probe.unwrap();
+        assert_eq!(probe.poll_seconds, Some(20));
+        let notifications = probe.notifications.unwrap();
         assert_eq!(
             notifications.config.server_url.as_deref(),
             Some("https://example.invalid")

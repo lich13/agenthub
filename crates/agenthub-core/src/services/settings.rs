@@ -75,56 +75,8 @@ pub struct CodexSettingsView {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProbeNotificationsSettingsView {
     pub device_key_configured: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub device_key: Option<String>,
-    pub server_url: String,
-    pub enabled: bool,
-    pub sound: Option<String>,
-    pub group: String,
-    pub url: Option<String>,
-    pub notify_completion: bool,
-    pub notify_reply_needed: bool,
-    pub notify_recoverable: bool,
-    pub notify_codex: bool,
-    pub notify_grok: bool,
-    pub notify_grokbot: bool,
-    #[serde(default)]
-    pub notify_github_ci: bool,
-    #[serde(default)]
-    pub github_ci_repositories: Vec<String>,
-    #[serde(default = "default_true")]
-    pub github_ci_filter_bots: bool,
-    pub notify_grok_completion: bool,
-    pub notify_grok_failure: bool,
-    pub notify_grok_reply_needed: bool,
-    pub notify_claude_reply_needed: bool,
-    pub notify_claude_failure: bool,
-    pub notify_claude_completion: bool,
-    pub notify_claude: bool,
-    pub notify_antigravity: bool,
-    pub notify_antigravity_completion: bool,
-    pub notify_antigravity_failure: bool,
-    pub notify_antigravity_reply_needed: bool,
-    pub notify_antigravity_authorization: bool,
-    pub notify_dsh: bool,
-    pub notify_dsh_completion: bool,
-    pub notify_dsh_failure: bool,
-    pub notify_dsh_reply_needed: bool,
-    pub notify_dsh_authorization: bool,
-    #[serde(default)]
-    pub notify_pi: bool,
-    #[serde(default)]
-    pub notify_pi_completion: bool,
-    #[serde(default)]
-    pub notify_pi_failure: bool,
-    #[serde(default)]
-    pub notify_pi_reply_needed: bool,
-    #[serde(default)]
-    pub notify_pi_authorization: bool,
-}
-
-fn default_true() -> bool {
-    true
+    #[serde(flatten)]
+    pub config: ProbeNotificationsConfig,
 }
 
 pub fn build_settings_view(config: &Config, bark_device_key: ProbeSecretState) -> SettingsView {
@@ -141,135 +93,17 @@ pub fn build_settings_view(config: &Config, bark_device_key: ProbeSecretState) -
             host_label: config.codex.host_label.clone(),
         },
         probe: config.probe.clone(),
-        notifications: probe_notifications_settings_view(
-            &config.probe.notifications,
-            bark_device_key,
-        ),
+        notifications: ProbeNotificationsSettingsView {
+            device_key_configured: bark_device_key.is_configured(),
+            config: config.probe.notifications.clone(),
+        },
     }
-}
-
-pub fn probe_notifications_settings_view(
-    notifications: &ProbeNotificationsConfig,
-    bark_device_key: ProbeSecretState,
-) -> ProbeNotificationsSettingsView {
-    ProbeNotificationsSettingsView {
-        device_key_configured: bark_device_key.is_configured(),
-        device_key: None,
-        server_url: notifications.server_url.clone(),
-        enabled: notifications.enabled,
-        sound: notifications.sound.clone(),
-        group: notifications.group.clone(),
-        url: notifications.url.clone(),
-        notify_completion: notifications.notify_completion,
-        notify_reply_needed: notifications.notify_reply_needed,
-        notify_recoverable: notifications.notify_recoverable,
-        notify_codex: notifications.notify_codex,
-        notify_grok: notifications.notify_grok,
-        notify_grokbot: notifications.notify_grokbot,
-        notify_github_ci: notifications.notify_github_ci,
-        github_ci_repositories: notifications.github_ci_repositories.clone(),
-        github_ci_filter_bots: notifications.github_ci_filter_bots,
-        notify_grok_completion: notifications.notify_grok_completion,
-        notify_grok_failure: notifications.notify_grok_failure,
-        notify_grok_reply_needed: notifications.notify_grok_reply_needed,
-        notify_claude_reply_needed: notifications.notify_claude_reply_needed,
-        notify_claude_failure: notifications.notify_claude_failure,
-        notify_claude_completion: notifications.notify_claude_completion,
-        notify_claude: notifications.notify_claude,
-        notify_antigravity: notifications.notify_antigravity,
-        notify_antigravity_completion: notifications.notify_antigravity_completion,
-        notify_antigravity_failure: notifications.notify_antigravity_failure,
-        notify_antigravity_reply_needed: notifications.notify_antigravity_reply_needed,
-        notify_antigravity_authorization: notifications.notify_antigravity_authorization,
-        notify_dsh: notifications.notify_dsh,
-        notify_dsh_completion: notifications.notify_dsh_completion,
-        notify_dsh_failure: notifications.notify_dsh_failure,
-        notify_dsh_reply_needed: notifications.notify_dsh_reply_needed,
-        notify_dsh_authorization: notifications.notify_dsh_authorization,
-        notify_pi: notifications.notify_pi,
-        notify_pi_completion: notifications.notify_pi_completion,
-        notify_pi_failure: notifications.notify_pi_failure,
-        notify_pi_reply_needed: notifications.notify_pi_reply_needed,
-        notify_pi_authorization: notifications.notify_pi_authorization,
-    }
-}
-
-pub fn normalize_bark_device_key(value: Option<String>) -> Option<String> {
-    value.and_then(|value| {
-        let trimmed = value.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    })
-}
-
-macro_rules! merge_some_fields {
-    ($target:expr, $source:expr, [$($field:ident),+ $(,)?]) => {
-        $(
-            if $source.$field.is_some() {
-                $target.$field = $source.$field;
-            }
-        )+
-    };
-}
-
-pub fn merge_probe_notification_patch(
-    target: &mut ProbeNotificationsConfigPatch,
-    source: ProbeNotificationsConfigPatch,
-) {
-    merge_some_fields!(
-        target,
-        source,
-        [
-            enabled,
-            server_url,
-            sound,
-            group,
-            url,
-            notify_completion,
-            notify_reply_needed,
-            notify_recoverable,
-            notify_codex,
-            notify_github_ci,
-            github_ci_repositories,
-            github_ci_filter_bots,
-            notify_grokbot,
-            notify_grok,
-            notify_grok_completion,
-            notify_grok_failure,
-            notify_grok_reply_needed,
-            notify_claude,
-            notify_claude_completion,
-            notify_claude_failure,
-            notify_claude_reply_needed,
-            notify_antigravity,
-            notify_antigravity_completion,
-            notify_antigravity_failure,
-            notify_antigravity_reply_needed,
-            notify_antigravity_authorization,
-            notify_dsh,
-            notify_dsh_completion,
-            notify_dsh_failure,
-            notify_dsh_reply_needed,
-            notify_dsh_authorization,
-            notify_pi,
-            notify_pi_completion,
-            notify_pi_failure,
-            notify_pi_reply_needed,
-            notify_pi_authorization,
-        ]
-    );
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProbeSettingsSaveRequest {
     pub codex: Option<CodexProbeConfigPatch>,
     pub probe: Option<ProbeSettingsSavePatch>,
-    pub notifications: Option<ProbeNotificationsSavePatch>,
-}
-
-impl ProbeSettingsSaveRequest {
-    pub fn normalize(self) -> Result<NormalizedProbeSettingsPatch> {
-        normalize_probe_settings_save_request(self)
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -290,13 +124,6 @@ pub struct ProbeNotificationsSavePatch {
     pub device_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NormalizedProbeSettingsPatch {
-    pub config_patch: ProbeConfigFilePatch,
-    #[serde(default, skip_serializing)]
-    pub bark_device_key: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecretSettingWritePlan {
     pub setting_key: String,
@@ -313,14 +140,19 @@ pub struct ProbeSettingsSavePlan {
 pub fn plan_probe_settings_save(
     request: ProbeSettingsSaveRequest,
 ) -> Result<ProbeSettingsSavePlan> {
-    let normalized = normalize_probe_settings_save_request(request)?;
-    let secret_write = normalized
-        .bark_device_key
-        .as_deref()
-        .map(bark_device_key_write_plan);
+    let (probe, bark_device_key) = request
+        .probe
+        .map(ProbeSettingsSavePatch::into_config_patch_and_bark_key)
+        .unwrap_or_default();
     Ok(ProbeSettingsSavePlan {
-        config_patch: normalized.config_patch,
-        secret_write,
+        config_patch: ProbeConfigFilePatch {
+            codex: request.codex.map(normalize_codex_patch),
+            probe: probe.map(normalize_probe_settings_patch).transpose()?,
+        },
+        secret_write: bark_device_key.map(|secret_value| SecretSettingWritePlan {
+            setting_key: PROBE_BARK_DEVICE_KEY_SETTING.to_string(),
+            secret_value,
+        }),
     })
 }
 
@@ -354,51 +186,11 @@ pub fn apply_probe_settings_save_plan(
     })
 }
 
-pub fn normalize_probe_settings_save_request(
-    request: ProbeSettingsSaveRequest,
-) -> Result<NormalizedProbeSettingsPatch> {
-    let (mut probe_patch, mut bark_device_key) = match request.probe {
-        Some(probe) => probe.into_config_patch_and_bark_key(),
-        None => (None, None),
-    };
-
-    if let Some(notifications) = request.notifications {
-        let top_level_bark_device_key = normalize_bark_device_key(notifications.device_key);
-        if notifications.config != ProbeNotificationsConfigPatch::default() {
-            let probe = probe_patch.get_or_insert_with(ProbeSettingsPatch::default);
-            let target = probe
-                .notifications
-                .get_or_insert_with(ProbeNotificationsConfigPatch::default);
-            merge_probe_notification_patch(target, notifications.config);
-        }
-        if top_level_bark_device_key.is_some() {
-            bark_device_key = top_level_bark_device_key;
-        }
-    }
-
-    if probe_patch
-        .as_ref()
-        .is_some_and(|p| *p == ProbeSettingsPatch::default())
-    {
-        probe_patch = None;
-    }
-
-    let config_patch = normalize_probe_config_file_patch(ProbeConfigFilePatch {
-        codex: request.codex,
-        probe: probe_patch,
-    })?;
-
-    Ok(NormalizedProbeSettingsPatch {
-        config_patch,
-        bark_device_key,
-    })
-}
-
 impl ProbeSettingsSavePatch {
     fn into_config_patch_and_bark_key(self) -> (Option<ProbeSettingsPatch>, Option<String>) {
         let (notifications, bark_device_key) = match self.notifications {
             Some(notifications) => {
-                let key = normalize_bark_device_key(notifications.device_key);
+                let key = normalize_optional_string(notifications.device_key);
                 let patch = (notifications.config != ProbeNotificationsConfigPatch::default())
                     .then_some(notifications.config);
                 (patch, key)
@@ -423,43 +215,22 @@ impl ProbeSettingsSavePatch {
     }
 }
 
-fn bark_device_key_write_plan(secret_value: &str) -> SecretSettingWritePlan {
-    SecretSettingWritePlan {
-        setting_key: PROBE_BARK_DEVICE_KEY_SETTING.to_string(),
-        secret_value: secret_value.to_string(),
-    }
-}
-
 fn probe_config_file_patch_has_changes(patch: &ProbeConfigFilePatch) -> bool {
     patch.codex.is_some() || patch.probe.is_some()
-}
-
-pub fn normalize_probe_config_file_patch(
-    patch: ProbeConfigFilePatch,
-) -> Result<ProbeConfigFilePatch> {
-    Ok(ProbeConfigFilePatch {
-        codex: patch.codex.map(normalize_codex_patch),
-        probe: patch
-            .probe
-            .map(normalize_probe_settings_patch)
-            .transpose()?,
-    })
 }
 
 pub fn normalize_probe_settings_patch(mut patch: ProbeSettingsPatch) -> Result<ProbeSettingsPatch> {
     patch.poll_seconds = patch.poll_seconds.map(|value| value.clamp(5, 3_600));
     patch.recent_limit = patch.recent_limit.map(|value| value.clamp(1, 500));
-    patch.hooks = patch.hooks.map(normalize_probe_hooks_patch);
     patch.notifications = patch
         .notifications
         .map(normalize_probe_notifications_patch)
         .transpose()?;
-    patch.observability = patch.observability.map(normalize_probe_observability_patch);
-    patch.error_monitor = patch
-        .error_monitor
-        .map(|patch| ProbeErrorMonitorConfigPatch {
-            enabled: patch.enabled,
-        });
+    if let Some(observability) = patch.observability.as_mut() {
+        observability.event_retention_days = observability
+            .event_retention_days
+            .map(|value| value.clamp(1, 3_650));
+    }
     Ok(patch)
 }
 
@@ -467,13 +238,6 @@ fn normalize_codex_patch(mut patch: CodexProbeConfigPatch) -> CodexProbeConfigPa
     patch.workspace = normalize_optional_string(patch.workspace);
     patch.host_label = normalize_optional_string(patch.host_label);
     patch
-}
-
-fn normalize_probe_hooks_patch(patch: ProbeHooksConfigPatch) -> ProbeHooksConfigPatch {
-    ProbeHooksConfigPatch {
-        manage_stop_hook: patch.manage_stop_hook,
-        clear_account_scope: patch.clear_account_scope,
-    }
 }
 
 fn normalize_probe_notifications_patch(
@@ -499,42 +263,13 @@ fn normalize_probe_notifications_patch(
             repositories,
         ));
     }
-    patch.sound = normalize_optional_nullable_string(patch.sound);
-    patch.url = normalize_optional_nullable_string(patch.url);
     Ok(patch)
-}
-
-fn normalize_probe_observability_patch(
-    mut patch: ProbeObservabilityConfigPatch,
-) -> ProbeObservabilityConfigPatch {
-    patch.event_retention_days = patch
-        .event_retention_days
-        .map(|value| value.clamp(1, 3_650));
-    patch.hook_event_max_lines = patch
-        .hook_event_max_lines
-        .map(|value| value.clamp(10, 10_000));
-    patch.hook_cooldown_max_lines = patch
-        .hook_cooldown_max_lines
-        .map(|value| value.clamp(10, 10_000));
-    patch.log_max_bytes = patch
-        .log_max_bytes
-        .map(|value| value.clamp(4_096, 8_388_608));
-    patch
 }
 
 fn normalize_optional_string(value: Option<String>) -> Option<String> {
     value.and_then(|value| {
         let trimmed = value.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
-    })
-}
-
-fn normalize_optional_nullable_string(value: Option<Option<String>>) -> Option<Option<String>> {
-    value.map(|inner| {
-        inner.and_then(|value| {
-            let trimmed = value.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
     })
 }
 
@@ -586,8 +321,11 @@ mod tests {
     #[test]
     fn probe_settings_save_plan_separates_config_write_from_secret_write_audit() {
         let plan = plan_probe_settings_save(ProbeSettingsSaveRequest {
-            notifications: Some(ProbeNotificationsSavePatch {
-                device_key: Some("  bark-secret  ".to_string()),
+            probe: Some(ProbeSettingsSavePatch {
+                notifications: Some(ProbeNotificationsSavePatch {
+                    device_key: Some("  bark-secret  ".to_string()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -604,49 +342,51 @@ mod tests {
         );
         let serialized = serde_json::to_string(&plan).unwrap();
         assert!(!serialized.contains("bark-secret"));
+
+        let blank: ProbeSettingsSaveRequest = serde_json::from_value(
+            serde_json::json!({"probe":{"notifications":{"device_key":" \n\t "}}}),
+        )
+        .unwrap();
+        assert!(plan_probe_settings_save(blank)
+            .unwrap()
+            .secret_write
+            .is_none());
     }
+
     #[test]
     fn nullable_notification_fields_round_trip_and_remove_only_the_requested_keys() {
         use serde_json::json;
         let original = "[probe.notifications] # kept\nsound = \"bell\"\nurl = \"https://example.invalid/\"\ngroup = \"Fixture\"\n[custom]\nkeep = true\n";
-        for nested in [false, true] {
-            for input in [
-                json!({}),
-                json!({"sound":null,"url":null}),
-                json!({"sound":" ","url":"\t"}),
-                json!({"sound":"chime","url":"https://example.invalid/new"}),
-            ] {
-                let request = if nested {
-                    json!({"probe":{"notifications":input}})
-                } else {
-                    json!({"notifications":input})
-                };
-                let request: ProbeSettingsSaveRequest = serde_json::from_value(request).unwrap();
-                let request =
-                    serde_json::from_value(serde_json::to_value(request).unwrap()).unwrap();
-                let plan = plan_probe_settings_save(request).unwrap();
-                let patch: crate::config::ProbeConfigFilePatch =
-                    serde_json::from_value(serde_json::to_value(plan.config_patch).unwrap())
-                        .unwrap();
-                let output = crate::config::patch_probe_config_toml(original, &patch).unwrap();
-                let parsed: toml::Value = toml::from_str(&output).unwrap();
-                let notifications = parsed["probe"]["notifications"].as_table().unwrap();
-                if input.as_object().unwrap().is_empty() {
-                    assert_eq!(output, original);
-                } else if input["sound"] == "chime" {
-                    assert_eq!(notifications["sound"].as_str(), Some("chime"));
-                    assert_eq!(
-                        notifications["url"].as_str(),
-                        Some("https://example.invalid/new")
-                    );
-                } else {
-                    assert!(!notifications.contains_key("sound"));
-                    assert!(!notifications.contains_key("url"));
-                }
-                assert!(output.contains("[probe.notifications] # kept"));
-                assert_eq!(notifications["group"].as_str(), Some("Fixture"));
-                assert_eq!(parsed["custom"]["keep"].as_bool(), Some(true));
+        for input in [
+            json!({}),
+            json!({"sound":null,"url":null}),
+            json!({"sound":" ","url":"\t"}),
+            json!({"sound":"chime","url":"https://example.invalid/new"}),
+        ] {
+            let request: ProbeSettingsSaveRequest =
+                serde_json::from_value(json!({"probe":{"notifications":input}})).unwrap();
+            let request = serde_json::from_value(serde_json::to_value(request).unwrap()).unwrap();
+            let plan = plan_probe_settings_save(request).unwrap();
+            let patch: crate::config::ProbeConfigFilePatch =
+                serde_json::from_value(serde_json::to_value(plan.config_patch).unwrap()).unwrap();
+            let output = crate::config::patch_probe_config_toml(original, &patch).unwrap();
+            let parsed: toml::Value = toml::from_str(&output).unwrap();
+            let notifications = parsed["probe"]["notifications"].as_table().unwrap();
+            if input.as_object().unwrap().is_empty() {
+                assert_eq!(output, original);
+            } else if input["sound"] == "chime" {
+                assert_eq!(notifications["sound"].as_str(), Some("chime"));
+                assert_eq!(
+                    notifications["url"].as_str(),
+                    Some("https://example.invalid/new")
+                );
+            } else {
+                assert!(!notifications.contains_key("sound"));
+                assert!(!notifications.contains_key("url"));
             }
+            assert!(output.contains("[probe.notifications] # kept"));
+            assert_eq!(notifications["group"].as_str(), Some("Fixture"));
+            assert_eq!(parsed["custom"]["keep"].as_bool(), Some(true));
         }
     }
 }

@@ -247,10 +247,6 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                notifications: Some(ProbeNotificationsSavePatch {
-                    device_key: Some(" top-key ".to_string()),
-                    ..Default::default()
-                }),
                 ..Default::default()
             },
         )
@@ -266,7 +262,7 @@ mod tests {
                 .get_secret_setting_bytes(settings_service::PROBE_BARK_DEVICE_KEY_SETTING)
                 .unwrap()
                 .as_deref(),
-            Some(b"top-key".as_slice())
+            Some(b"nested-key".as_slice())
         );
     }
 
@@ -285,13 +281,10 @@ mod tests {
         for request in [
             full_form,
             ProbeSettingsSaveRequest::default(),
-            ProbeSettingsSaveRequest {
-                notifications: Some(ProbeNotificationsSavePatch {
-                    device_key: Some("fixture-key-only".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
+            serde_json::from_value(serde_json::json!({
+                "probe": {"notifications": {"device_key": "fixture-key-only"}}
+            }))
+            .unwrap(),
         ] {
             test_probe_save_settings_with_state(&state, request).unwrap();
             let after = std::fs::metadata(&platform.config_file).unwrap();
