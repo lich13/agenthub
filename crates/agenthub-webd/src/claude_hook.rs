@@ -28,6 +28,27 @@ pub(super) struct HookEvent {
     /// held until [`background_work`] says otherwise.
     #[serde(default)]
     pub background: bool,
+    /// The tool a reply or permission notice is about, as far as it names one.
+    #[serde(default)]
+    pub tool: Option<String>,
+}
+
+impl HookEvent {
+    /// Whether the event still describes its turn. `observed_records` is the
+    /// transcript's length when the hook ran.
+    pub fn state(
+        &self,
+        context: &claude::ClaudeNotificationContext,
+        observed_records: Option<u64>,
+    ) -> claude::ClaudeNotificationState {
+        context.hook_state(
+            self.prompt_id.as_deref().unwrap_or(""),
+            &self.kind,
+            self.tool.as_deref(),
+            self.received_ms,
+            observed_records,
+        )
+    }
 }
 
 /// The background work behind a held completion this hook reported.
@@ -159,6 +180,13 @@ pub(super) fn parse(value: &Value) -> Result<Option<HookEvent>> {
             && path.extension().is_some_and(|e| e == "jsonl"),
         "invalid hook source"
     );
+    let tool = match get("hook_event_name") {
+        "PermissionRequest" => get("tool_name"),
+        "Notification" => get("message")
+            .split_once("permission to use ")
+            .map_or("", |(_, name)| name.trim().trim_end_matches('.')),
+        _ => "",
+    };
     let prompt = get("prompt_id");
     ensure!(prompt.len() <= 256, "invalid prompt identity");
     Ok(Some(HookEvent {
@@ -171,6 +199,7 @@ pub(super) fn parse(value: &Value) -> Result<Option<HookEvent>> {
         idle,
         received_ms: jiff::Timestamp::now().as_millisecond(),
         background: false,
+        tool: (!tool.is_empty() && tool.len() <= 256).then(|| tool.into()),
     }))
 }
 

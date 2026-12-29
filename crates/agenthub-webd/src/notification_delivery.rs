@@ -624,11 +624,13 @@ async fn process_claude_hook(
         if hook.kind == "authorization" {
             match context.permission_target(
                 hook.prompt_id.as_deref().unwrap_or(""),
+                hook.tool.as_deref(),
                 original_proof.as_ref().and_then(|p| p.record_count),
             ) {
-                ClaudePermissionTarget::Question(question) => {
+                ClaudePermissionTarget::Question { tool, event } => {
                     hook.kind = "reply_needed".into();
-                    hook.body = question.body.clone();
+                    hook.body = event.body.clone();
+                    hook.tool = Some(tool.into());
                 }
                 ClaudePermissionTarget::Tool => {}
                 // The retry queue reads the transcript again once it shows
@@ -639,10 +641,8 @@ async fn process_claude_hook(
                 ClaudePermissionTarget::Unknown => {}
             }
         }
-        let state = context.hook_state(
-            hook.prompt_id.as_deref().unwrap_or(""),
-            &hook.kind,
-            hook.received_ms,
+        let state = hook.state(
+            &context,
             original_proof.as_ref().and_then(|p| p.record_count),
         );
         // An idle prompt can appear while delegated agents still run; the
@@ -1118,12 +1118,7 @@ async fn claude_source_state(
                     let Ok(context) = super::claude_hook::context(&hook) else {
                         return Pending;
                     };
-                    context.hook_state(
-                        hook.prompt_id.as_deref().unwrap_or(""),
-                        &hook.kind,
-                        hook.received_ms,
-                        proof.as_ref().and_then(|p| p.record_count),
-                    )
+                    hook.state(&context, p.record_count)
                 })
                 .await
                 .unwrap_or(Pending),

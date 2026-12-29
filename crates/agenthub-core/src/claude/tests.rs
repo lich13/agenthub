@@ -705,8 +705,11 @@ fn plan_waiting_for_approval_needs_a_reply_until_its_result() {
     // A permission notice for the plan claims the transcript's category.
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.permission_target("prompt", None),
-        ClaudePermissionTarget::Question(event)
+        context.permission_target("prompt", None, None),
+        ClaudePermissionTarget::Question {
+            tool: "ExitPlanMode",
+            event
+        }
     );
     let arrived = Some(context.stream.record_count);
 
@@ -723,12 +726,15 @@ fn plan_waiting_for_approval_needs_a_reply_until_its_result() {
     // that arrived after it waits for the call it is about.
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.permission_target("prompt", arrived),
-        ClaudePermissionTarget::Question(event)
+        context.permission_target("prompt", None, arrived),
+        ClaudePermissionTarget::Question {
+            tool: "ExitPlanMode",
+            event
+        }
     );
     for observed in [None, Some(context.stream.record_count)] {
         assert_eq!(
-            context.permission_target("prompt", observed),
+            context.permission_target("prompt", None, observed),
             ClaudePermissionTarget::Unknown
         );
     }
@@ -2529,15 +2535,15 @@ fn notification_prompts_are_native_prompt_ids_and_completed_turns_survive_later_
     assert!(!context.prompts.contains_key("message-one"));
     assert_eq!(context.prompts["prompt-two"].turn_id, "message-two");
     assert_eq!(
-        context.hook_state("prompt-one", "failure", i64::MAX, None),
+        context.hook_state("prompt-one", "failure", None, i64::MAX, None),
         ClaudeNotificationState::Obsolete
     );
     assert_eq!(
-        context.hook_state("prompt-one", "completion", i64::MAX, None),
+        context.hook_state("prompt-one", "completion", None, i64::MAX, None),
         ClaudeNotificationState::Current
     );
     assert_eq!(
-        context.hook_state("prompt-two", "completion", i64::MAX, None),
+        context.hook_state("prompt-two", "completion", None, i64::MAX, None),
         ClaudeNotificationState::Pending
     );
     let mut partial = f.row(
@@ -2635,11 +2641,11 @@ fn background_wake_turns_complete_once_under_their_own_prompt_identity() {
 
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.hook_state("prompt-wake", "completion", i64::MAX, None),
+        context.hook_state("prompt-wake", "completion", None, i64::MAX, None),
         ClaudeNotificationState::Current
     );
     assert_eq!(
-        context.hook_state("prompt-human", "completion", i64::MAX, None),
+        context.hook_state("prompt-human", "completion", None, i64::MAX, None),
         ClaudeNotificationState::Obsolete
     );
 }
@@ -2752,7 +2758,9 @@ fn pending_question_is_the_claim_category_for_its_permission_notice() {
     ask["message"]["stop_reason"] = json!("tool_use");
     f.write(&[request.clone(), ask]);
     let context = notification_context(&f.paths, &f.file).unwrap();
-    let ClaudePermissionTarget::Question(question) = context.permission_target("prompt", None)
+    let ClaudePermissionTarget::Question {
+        event: question, ..
+    } = context.permission_target("prompt", None, None)
     else {
         panic!("the pending question owns the notice");
     };
@@ -2760,7 +2768,7 @@ fn pending_question_is_the_claim_category_for_its_permission_notice() {
     assert!(question.body.contains("Which option?"));
     for prompt in ["", "other"] {
         assert_eq!(
-            context.permission_target(prompt, None),
+            context.permission_target(prompt, None, None),
             ClaudePermissionTarget::Tool
         );
     }
@@ -2780,9 +2788,70 @@ fn pending_question_is_the_claim_category_for_its_permission_notice() {
     ]);
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.permission_target("prompt", None),
+        context.permission_target("prompt", None, None),
         ClaudePermissionTarget::Tool
     );
+}
+
+#[test]
+fn reply_and_permission_notices_end_with_their_own_call_or_a_later_turn() {
+    use ClaudeNotificationState::*;
+    let f = Fixture::new();
+    let mut request = f.row("request", None, "user", json!("Request"));
+    request["promptId"] = json!("prompt");
+    f.write(&[
+        request,
+        f.row(
+            "calls",
+            Some("request"),
+            "assistant",
+            json!([
+                {"type":"tool_use","id":"read","name":"Read","input":{}},
+                {"type":"tool_use","id":"bash","name":"Bash","input":{}},
+                {"type":"tool_use","id":"ask","name":"AskUserQuestion","input":{"questions":[{"question":"Which option?"}]}},
+            ]),
+        ),
+    ]);
+    let observed = Some(
+        notification_context(&f.paths, &f.file)
+            .unwrap()
+            .stream
+            .record_count,
+    );
+    let received = reader::millis("2026-09-29T00:00:01Z").unwrap();
+    let states = || {
+        let context = notification_context(&f.paths, &f.file).unwrap();
+        [
+            ("authorization", Some("Bash")),
+            // A display name the transcript does not use, and no name at all.
+            ("authorization", Some("Shell")),
+            ("authorization", None),
+            ("reply_needed", Some("AskUserQuestion")),
+            // An elicitation names no call.
+            ("reply_needed", None),
+        ]
+        .map(|(kind, tool)| context.hook_state("prompt", kind, tool, received, observed))
+    };
+    assert_eq!(states(), [Current; 5]);
+    let answer = |call: &str, parent: &str| {
+        f.row(
+            &format!("{call}-result"),
+            Some(parent),
+            "user",
+            json!([{"type":"tool_result","tool_use_id":call,"content":"ok"}]),
+        )
+    };
+    f.append(&answer("bash", "calls"));
+    assert_eq!(states(), [Obsolete, Current, Current, Current, Current]);
+    f.append(&answer("read", "bash-result"));
+    assert_eq!(states(), [Obsolete, Obsolete, Obsolete, Current, Current]);
+    f.append(&answer("ask", "read-result"));
+    assert_eq!(states(), [Obsolete, Obsolete, Obsolete, Obsolete, Current]);
+    let mut next = f.row("next", Some("ask-result"), "user", json!("Next"));
+    next["promptId"] = json!("next-prompt");
+    next["timestamp"] = json!("2026-09-29T00:00:02Z");
+    f.append(&next);
+    assert_eq!(states(), [Obsolete; 5]);
 }
 
 #[test]
@@ -2802,7 +2871,7 @@ fn failure_hooks_expire_on_execution_but_not_metadata_and_error_text_is_not_comp
     assert!(context.stream.events.is_empty());
     let cutoff = Some(context.stream.record_count);
     assert_eq!(
-        context.hook_state("prompt", "failure", i64::MAX, cutoff),
+        context.hook_state("prompt", "failure", None, i64::MAX, cutoff),
         ClaudeNotificationState::Current
     );
     f.append(&json!({"type":"system","subtype":"turn_duration","durationMs":10}));
@@ -2810,6 +2879,7 @@ fn failure_hooks_expire_on_execution_but_not_metadata_and_error_text_is_not_comp
         notification_context(&f.paths, &f.file).unwrap().hook_state(
             "prompt",
             "failure",
+            None,
             i64::MAX,
             cutoff
         ),
@@ -2825,21 +2895,21 @@ fn failure_hooks_expire_on_execution_but_not_metadata_and_error_text_is_not_comp
     f.append(&resumed);
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.hook_state("prompt", "failure", i64::MAX, cutoff),
+        context.hook_state("prompt", "failure", None, i64::MAX, cutoff),
         ClaudeNotificationState::Obsolete
     );
     assert_eq!(
-        context.hook_state("prompt", "failure", i64::MAX, None),
+        context.hook_state("prompt", "failure", None, i64::MAX, None),
         ClaudeNotificationState::Obsolete
     );
     f.append(&f.row("completed", Some("resumed"), "assistant", json!("Done")));
     let context = notification_context(&f.paths, &f.file).unwrap();
     assert_eq!(
-        context.hook_state("prompt", "completion", i64::MAX, None),
+        context.hook_state("prompt", "completion", None, i64::MAX, None),
         ClaudeNotificationState::Current
     );
     assert_eq!(
-        context.hook_state("prompt", "failure", i64::MAX, None),
+        context.hook_state("prompt", "failure", None, i64::MAX, None),
         ClaudeNotificationState::Obsolete
     );
     f.append(&json!({"type":"system","subtype":"cancelled"}));
@@ -2847,6 +2917,7 @@ fn failure_hooks_expire_on_execution_but_not_metadata_and_error_text_is_not_comp
         notification_context(&f.paths, &f.file).unwrap().hook_state(
             "prompt",
             "completion",
+            None,
             i64::MAX,
             None
         ),
@@ -2902,6 +2973,7 @@ fn failure_evidence_written_after_the_hook_is_not_resumed_execution() {
         context.hook_state(
             "prompt",
             "failure",
+            None,
             received,
             Some(initial.stream.record_count)
         ),

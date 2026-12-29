@@ -816,6 +816,7 @@ pub struct ClaudePrompt {
 #[derive(Debug, Clone)]
 pub(crate) struct ClaudeToolCall {
     call_id: String,
+    name: String,
     /// Records up to and including its result or permission response.
     settled: Option<u64>,
     /// The plan or questions of an ExitPlanMode or AskUserQuestion call.
@@ -824,7 +825,8 @@ pub(crate) struct ClaudeToolCall {
 impl ClaudeToolCall {
     /// Approximate cache weight, in bytes.
     fn weight(&self) -> usize {
-        64 + self.call_id.capacity()
+        88 + self.call_id.capacity()
+            + self.name.capacity()
             + self
                 .question
                 .as_ref()
@@ -834,8 +836,12 @@ impl ClaudeToolCall {
 /// The call a permission notification is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaudePermissionTarget<'a> {
-    /// A plan or question call: the event whose category and text it takes.
-    Question(&'a crate::native_probe::NativeTurnEvent),
+    /// A plan or question call of this tool: the event whose category and
+    /// text it takes.
+    Question {
+        tool: &'a str,
+        event: &'a crate::native_probe::NativeTurnEvent,
+    },
     /// Any other tool call, or a prompt whose calls are no longer read.
     Tool,
     /// The transcript does not show the call yet.
@@ -865,16 +871,28 @@ impl ClaudeNotificationContext {
     pub fn completion_deferred(&self, turn_id: &str) -> bool {
         self.native_busy && self.current_turn.as_deref() == Some(turn_id)
     }
-    /// The call a permission notification of the prompt is about, among the
-    /// calls still waiting for the user when it arrived, answered since or
+    /// Calls that waited for the user when a notice arrived, answered since or
     /// not. `observed_records` is the transcript's length then; a call
-    /// settled within it no longer waited. A waiting plan or question owns
-    /// the notification, which then shares its claim with the
-    /// PermissionRequest and with polling; any other waiting tool keeps the
-    /// permission category.
+    /// settled within it no longer waited.
+    fn waiting_calls(
+        &self,
+        observed_records: Option<u64>,
+    ) -> impl Iterator<Item = &ClaudeToolCall> {
+        self.turn_calls.iter().filter(move |call| {
+            call.settled
+                .is_none_or(|settled| observed_records.is_some_and(|n| settled > n))
+        })
+    }
+
+    /// The call a permission notification of the prompt is about: the one of
+    /// the tool it names, else a waiting plan or question, else any other
+    /// waiting tool. A plan or question owns the notification, which then
+    /// shares its claim with the PermissionRequest and with polling; any
+    /// other tool keeps the permission category.
     pub fn permission_target(
         &self,
         prompt_id: &str,
+        tool: Option<&str>,
         observed_records: Option<u64>,
     ) -> ClaudePermissionTarget<'_> {
         use ClaudePermissionTarget::*;
@@ -891,25 +909,61 @@ impl ClaudeNotificationContext {
         {
             return Tool;
         }
-        let mut target = Unknown;
-        for call in self.turn_calls.iter().filter(|call| {
-            call.settled
-                .is_none_or(|settled| observed_records.is_some_and(|n| settled > n))
-        }) {
-            match &call.question {
-                Some(question) => return Question(question),
-                None => target = Tool,
-            }
+        let waiting = || self.waiting_calls(observed_records);
+        let named = waiting().find(|call| Some(call.name.as_str()) == tool);
+        let Some(call) = named
+            .or_else(|| waiting().find(|call| call.question.is_some()))
+            .or_else(|| waiting().next())
+        else {
+            return Unknown;
+        };
+        match &call.question {
+            Some(event) => Question {
+                tool: &call.name,
+                event,
+            },
+            None => Tool,
         }
-        target
+    }
+
+    /// Whether the user already dealt with what a reply or permission notice
+    /// asked for: its own call has a result, or a later turn began. Another
+    /// call still waiting does not keep the notice alive.
+    fn wait_ended(
+        &self,
+        prompt: &ClaudePrompt,
+        kind: &str,
+        tool: Option<&str>,
+        received_ms: i64,
+        observed_records: Option<u64>,
+    ) -> bool {
+        if self.current_turn.as_ref() != Some(&prompt.turn_id) {
+            return self.prompts.values().any(|later| {
+                Some(&later.turn_id) == self.current_turn.as_ref()
+                    && later.timestamp_ms > received_ms
+            });
+        }
+        let waiting = || self.waiting_calls(observed_records);
+        waiting()
+            .find(|call| Some(call.name.as_str()) == tool)
+            // The notice may use a display name instead of the tool's own.
+            .or_else(|| {
+                (kind == "authorization")
+                    .then(|| waiting().find(|call| call.question.is_none()))
+                    .flatten()
+            })
+            .is_some_and(|call| call.settled.is_some())
     }
 
     /// A hook is terminal evidence for its own prompt, not for the whole process.
-    /// Successful historical turns remain deliverable; failures must still be current.
+    /// Successful historical turns remain deliverable; failures must still be
+    /// current, and a reply or permission notice must still be unanswered.
+    /// `tool` is the tool such a notice names.
     pub fn hook_state(
         &self,
         prompt_id: &str,
         kind: &str,
+        tool: Option<&str>,
         received_ms: i64,
         observed_records: Option<u64>,
     ) -> ClaudeNotificationState {
@@ -921,7 +975,11 @@ impl ClaudeNotificationContext {
             return Obsolete;
         }
         if !matches!(kind, "completion" | "failure") {
-            return Current;
+            return if self.wait_ended(prompt, kind, tool, received_ms, observed_records) {
+                Obsolete
+            } else {
+                Current
+            };
         }
         let terminal = self.stream.events.iter().find(|e| {
             e.turn_id == prompt.turn_id && matches!(e.kind.as_str(), "completion" | "failure")

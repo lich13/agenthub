@@ -443,6 +443,7 @@ impl Parser {
         if !call.is_empty() && (!self.summary_only || self.retain_probe_events) {
             self.turn_calls.push(crate::claude::ClaudeToolCall {
                 call_id: call.into(),
+                name: name.into(),
                 settled: None,
                 question: self.questions.get(call).cloned(),
             });
