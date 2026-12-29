@@ -20,8 +20,8 @@ use super::{
 };
 use crate::{
     provider_sessions::{
-        matches_query, paginate_provider_detail, ProviderDetailRequest, ProviderHistoryEvent,
-        ProviderHistorySnapshot, ProviderListRequest, ProviderSessionDetail,
+        matches_query, newest_first, paginate_provider_detail, ProviderDetailRequest,
+        ProviderHistoryEvent, ProviderHistorySnapshot, ProviderListRequest, ProviderSessionDetail,
         ProviderSessionSummary,
     },
     services::sessions::{SessionBatchItem, SessionBatchItemResult, SessionOperation},
@@ -694,16 +694,7 @@ fn list_discovered(
         .filter(|item| matches_query(item, request.q.as_deref()))
         .collect();
 
-    items.sort_by_cached_key(|item| {
-        (
-            std::cmp::Reverse(crate::timestamps::sort_key_nanos(
-                item.updated_at.as_deref(),
-            )),
-            item.id.clone(),
-        )
-    });
-    let limit = request.limit.unwrap_or(200).clamp(1, 1000);
-    items.truncate(limit);
+    newest_first(&mut items, request.limit);
     items
 }
 
@@ -1185,16 +1176,7 @@ pub fn read_attachment(
     let session = find_root_session(paths, &request.session_key)?;
     let archived = registry(paths)?.map(|r| r.archived).unwrap_or_default();
     let summary = build_summary(paths, &session, &archived);
-    let events = cached_events(paths, &session)?;
-    let mut message = events
-        .events
-        .iter()
-        .filter_map(|event| event.user_message.as_ref())
-        .find(|msg| msg.id == request.message_id)
-        .cloned()
-        .context("会话消息已变化或不存在，请刷新会话")?;
-    message.refresh_files((!summary.cwd.is_empty()).then_some(summary.cwd.as_str()));
-    message.read_attachment(&request.attachment_id)
+    cached_events(paths, &session)?.read_attachment(&summary.cwd, request)
 }
 
 /// Exact `@deepseek-ai/dsh-session-title` normalization:

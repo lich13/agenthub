@@ -10,9 +10,9 @@ use super::{
 use crate::{
     file_stamp::{open_regular_nofollow, FileStamp},
     provider_sessions::{
-        history_weight, matches_query, paginate_provider_detail, ProviderDetailRequest,
-        ProviderHistoryEvent, ProviderHistorySnapshot, ProviderListRequest, ProviderSessionDetail,
-        ProviderSessionSummary, HISTORY_CACHE,
+        history_weight, matches_query, newest_first, paginate_provider_detail,
+        ProviderDetailRequest, ProviderHistoryEvent, ProviderHistorySnapshot, ProviderListRequest,
+        ProviderSessionDetail, ProviderSessionSummary, HISTORY_CACHE,
     },
     read_cache::ReadCache,
     services::sessions::{SessionBatchItem, SessionBatchItemResult},
@@ -1204,15 +1204,7 @@ fn list(
         .map(|at| catalog.summary(at))
         .filter(|item| matches_query(item, request.q.as_deref()))
         .collect();
-    items.sort_by_cached_key(|item| {
-        (
-            std::cmp::Reverse(crate::timestamps::sort_key_nanos(
-                item.updated_at.as_deref(),
-            )),
-            item.session_key.clone(),
-        )
-    });
-    items.truncate(request.limit.unwrap_or(200).clamp(1, 1000));
+    newest_first(&mut items, request.limit);
     if with_storage {
         for item in &mut items {
             item.storage_size = Some(session_storage::file_size(&catalog.root, &item.path));
@@ -1267,16 +1259,8 @@ pub fn read_attachment(
 ) -> Result<crate::user_message::SessionAttachmentResponse> {
     let root = session_root(paths)?.context("会话消息已变化或不存在，请刷新会话")?;
     let path = locate(&root, &request.session_key)?;
-    let cwd = cached_fold(&path)?.cwd.clone();
-    let mut message = cached_events(&path)?
-        .events
-        .iter()
-        .filter_map(|event| event.user_message.as_ref())
-        .find(|message| message.id == request.message_id)
-        .cloned()
-        .context("会话消息已变化或不存在，请刷新会话")?;
-    message.refresh_files((!cwd.is_empty()).then_some(cwd.as_str()));
-    message.read_attachment(&request.attachment_id)
+    let fold = cached_fold(&path)?;
+    cached_events(&path)?.read_attachment(&fold.cwd, request)
 }
 
 pub fn load_all_events(paths: &PiPaths, key: &str) -> Result<Arc<Vec<ProviderHistoryEvent>>> {
