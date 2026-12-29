@@ -29,7 +29,7 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
             let store = RuntimeConnectionStore(transport: transport, defaults: defaults)
             let coord = ConversationTableCoordinator(store: store, disclosureStore: ActivityDisclosureStore())
             var lastToast: String?
-            coord.onCopyFeedback = { lastToast = $0 }
+            coord.onCopyFeedback = { lastToast = $0.isError ? nil : $0.text }
 
             // 1) Side-hover copy button MUST have 0.0pt impact on row height and float at right: -36pt (+6pt from column right)!
             let replyRow = ConversationRowItem(
@@ -119,7 +119,7 @@ final class ReaderSubagentAndSessionParitySuiteTests: XCTestCase {
             let hcRow = ConversationRowItem(
                 id: "hc-1",
                 timelineId: "hc-1",
-                kind: .historyCollapse(eyebrow: "Earlier messages", label: "42 messages folded", expanded: false)
+                kind: .historyCollapse(eyebrow: "较早消息", label: "已折叠 42 条消息", expanded: false)
             )
             XCTAssertEqual(coord.measureRowHeight(hcRow, width: 768), 64)
         }

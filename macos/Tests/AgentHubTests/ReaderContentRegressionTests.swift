@@ -367,8 +367,9 @@ final class ReaderContentRegressionTests: XCTestCase {
         )
         var notices: [String] = []
         var failures: [String] = []
-        coordinator.onCopyFeedback = { notices.append($0) }
-        coordinator.onActionFailure = { failures.append($0) }
+        coordinator.onCopyFeedback = { notice in
+            if notice.isError { failures.append(notice.text) } else { notices.append(notice.text) }
+        }
         let (cell, _) = configuredCell(.plan(markdown: "# Plan", statusText: "", fallbackTitle: "Plan"), coordinator: coordinator)
         let button = try XCTUnwrap(
             descendants(of: cell, as: IconFeedbackActionButton.self).first { $0.toolTip == "下载计划 Markdown" }

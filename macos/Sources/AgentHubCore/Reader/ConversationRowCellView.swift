@@ -205,7 +205,7 @@ final class ConversationRowCellView: NSTableCellView {
                 ) { [weak self, weak coordinator] in
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(cleanedReply, forType: .string)
-                    coordinator?.onCopyFeedback?("已复制答复")
+                    coordinator?.onCopyFeedback?(.success("已复制答复"))
                     self?.updateFloatingCopyVisibility()
                 }
                 floatBtn.onFeedbackStateChanged = { [weak self] in
@@ -420,7 +420,7 @@ final class ConversationRowCellView: NSTableCellView {
                 ) { [weak self, weak coordinator] in
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(a, forType: .string)
-                    coordinator?.onCopyFeedback?("已复制答复")
+                    coordinator?.onCopyFeedback?(.success("已复制答复"))
                     self?.updateFloatingCopyVisibility()
                 }
                 copyAnsBtn.onFeedbackStateChanged = { [weak self] in
@@ -741,7 +741,7 @@ final class ConversationRowCellView: NSTableCellView {
             ) { [weak coordinator] in
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(rawPath, forType: .string)
-                coordinator?.onCopyFeedback?("已复制路径")
+                coordinator?.onCopyFeedback?(.success("已复制路径"))
             }
             card.addArrangedSubview(copyPathBtn)
         }
@@ -805,7 +805,7 @@ final class ConversationRowCellView: NSTableCellView {
         ) { [weak coordinator] in
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(cleanedPlan, forType: .string)
-            coordinator?.onCopyFeedback?("已复制")
+            coordinator?.onCopyFeedback?(.success("已复制"))
         }
 
         let saveBtn = IconFeedbackActionButton(
@@ -824,10 +824,10 @@ final class ConversationRowCellView: NSTableCellView {
                     args: RPCRequestEnvelope(request: PlanSaveRequest(filename: filename, markdown: cleanedPlan)),
                     localOnly: true
                 )
-                coordinator.onCopyFeedback?("已保存到下载文件夹")
+                coordinator.onCopyFeedback?(.success("已保存到下载文件夹"))
                 return true
             } catch {
-                coordinator.reportFailure("保存失败，请重试。")
+                coordinator.onCopyFeedback?(.failure("保存失败，请重试。"))
                 return false
             }
         }

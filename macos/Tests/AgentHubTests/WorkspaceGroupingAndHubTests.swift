@@ -830,9 +830,9 @@ final class WorkspaceGroupingAndHubTests: XCTestCase {
         let store = RuntimeConnectionStore(transport: .emptyDesktop, defaults: defaults)
         let model = ProviderWorkspaceStore(store: store, workspace: .codex)
 
-        model.tableCoordinator.onCopyFeedback?("保存失败，请重试。")
+        model.tableCoordinator.onCopyFeedback?(.failure("保存失败，请重试。"))
         XCTAssertEqual(model.feedback?.isError, true)
-        model.tableCoordinator.onCopyFeedback?("已复制路径")
+        model.tableCoordinator.onCopyFeedback?(.success("已复制路径"))
         XCTAssertEqual(model.feedback?.isError, false)
 
         @MainActor

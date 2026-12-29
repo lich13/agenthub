@@ -33,9 +33,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
     var onShowAllHistory: (() -> Void)?
     var onOpenSubagent: ((SubagentActivity) -> Void)?
     var onPreviewImage: ((String, NSImage) -> Void)?
-    var onCopyFeedback: ((String) -> Void)?
-    /// Failures of row actions; hosts that only show one notice receive them through `onCopyFeedback`.
-    var onActionFailure: ((String) -> Void)?
+    var onCopyFeedback: ((FeedbackNotice) -> Void)?
     var onActiveTimelineChanged: ((String?) -> Void)?
 
     private var highlightedTimelineId: String?
@@ -52,10 +50,6 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
     private var lastReportedActiveTimelineId: String? = "__uninitialized__"
     private var userAnchorRowIndices: [Int] = []
     private var hasAnyUserImageAttachments: Bool = false
-
-    func reportFailure(_ message: String) {
-        (onActionFailure ?? onCopyFeedback)?(message)
-    }
 
     static var scrollerStyleOverrideForTesting: NSScroller.Style?
 
@@ -212,7 +206,7 @@ final class ConversationTableCoordinator: NSObject, NSTableViewDataSource, NSTab
             if let image {
                 self.onPreviewImage?(attachment.name, image)
             } else {
-                self.reportFailure("图片读取失败，请重试。")
+                self.onCopyFeedback?(.failure("图片读取失败，请重试。"))
             }
         }
     }

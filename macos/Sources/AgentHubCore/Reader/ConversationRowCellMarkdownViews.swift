@@ -352,9 +352,9 @@ extension ConversationRowCellView {
             let copyPath = target?.path ?? rawFileHref
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(copyPath, forType: .string)
-            coordinator.onCopyFeedback?(
+            coordinator.onCopyFeedback?(.success(
                 (target?.resolved == false) ? "已复制原路径；缺少工作目录，无法定位。" : "已复制路径"
-            )
+            ))
             return true
         }
         if let fileTarget = FileLinksAndPlanExport.fileLinkTarget(href, cwd: coordinator.cwd) {
@@ -364,15 +364,15 @@ extension ConversationRowCellView {
                     do {
                         try await FileOpenerService.revealPaths([targetPath])
                     } catch {
-                        coordinator?.reportFailure("无法在 Finder 中显示，请检查文件是否仍存在")
+                        coordinator?.onCopyFeedback?(.failure("无法在 Finder 中显示，请检查文件是否仍存在"))
                     }
                 }
             } else {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(fileTarget.path, forType: .string)
-                coordinator.onCopyFeedback?(
+                coordinator.onCopyFeedback?(.success(
                     fileTarget.resolved ? "已复制路径" : "已复制原路径；缺少工作目录，无法定位。"
-                )
+                ))
             }
             return true
         }
@@ -437,7 +437,7 @@ extension ConversationRowCellView {
         ) { [weak coordinator] in
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(normalizedCode, forType: .string)
-            coordinator?.onCopyFeedback?("已复制代码")
+            coordinator?.onCopyFeedback?(.success("已复制代码"))
         }
 
         let box = CodeBlockContainerView(copyButton: copyBtn)
