@@ -113,6 +113,24 @@ fn idle_ok_error_monitor_heartbeat_throttles_unchanged_db_writes_for_300s() {
 }
 
 #[test]
+fn log_filter_reads_target_levels_and_falls_back_on_invalid_input() {
+    use tracing::Level;
+    for value in [
+        None,
+        Some("agenthub_webd=info"),
+        Some("agenthubd=info,tower_http=info,agenthub_webd=info"),
+        Some("agenthub_webd=loud"),
+        Some("agenthub_webd[request{id=1}]=debug"),
+    ] {
+        let filter = log_filter(value);
+        assert!(filter.would_enable("agenthub_webd::bark", &Level::INFO));
+        assert!(!filter.would_enable("agenthub_webd", &Level::DEBUG));
+        assert!(!filter.would_enable("reqwest", &Level::ERROR));
+    }
+    assert!(log_filter(Some("debug")).would_enable("reqwest", &Level::DEBUG));
+}
+
+#[test]
 fn hook_request_user_input_cli_subcommand_is_internal_and_argument_free() {
     assert!(Cli::try_parse_from(["agenthub-webd", "probe", "hook-request-user-input"]).is_ok());
     assert!(

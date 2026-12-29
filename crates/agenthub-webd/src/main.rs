@@ -55,7 +55,11 @@ use std::{
     time::Duration,
 };
 use tokio::time;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{
+    filter::{LevelFilter, Targets},
+    layer::SubscriberExt,
+    util::SubscriberInitExt,
+};
 
 const PROBE_THREAD_SCAN_TICK_SECONDS: u64 = 120;
 const QUESTION_CONFIRMATION_DELAY_MS: u64 = 1_000;
@@ -70,12 +74,22 @@ const PROBE_ERROR_MONITOR_BATCH_LIMIT: usize = 1_000;
 static PROBE_THREAD_SCAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static PROBE_ERROR_MONITOR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Reads the `target=level` pairs of `RUST_LOG`; span filters are not supported.
+fn log_filter(rust_log: Option<&str>) -> Targets {
+    let fallback = || Targets::new().with_target("agenthub_webd", LevelFilter::INFO);
+    match rust_log.map(str::parse) {
+        Some(Ok(targets)) => targets,
+        Some(Err(error)) => {
+            eprintln!("agenthub-webd: ignoring RUST_LOG, using agenthub_webd=info: {error}");
+            fallback()
+        }
+        None => fallback(),
+    }
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "agenthub_webd=info".into()),
-        )
+        .with(log_filter(env::var("RUST_LOG").ok().as_deref()))
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
 
