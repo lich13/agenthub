@@ -375,6 +375,295 @@ mod tests {
             assert_eq!(job["id"], "fixture");
         }
     }
+    async fn outcome(state: &AppState, command: &str, args: Value) -> Result<Value, String> {
+        rpc_dispatch(state.clone(), command.into(), args)
+            .await
+            .map(|raw| serde_json::from_str(raw.get()).unwrap())
+            .map_err(|error| error.message)
+    }
+
+    #[tokio::test]
+    async fn arguments_keep_every_form_protocol_two_clients_send() {
+        let root = std::env::temp_dir().join(format!("agenthub-rpc-args-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _env = crate::api::test_support::AsyncEnvGuard::set_many(&[
+            ("GROK_HOME", &root),
+            ("CLAUDE_CONFIG_DIR", &root),
+            ("DSH_HOME", &root),
+            ("PI_CODING_AGENT_DIR", &root),
+        ])
+        .await;
+        let st = state();
+        for (command, args) in [
+            ("grok.list", Value::Null),
+            ("grok.list", json!({})),
+            ("claude.list", Value::Null),
+            ("jobs.list", Value::Null),
+            ("jobs.list", json!({"limit": 1, "other": 1})),
+            ("dsh.list", Value::Null),
+            ("dsh.list", json!({})),
+            ("dsh.list", json!({"limit": 1})),
+            ("dsh.list", json!({"request": {"limit": 1}, "other": 1})),
+            ("pi.list", json!({"archived": false})),
+            ("threads.list", json!({"other": 1})),
+        ] {
+            let result = outcome(&st, command, args.clone()).await;
+            assert!(result == Ok(json!([])), "{command} {args}");
+        }
+        assert_eq!(
+            outcome(&st, "probe.events", Value::Null).await.unwrap()["events"],
+            json!([])
+        );
+        for command in ["system.capabilities", "threads.accountScopeStatus"] {
+            for args in [Value::Null, json!({"other": 1})] {
+                assert!(outcome(&st, command, args).await.is_ok(), "{command}");
+            }
+        }
+        for (command, args, expected) in [
+            ("threads.list", Value::Null, "invalid type: null"),
+            ("dsh.list", json!({"other": 1}), "unknown field `other`"),
+            ("dsh.list", json!({"request": null}), "invalid type: null"),
+            (
+                "dsh.list",
+                json!({"request": {"path": "/tmp"}}),
+                "unknown field `path`",
+            ),
+            (
+                "antigravity.list",
+                json!({"request": {"path": "/tmp"}}),
+                "unknown field `path`",
+            ),
+            ("dsh.detail", json!({}), "missing field `sessionKey`"),
+            (
+                "dsh.detail",
+                json!({"request": {}}),
+                "missing field `sessionKey`",
+            ),
+            (
+                "dsh.detail",
+                json!({"sessionKey": "k", "path": "/tmp"}),
+                "unknown field `path`",
+            ),
+            (
+                "pi.rename",
+                json!({"sessionKey": "k"}),
+                "missing field `title`",
+            ),
+            (
+                "antigravity.archive",
+                json!({"sessionKey": "k", "path": "/"}),
+                "unknown field `path`",
+            ),
+            (
+                "cleanup.hiddenDryRun",
+                json!({"mode": "start", "all": 1}),
+                "unknown field `all`",
+            ),
+            (
+                "cleanup.unifiedDryRun",
+                json!({"request": null}),
+                "invalid type: null",
+            ),
+            (
+                "cleanup.unifiedDryRun",
+                json!({"request": {"all": 1}}),
+                "unknown field `all`",
+            ),
+            (
+                "cleanup.unifiedExecute",
+                json!({"scopes": []}),
+                "missing field `confirmed`",
+            ),
+            (
+                "sessions.search",
+                json!({"path": "/tmp"}),
+                "unknown field `path`",
+            ),
+            (
+                "sessions.bulkExecute",
+                json!({"path": "/tmp"}),
+                "unknown field `path`",
+            ),
+            (
+                "claude.detail",
+                json!({"sessionKey": "k", "path": "/"}),
+                "unknown field `path`",
+            ),
+            (
+                "claude.rename",
+                json!({"request": {"sessionKey": "k", "title": "t"}}),
+                "missing field",
+            ),
+            ("grok.rename", json!({"id": "x"}), "missing field `title`"),
+            (
+                "threads.rename",
+                json!({"threadId": "x"}),
+                "missing field `name`",
+            ),
+            (
+                "github.ci.status",
+                json!({"other": 1}),
+                "unknown field `other`",
+            ),
+            (
+                "pi.extensionStatus",
+                json!({"path": "/"}),
+                "pi.extensionStatus 不接受参数",
+            ),
+            ("jobs.detail", json!({}), "missing field `id`"),
+            ("jobs.detail", json!({"id": " "}), "job_id is required"),
+            ("jobs.detail", json!({"id": "absent"}), "job not found"),
+            ("grok.detail", json!({}), "id is required"),
+            ("grok.deletePreview", json!({"id": " "}), "id is required"),
+            (
+                "claude.deletePreview",
+                json!({"sessionKey": 1}),
+                "sessionKey is required",
+            ),
+            (
+                "threads.archive",
+                json!({"thread_id": "x"}),
+                "threadId is required",
+            ),
+            ("threads.restore", json!({}), "threadId is required"),
+            ("threads.detail", json!({}), "id is required"),
+            (
+                "threads.detail",
+                json!({"id": "x", "options": null}),
+                "invalid type: null",
+            ),
+            (
+                "threads.detail",
+                json!({"id": " absent "}),
+                "thread not found",
+            ),
+            (
+                "threads.blocks",
+                json!({"id": "absent", "options": {"limit": 1}}),
+                "thread not found",
+            ),
+            (
+                "grok.deleteExecute",
+                json!({"id": "x", "confirmed": false}),
+                "requires confirmation",
+            ),
+        ] {
+            let error = outcome(&st, command, args.clone()).await.unwrap_err();
+            assert!(error.contains(expected), "{command} {args}: {error}");
+            assert!(!error.contains("command arguments"), "{command}: {error}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_mutations_are_audited_as_the_service_administrator() {
+        let (config, sandbox) = super::super::test_support::sandboxed_test_config();
+        std::fs::create_dir_all(config.paths.db_path.parent().unwrap()).unwrap();
+        let grok = sandbox.join(".grok");
+        std::fs::create_dir_all(&grok).unwrap();
+        let _env = crate::api::test_support::AsyncEnvGuard::set_many(&[("GROK_HOME", &grok)]).await;
+        let db_path = config.paths.db_path.clone();
+        let st = AppState::new(
+            config,
+            agenthub_core::db::PanelDb::open_with_secret_box(
+                &db_path,
+                agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+            )
+            .unwrap(),
+        )
+        .with_test_sandbox(sandbox);
+        let audits = || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let mut query = conn
+                .prepare("SELECT admin_id, action, target_type, target_id, detail_json FROM audit_log ORDER BY id")
+                .unwrap();
+            let rows = query
+                .query_map([], |row| {
+                    Ok(json!([
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        serde_json::from_str::<Value>(&row.get::<_, String>(4)?).unwrap(),
+                    ]))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        };
+        let batch = |confirmed: bool| {
+            json!({"request": {"provider": "grok", "operation": "delete", "confirmed": confirmed,
+                "items": [{"sessionKey": "00000000-0000-4000-8000-000000000009"}]}})
+        };
+        let requested = json!(["ssh-administrator", "sessions.bulkExecute.requested", "sessions", null,
+            {"provider": "grok", "operation": "delete", "count": 1}]);
+        // Arguments that do not parse are not a request; a refused batch is one without a result.
+        assert!(outcome(&st, "sessions.bulkExecute", json!({"request": {}}))
+            .await
+            .is_err());
+        assert!(audits().is_empty());
+        assert!(outcome(&st, "sessions.bulkExecute", batch(false))
+            .await
+            .is_err());
+        assert_eq!(audits(), [requested.clone()]);
+        let result = outcome(&st, "sessions.bulkExecute", batch(true))
+            .await
+            .unwrap();
+        assert_eq!(result["items"][0]["status"], "succeeded");
+        assert_eq!(
+            audits()[1..],
+            [
+                requested,
+                json!(["ssh-administrator", "sessions.bulkExecute.completed", "sessions", null,
+                    {"succeeded": 1, "blocked": 0, "failed": 0}])
+            ]
+        );
+
+        let cleanup = |confirmed: bool| {
+            json!({"request": {"confirmed": confirmed, "scopes": ["pi_empty"],
+                "targets": [{"scope": "pi_empty", "id": "absent/session.jsonl", "fingerprint": "f"}]}})
+        };
+        assert!(outcome(&st, "cleanup.unifiedExecute", cleanup(false))
+            .await
+            .is_err());
+        assert_eq!(audits().len(), 3);
+        let result = outcome(&st, "cleanup.unifiedExecute", cleanup(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            audits()[3..],
+            [
+                json!(["ssh-administrator", "unified_cleanup.execute", "unified_cleanup", null, {
+                    "deleted_count": result["deletedCount"],
+                    "deleted_bytes": result["deletedBytes"],
+                    "failed_count": result["failedCount"],
+                }])
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn hidden_scans_belong_to_the_service_administrator() {
+        let st = state();
+        let started = outcome(&st, "cleanup.hiddenDryRun", json!({"mode": "start"}))
+            .await
+            .unwrap();
+        let poll = |owner: &str| {
+            agenthub_core::archive::hidden_scan::request(
+                st.codex_paths(),
+                owner.into(),
+                serde_json::from_value(json!({"mode": "poll", "scanId": started["scan"]["id"]}))
+                    .unwrap(),
+            )
+        };
+        assert!(poll("ssh-administrator").await.is_ok());
+        assert_eq!(
+            poll("desktop").await.unwrap_err().to_string(),
+            "扫描不属于当前来源"
+        );
+    }
+
     #[test]
     fn rpc_dispatch_match_arms_cover_contract_linux_rpc_actions() {
         let contract: serde_json::Value =
