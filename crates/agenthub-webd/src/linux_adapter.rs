@@ -62,18 +62,25 @@ pub(crate) async fn apply_thread_state_action_plan(
     match &plan.action {
         ThreadStateAction::Archive | ThreadStateAction::Restore => {
             let archived = matches!(plan.action, ThreadStateAction::Archive);
-            codex::set_thread_archived(&paths, &plan.thread_id, archived)?;
-            state.db.record_audit(
-                Some(ADMIN_ID),
-                if archived {
-                    "thread.archived"
-                } else {
-                    "thread.restored"
-                },
-                Some("thread"),
-                Some(&plan.thread_id),
-                json!({}),
-            )?;
+            let db = state.db.clone();
+            let thread_id = plan.thread_id.clone();
+            // Moving a large rollout and updating the native index would hold
+            // up every other request on this worker thread.
+            tokio::task::spawn_blocking(move || {
+                codex::set_thread_archived(&paths, &thread_id, archived)?;
+                db.record_audit(
+                    Some(ADMIN_ID),
+                    if archived {
+                        "thread.archived"
+                    } else {
+                        "thread.restored"
+                    },
+                    Some("thread"),
+                    Some(&thread_id),
+                    json!({}),
+                )
+            })
+            .await??;
         }
         ThreadStateAction::Rename { name } => {
             state
