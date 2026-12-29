@@ -372,6 +372,10 @@ final class ProviderWorkspaceStore: ObservableObject {
             supportsArchive: supportsArchive,
             archivedOpen: archivedOpen
         )
+        clearBatchFeedback()
+    }
+
+    func clearBatchFeedback() {
         batchPreview = nil
         batchResult = nil
         batchPrepareError = nil
@@ -384,10 +388,7 @@ final class ProviderWorkspaceStore: ObservableObject {
         state = SessionSelectionEngine.add(state, keys: keys)
         if state.anchor == nil { state.anchor = keys.first }
         partitionedSelection.setState(state, for: partition)
-        batchPreview = nil
-        batchResult = nil
-        batchPrepareError = nil
-        batchExecuteError = nil
+        clearBatchFeedback()
     }
 
     func fetchSessionList() async {

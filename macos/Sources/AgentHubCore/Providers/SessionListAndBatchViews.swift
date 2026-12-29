@@ -3,34 +3,6 @@ import SwiftUI
 
 // MARK: - Provider Menu Action Builder (Exact 7-Platform Matrix from §2.3)
 
-struct SessionMenuAction: Identifiable {
-    let id: String
-    let label: String
-    let icon: LucideIconName
-    let danger: Bool
-    let disabled: Bool
-    let reason: String?
-    let run: () -> Void
-
-    init(
-        id: String,
-        label: String,
-        icon: LucideIconName,
-        danger: Bool = false,
-        disabled: Bool = false,
-        reason: String? = nil,
-        run: @escaping () -> Void
-    ) {
-        self.id = id
-        self.label = label
-        self.icon = icon
-        self.danger = danger
-        self.disabled = disabled
-        self.reason = reason
-        self.run = run
-    }
-}
-
 enum ProviderMenuMatrixBuilder {
     static func buildActions(
         provider: SessionProvider,
@@ -363,6 +335,12 @@ enum ProviderMenuMatrixBuilder {
         guard modifierFlags.intersection(disallowed).isEmpty else { return false }
         return keyCode == 120 || charactersIgnoringModifiers == "\u{F705}"
     }
+
+    /// Shift+F10, or the dedicated menu key of external keyboards.
+    static func shouldTriggerMenuKey(keyCode: UInt16, modifierFlags: NSEvent.ModifierFlags) -> Bool {
+        let pressed = modifierFlags.intersection([.command, .control, .option, .shift])
+        return (keyCode == 109 && pressed == .shift) || (keyCode == 110 && pressed.isEmpty)
+    }
 }
 
 struct WorkspaceKeyboardShortcutMonitorView: NSViewRepresentable {
@@ -370,18 +348,8 @@ struct WorkspaceKeyboardShortcutMonitorView: NSViewRepresentable {
     var onRenameSelected: () -> Bool
     var onEscapeClearSelection: () -> Bool
     var onBatchDelete: () -> Bool
-
-    init(
-        isModalOpen: Bool,
-        onRenameSelected: @escaping () -> Bool,
-        onEscapeClearSelection: @escaping () -> Bool,
-        onBatchDelete: @escaping () -> Bool
-    ) {
-        self.isModalOpen = isModalOpen
-        self.onRenameSelected = onRenameSelected
-        self.onEscapeClearSelection = onEscapeClearSelection
-        self.onBatchDelete = onBatchDelete
-    }
+    /// The row the keyboard currently addresses and the actions a right click there would offer.
+    var menuTarget: () -> (rowKey: String, actions: [SessionMenuAction])?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -459,6 +427,13 @@ struct WorkspaceKeyboardShortcutMonitorView: NSViewRepresentable {
             ) {
                 return parent.onBatchDelete()
             }
+            if ProviderMenuMatrixBuilder.shouldTriggerMenuKey(keyCode: event.keyCode, modifierFlags: flags) {
+                guard let target = parent.menuTarget(), !target.actions.isEmpty else { return false }
+                // A row scrolled out of the lazy list has no view; the menu then opens at the page centre.
+                let row = win.contentView.flatMap { SessionRowMenuNSView.find(rowKey: target.rowKey, in: $0) }
+                if let anchor = row ?? hostView { NativeMenu.popUp(target.actions, below: anchor) }
+                return true
+            }
             return false
         }
     }
@@ -528,479 +503,56 @@ struct DeletePathCodeBlockView: View {
     }
 }
 
-// MARK: - TaskMenu Popover
+// MARK: - Row Context Menu
 
-@MainActor
-final class AgentHubTaskMenuPresenter {
-    static let shared = AgentHubTaskMenuPresenter()
+/// Transparent layer that gives a sidebar row its context menu. It belongs to the row, so a right click
+/// acts on the row under the pointer rather than on the session open in the reader.
+struct SessionRowMenuArea: NSViewRepresentable {
+    let rowKey: String
+    let actions: () -> [SessionMenuAction]
 
-    private var activePanel: NSPanel?
-    private weak var parentWindow: NSWindow?
-    private weak var activeAnchorView: NSView?
-    private weak var suppressedToggleAnchorView: NSView?
-    private var suppressedToggleUntil: TimeInterval = 0
-    private weak var returnFocusResponder: NSResponder?
-    private var itemViews: [TaskMenuItemRowView] = []
-    private var focusedIndex: Int = -1
-    private var mouseDownMonitor: Any?
-    private var scrollMonitor: Any?
-    private var keyMonitor: Any?
-    private var windowObservers: [NSObjectProtocol] = []
-
-    private init() {}
-
-    func dismiss(restoreFocus: Bool = false) {
-        if let m = mouseDownMonitor { NSEvent.removeMonitor(m); mouseDownMonitor = nil }
-        if let s = scrollMonitor { NSEvent.removeMonitor(s); scrollMonitor = nil }
-        if let k = keyMonitor { NSEvent.removeMonitor(k); keyMonitor = nil }
-        for obs in windowObservers { NotificationCenter.default.removeObserver(obs) }
-        windowObservers.removeAll()
-
-        if let panel = activePanel {
-            parentWindow?.removeChildWindow(panel)
-            panel.orderOut(nil)
-        }
-        activePanel = nil
-        itemViews.removeAll()
-        focusedIndex = -1
-
-        if restoreFocus, let win = parentWindow, let resp = returnFocusResponder {
-            win.makeFirstResponder(resp)
-        }
-        activeAnchorView = nil
-        parentWindow = nil
-        returnFocusResponder = nil
+    func makeNSView(context: Context) -> SessionRowMenuNSView {
+        let view = SessionRowMenuNSView()
+        updateNSView(view, context: context)
+        return view
     }
 
-    func presentAtScreenTopLeft(
-        _ topLeftScreenPoint: NSPoint,
-        in hostWindow: NSWindow?,
-        returnFocus: NSResponder? = nil,
-        actions: [SessionMenuAction],
-        palette: DesignPalette
-    ) {
-        guard !actions.isEmpty else { return }
-        presentPrebuilt(
-            topLeftScreenPoint,
-            in: hostWindow,
-            returnFocus: returnFocus,
-            actions: actions,
-            palette: palette,
-            prebuilt: nil
-        )
-    }
-
-    private func presentPrebuilt(
-        _ topLeftScreenPoint: NSPoint,
-        in hostWindow: NSWindow?,
-        returnFocus: NSResponder? = nil,
-        actions: [SessionMenuAction],
-        palette: DesignPalette,
-        prebuilt: (NSView, [TaskMenuItemRowView], NSSize)?
-    ) {
-        guard !actions.isEmpty else { return }
-        dismiss(restoreFocus: false)
-
-        let targetWin = hostWindow ?? NSApp.keyWindow ?? NSApp.mainWindow
-        self.parentWindow = targetWin
-        self.returnFocusResponder = returnFocus ?? targetWin?.firstResponder
-
-        let (cardView, rows, size) = prebuilt ?? buildMenuCard(actions: actions, palette: palette)
-        self.itemViews = rows
-
-        let screenFrame = (targetWin?.screen ?? NSScreen.main)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let clampBounds = targetWin?.frame.intersection(screenFrame) ?? screenFrame
-        let effectiveBounds = (clampBounds.width >= size.width + 16 && clampBounds.height >= size.height + 16)
-            ? clampBounds
-            : screenFrame
-
-        let minX = effectiveBounds.minX + 8
-        let maxX = max(minX, effectiveBounds.maxX - size.width - 8)
-        let clampedX = min(max(topLeftScreenPoint.x, minX), maxX)
-
-        let desiredOriginY = topLeftScreenPoint.y - size.height
-        let minY = effectiveBounds.minY + 8
-        let maxY = max(minY, effectiveBounds.maxY - size.height - 8)
-        let clampedY = min(max(desiredOriginY, minY), maxY)
-
-        let panel = NSPanel(
-            contentRect: NSRect(x: clampedX, y: clampedY, width: size.width, height: size.height),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.level = .popUpMenu
-        panel.hidesOnDeactivate = true
-        panel.contentView = cardView
-
-        if let firstEnabled = rows.firstIndex(where: { !$0.menuAction.disabled }) {
-            setFocusedIndex(firstEnabled)
-        }
-
-        if let targetWin {
-            targetWin.addChildWindow(panel, ordered: .above)
-            let resignObs = NotificationCenter.default.addObserver(
-                forName: NSWindow.didResignKeyNotification,
-                object: targetWin,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor in self?.dismiss(restoreFocus: false) }
-            }
-            let resizeObs = NotificationCenter.default.addObserver(
-                forName: NSWindow.didResizeNotification,
-                object: targetWin,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor in self?.dismiss(restoreFocus: false) }
-            }
-            windowObservers = [resignObs, resizeObs]
-        }
-        panel.orderFront(nil)
-        activePanel = panel
-        installEventMonitors()
-    }
-
-    func presentBelowAnchorView(
-        _ anchorView: NSView,
-        rightAligned: Bool,
-        actions: [SessionMenuAction],
-        palette: DesignPalette
-    ) {
-        if suppressedToggleAnchorView === anchorView,
-           ProcessInfo.processInfo.systemUptime < suppressedToggleUntil
-        {
-            suppressedToggleAnchorView = nil
-            return
-        }
-        if activePanel != nil, activeAnchorView === anchorView {
-            dismiss(restoreFocus: true)
-            return
-        }
-        guard let win = anchorView.window, !actions.isEmpty else { return }
-        let rectInWin = anchorView.convert(anchorView.bounds, to: nil)
-        let rectOnScreen = win.convertToScreen(rectInWin)
-        let built = buildMenuCard(actions: actions, palette: palette)
-        let topLeftX = rightAligned ? (rectOnScreen.maxX - built.2.width) : rectOnScreen.minX
-        let topLeftY = rectOnScreen.minY - 4
-        presentPrebuilt(
-            NSPoint(x: topLeftX, y: topLeftY),
-            in: win,
-            returnFocus: anchorView,
-            actions: actions,
-            palette: palette,
-            prebuilt: built
-        )
-        activeAnchorView = anchorView
-    }
-
-    private func setFocusedIndex(_ next: Int) {
-        focusedIndex = next
-        for (idx, v) in itemViews.enumerated() {
-            v.isKeyboardFocused = (idx == next)
-        }
-    }
-
-    private func installEventMonitors() {
-        mouseDownMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] event in
-            guard let self, let panel = self.activePanel else { return event }
-            if event.window === panel {
-                return event
-            }
-            if event.type == .leftMouseDown,
-               let anchor = self.activeAnchorView,
-               let win = anchor.window,
-               event.window === win
-            {
-                let ptInAnchor = anchor.convert(event.locationInWindow, from: nil)
-                if anchor.bounds.insetBy(dx: -4, dy: -4).contains(ptInAnchor) {
-                    self.suppressedToggleAnchorView = anchor
-                    self.suppressedToggleUntil = ProcessInfo.processInfo.systemUptime + 0.35
-                }
-            }
-            // Outside click / right-click: close immediately AND pass event through in 1 click!
-            self.dismiss(restoreFocus: false)
-            return event
-        }
-
-        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel]) { [weak self] event in
-            guard let self, let panel = self.activePanel else { return event }
-            if event.window === panel {
-                return event
-            }
-            self.dismiss(restoreFocus: false)
-            return event
-        }
-
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            guard let self, self.activePanel != nil else { return event }
-            let enabledIndices = self.itemViews.enumerated().compactMap { $0.element.menuAction.disabled ? nil : $0.offset }
-            switch event.keyCode {
-            case 53: // Escape
-                self.dismiss(restoreFocus: true)
-                return nil
-            case 48: // Tab
-                self.dismiss(restoreFocus: true)
-                return nil
-            case 125: // ArrowDown
-                guard !enabledIndices.isEmpty else { return nil }
-                if let pos = enabledIndices.firstIndex(of: self.focusedIndex) {
-                    self.setFocusedIndex(enabledIndices[(pos + 1) % enabledIndices.count])
-                } else {
-                    self.setFocusedIndex(enabledIndices[0])
-                }
-                return nil
-            case 126: // ArrowUp
-                guard !enabledIndices.isEmpty else { return nil }
-                if let pos = enabledIndices.firstIndex(of: self.focusedIndex) {
-                    self.setFocusedIndex(enabledIndices[(pos + enabledIndices.count - 1) % enabledIndices.count])
-                } else if let last = enabledIndices.last {
-                    self.setFocusedIndex(last)
-                }
-                return nil
-            case 115: // Home
-                if let first = enabledIndices.first { self.setFocusedIndex(first) }
-                return nil
-            case 119: // End
-                if let last = enabledIndices.last { self.setFocusedIndex(last) }
-                return nil
-            case 36, 76, 49: // Return, Enter, Space
-                if self.focusedIndex >= 0,
-                   self.focusedIndex < self.itemViews.count,
-                   !self.itemViews[self.focusedIndex].menuAction.disabled
-                {
-                    let run = self.itemViews[self.focusedIndex].menuAction.run
-                    self.dismiss(restoreFocus: true)
-                    run()
-                }
-                return nil
-            default:
-                return event
-            }
-        }
-    }
-
-    private func buildMenuCard(
-        actions: [SessionMenuAction],
-        palette: DesignPalette
-    ) -> (NSView, [TaskMenuItemRowView], NSSize) {
-        let font = DesignFonts.nsBodyFont(size: 13, weight: .medium)
-        var maxTextW: CGFloat = 136
-        for act in actions {
-            let w = ceil((act.label as NSString).size(withAttributes: [.font: font]).width)
-            maxTextW = max(maxTextW, w)
-        }
-        let cardWidth = min(280, max(200, maxTextW + 58))
-        let itemWidth = cardWidth - 12
-        let rowHeight: CGFloat = 34
-        let rowsHeight: CGFloat = CGFloat(actions.count) * rowHeight
-        let rowGapsHeight: CGFloat = CGFloat(max(0, actions.count - 1)) * 2
-        let cardHeight: CGFloat = rowsHeight + rowGapsHeight + 12
-
-        let card = NSView(frame: NSRect(x: 0, y: 0, width: cardWidth, height: cardHeight))
-        card.wantsLayer = true
-        card.layer?.cornerRadius = 12
-        card.layer?.masksToBounds = true
-        card.layer?.backgroundColor = palette.elevated.nsColor.cgColor
-        card.layer?.borderWidth = 1
-        card.layer?.borderColor = palette.borderStrong.nsColor.cgColor
-
-        var rows: [TaskMenuItemRowView] = []
-        var yTop = cardHeight - 6
-        for act in actions {
-            yTop -= rowHeight
-            let row = TaskMenuItemRowView(
-                frame: NSRect(x: 6, y: yTop, width: itemWidth, height: rowHeight),
-                action: act,
-                palette: palette
-            ) { [weak self] in
-                self?.dismiss(restoreFocus: true)
-                act.run()
-            }
-            card.addSubview(row)
-            rows.append(row)
-            yTop -= 2
-        }
-        return (card, rows, NSSize(width: cardWidth, height: cardHeight))
+    func updateNSView(_ nsView: SessionRowMenuNSView, context: Context) {
+        nsView.rowKey = rowKey
+        nsView.actions = actions
     }
 }
 
-@MainActor
-private final class TaskMenuItemRowView: NSView {
-    let menuAction: SessionMenuAction
-    private let palette: DesignPalette
-    private let onInvoke: () -> Void
-    private var isHovered: Bool = false { didSet { refreshBackground() } }
-    var isKeyboardFocused: Bool = false { didSet { refreshBackground() } }
-    private var tracking: NSTrackingArea?
+final class SessionRowMenuNSView: NSView {
+    fileprivate(set) var rowKey = ""
+    fileprivate var actions: () -> [SessionMenuAction] = { [] }
 
-    init(
-        frame: NSRect,
-        action: SessionMenuAction,
-        palette: DesignPalette,
-        onInvoke: @escaping () -> Void
-    ) {
-        self.menuAction = action
-        self.palette = palette
-        self.onInvoke = onInvoke
-        super.init(frame: frame)
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        alphaValue = action.disabled ? 0.48 : 1.0
-        toolTip = action.reason
-
-        let fgColor = (action.danger ? palette.errFg : palette.textPrimary).nsColor
-        let iconColor = (action.danger ? palette.errFg : palette.textMuted).nsColor
-
-        let iconView = NSImageView(
-            image: LucideVectorCatalog.nsImage(for: action.icon, size: 15, color: iconColor)
-        )
-        iconView.frame = NSRect(x: 10, y: floor((frame.height - 15) * 0.5), width: 15, height: 15)
-        addSubview(iconView)
-
-        let lbl = NSTextField(labelWithString: action.label)
-        lbl.font = DesignFonts.nsBodyFont(size: 13, weight: .medium)
-        lbl.textColor = fgColor
-        lbl.lineBreakMode = .byTruncatingTail
-        let textH = ceil(lbl.fittingSize.height)
-        lbl.frame = NSRect(
-            x: 35,
-            y: floor((frame.height - textH) * 0.5),
-            width: max(40, frame.width - 45),
-            height: textH
-        )
-        addSubview(lbl)
-        refreshBackground()
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    private func refreshBackground() {
-        guard !menuAction.disabled, (isHovered || isKeyboardFocused) else {
-            layer?.backgroundColor = NSColor.clear.cgColor
-            return
-        }
-        layer?.backgroundColor = (menuAction.danger ? palette.errBg : palette.hover).nsColor.cgColor
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        tracking = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        if !menuAction.disabled { isHovered = true }
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isHovered = false
-    }
-
-    override func resetCursorRects() {
-        if !menuAction.disabled {
-            addCursorRect(bounds, cursor: .pointingHand)
-        }
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard !menuAction.disabled else { return }
-        onInvoke()
-    }
-}
-
-struct TaskMenuTriggerButton<Label: View>: View {
-    @Environment(\.agentHubPalette) private var palette
-    let rightAligned: Bool
-    let accessibilityLabel: String
-    let makeActions: () -> [SessionMenuAction]
-    @ViewBuilder let label: () -> Label
-    @State private var anchorView: NSView?
-
-    init(
-        rightAligned: Bool = false,
-        accessibilityLabel: String,
-        makeActions: @escaping () -> [SessionMenuAction],
-        @ViewBuilder label: @escaping () -> Label
-    ) {
-        self.rightAligned = rightAligned
-        self.accessibilityLabel = accessibilityLabel
-        self.makeActions = makeActions
-        self.label = label
-    }
-
-    var body: some View {
-        Button {
-            guard let rawAnchor = anchorView else { return }
-            let resolved = MenuAnchorProbeNSView.resolveAnchorView(rawAnchor)
-            AgentHubTaskMenuPresenter.shared.presentBelowAnchorView(
-                resolved,
-                rightAligned: rightAligned,
-                actions: makeActions(),
-                palette: palette
-            )
-        } label: {
-            label()
-                .background(MenuAnchorProbeNSView(capturedView: $anchorView))
-        }
-        .buttonStyle(PlainHitButtonStyle())
-        .accessibilityLabel(accessibilityLabel)
-    }
-}
-
-private struct SessionRowRightClickCaptureRepresentable: NSViewRepresentable {
-    var onSecondaryTrigger: (NSPoint, NSView) -> Void
-
-    func makeNSView(context: Context) -> SessionRowRightClickCaptureNSView {
-        let v = SessionRowRightClickCaptureNSView()
-        v.onSecondaryTrigger = onSecondaryTrigger
-        return v
-    }
-
-    func updateNSView(_ nsView: SessionRowRightClickCaptureNSView, context: Context) {
-        nsView.onSecondaryTrigger = onSecondaryTrigger
-    }
-}
-
-private final class SessionRowRightClickCaptureNSView: NSView {
-    var onSecondaryTrigger: ((NSPoint, NSView) -> Void)?
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard bounds.contains(point), let ev = NSApp.currentEvent else { return nil }
-        if ev.type == .rightMouseDown || ev.type == .rightMouseUp {
-            return self
-        }
-        if (ev.type == .leftMouseDown || ev.type == .leftMouseUp) && ev.modifierFlags.contains(.control) {
-            return self
+    static func find(rowKey: String, in root: NSView) -> SessionRowMenuNSView? {
+        if let row = root as? SessionRowMenuNSView, row.rowKey == rowKey { return row }
+        for child in root.subviews {
+            if let hit = find(rowKey: rowKey, in: child) { return hit }
         }
         return nil
     }
 
-    override func rightMouseDown(with event: NSEvent) {
-        onSecondaryTrigger?(NSEvent.mouseLocation, self)
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // `point` is in the superview's coordinates.
+        guard frame.contains(point), let event = NSApp.currentEvent else { return nil }
+        switch event.type {
+        case .rightMouseDown, .rightMouseUp: return self
+        case .leftMouseDown, .leftMouseUp: return event.modifierFlags.contains(.control) ? self : nil
+        default: return nil
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let current = actions()
+        return current.isEmpty ? nil : NativeMenu.build(current)
     }
 
     override func mouseDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.control) {
-            onSecondaryTrigger?(NSEvent.mouseLocation, self)
-            return
-        }
-        super.mouseDown(with: event)
+        guard event.modifierFlags.contains(.control) else { return super.mouseDown(with: event) }
+        if let menu = menu(for: event) { NSMenu.popUpContextMenu(menu, with: event, for: self) }
     }
 }
 
@@ -1023,12 +575,9 @@ struct RenameableSessionRowView: View {
     let canRename: Bool
     let renameBlockReason: String?
     var externalRenameRequestId: Int = 0
-    var rowMenuActions: [SessionMenuAction] = []
-    var batchMenuActions: [SessionMenuAction] = []
-    var hasRowMenu: Bool = true
     var batchSelectedCount: Int = 0
-    var makeRowMenuActions: (() -> [SessionMenuAction])? = nil
-    var makeBatchMenuActions: (() -> [SessionMenuAction])? = nil
+    let rowMenuActions: () -> [SessionMenuAction]
+    let batchMenuActions: () -> [SessionMenuAction]
     let onRowClick: (SessionClick) -> Void
     let onRename: ((String) async throws -> Void)?
 
@@ -1050,12 +599,9 @@ struct RenameableSessionRowView: View {
         canRename: Bool,
         renameBlockReason: String?,
         externalRenameRequestId: Int = 0,
-        rowMenuActions: [SessionMenuAction] = [],
-        batchMenuActions: [SessionMenuAction] = [],
-        hasRowMenu: Bool = true,
         batchSelectedCount: Int = 0,
-        makeRowMenuActions: (() -> [SessionMenuAction])? = nil,
-        makeBatchMenuActions: (() -> [SessionMenuAction])? = nil,
+        rowMenuActions: @autoclosure @escaping () -> [SessionMenuAction],
+        batchMenuActions: @autoclosure @escaping () -> [SessionMenuAction],
         onRowClick: @escaping (SessionClick) -> Void,
         onRename: ((String) async throws -> Void)?
     ) {
@@ -1076,12 +622,9 @@ struct RenameableSessionRowView: View {
         self.canRename = canRename
         self.renameBlockReason = renameBlockReason
         self.externalRenameRequestId = externalRenameRequestId
+        self.batchSelectedCount = batchSelectedCount
         self.rowMenuActions = rowMenuActions
         self.batchMenuActions = batchMenuActions
-        self.hasRowMenu = hasRowMenu
-        self.batchSelectedCount = batchSelectedCount
-        self.makeRowMenuActions = makeRowMenuActions
-        self.makeBatchMenuActions = makeBatchMenuActions
         self.onRowClick = onRowClick
         self.onRename = onRename
     }
@@ -1093,19 +636,15 @@ struct RenameableSessionRowView: View {
     @State private var failedDraft: String?
     @State private var isRowHovered: Bool = false
 
-    private func resolvedRowActions() -> [SessionMenuAction] {
-        makeRowMenuActions?() ?? rowMenuActions
-    }
-
-    private func resolvedBatchActions() -> [SessionMenuAction] {
-        makeBatchMenuActions?() ?? batchMenuActions
+    /// While selecting, only a multi-selected row offers a menu, and it acts on the whole selection.
+    private func contextMenuActions() -> [SessionMenuAction] {
+        if disabled { return [] }
+        if multiSelected && batchSelectedCount >= 2 { return batchMenuActions() }
+        return selecting ? [] : rowMenuActions()
     }
 
     var body: some View {
-        let effectiveBatchAvailable = makeBatchMenuActions != nil ? (batchSelectedCount >= 2) : !batchMenuActions.isEmpty
-        let useBatchMenu = multiSelected && effectiveBatchAvailable
-        let suppressSingleEllipsis = (selecting && !useBatchMenu) || multiSelected
-        let showRowEllipsis = !suppressSingleEllipsis && !disabled && (makeRowMenuActions != nil ? hasRowMenu : !rowMenuActions.isEmpty)
+        let hidesEllipsis = selecting || multiSelected
 
         VStack(alignment: .leading, spacing: 4) {
             if editing {
@@ -1230,7 +769,7 @@ struct RenameableSessionRowView: View {
                         }
                         .padding(.vertical, 9)
                         .padding(.leading, 11)
-                        .padding(.trailing, suppressSingleEllipsis ? 11 : 34)
+                        .padding(.trailing, hidesEllipsis ? 11 : 34)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                     }
@@ -1240,28 +779,10 @@ struct RenameableSessionRowView: View {
                         cornerRadius: 10
                     ))
                     .disabled(disabled)
-                    .overlay(
-                        SessionRowRightClickCaptureRepresentable { screenPoint, view in
-                            guard !disabled else { return }
-                            if selecting && !useBatchMenu { return }
-                            let actions = useBatchMenu ? resolvedBatchActions() : resolvedRowActions()
-                            guard !actions.isEmpty else { return }
-                            AgentHubTaskMenuPresenter.shared.presentAtScreenTopLeft(
-                                screenPoint,
-                                in: view.window,
-                                returnFocus: view,
-                                actions: actions,
-                                palette: palette
-                            )
-                        }
-                    )
+                    .overlay(SessionRowMenuArea(rowKey: sessionKey, actions: contextMenuActions))
 
-                    if showRowEllipsis {
-                        TaskMenuTriggerButton(
-                            rightAligned: false,
-                            accessibilityLabel: "线程操作",
-                            makeActions: { resolvedRowActions() }
-                        ) {
+                    if !hidesEllipsis && !disabled {
+                        AnchoredMenuButton(accessibilityLabel: "线程操作", actions: rowMenuActions) {
                             LucideIcon(.moreHorizontal, size: 17)
                                 .foregroundStyle(palette.textMuted.color)
                                 .frame(width: 28, height: 28)
@@ -1294,7 +815,6 @@ struct RenameableSessionRowView: View {
             if isSel {
                 editing = false
                 errorText = nil
-                if !useBatchMenu { AgentHubTaskMenuPresenter.shared.dismiss() }
             }
         }
         .onChange(of: multiSelected) { isMulti in
@@ -1431,19 +951,7 @@ struct ProjectWorkspaceGroupHeaderView: View {
         .onHover { hovered = $0 }
         .help(fullPath ?? displayName)
         .accessibilityLabel("\(displayName)，\(count) 个会话")
-        .overlay(
-            SessionRowRightClickCaptureRepresentable { screenPoint, view in
-                let actions = buildContextActions()
-                guard !actions.isEmpty else { return }
-                AgentHubTaskMenuPresenter.shared.presentAtScreenTopLeft(
-                    screenPoint,
-                    in: view.window,
-                    returnFocus: view,
-                    actions: actions,
-                    palette: palette
-                )
-            }
-        )
+        .overlay(SessionRowMenuArea(rowKey: fullPath ?? displayName, actions: buildContextActions))
     }
 
     @ViewBuilder
@@ -1630,37 +1138,34 @@ enum WorkspaceFilterMenuBuilder {
         idPrefix: String = "ws-filter",
         onSelect: @escaping (ProjectWorkspaceFilter) -> Void
     ) -> [SessionMenuAction] {
-        var actions: [SessionMenuAction] = [
+        var actions = [
             SessionMenuAction(
                 id: "\(idPrefix)-all",
                 label: "全部工作区",
-                icon: currentFilter == .all ? .check : .folderGit2,
+                selected: currentFilter == .all,
                 run: { onSelect(.all) }
-            )
+            ),
         ]
-        if case let .workspace(selectedKey, includeSub) = currentFilter,
-           selectedKey.path != nil
-        {
-            actions.append(SessionMenuAction(
-                id: "\(idPrefix)-sub-toggle",
-                label: includeSub ? "包含子目录：已开启" : "包含子目录：已关闭",
-                icon: includeSub ? .check : .gitFork,
-                run: {
-                    onSelect(.workspace(selectedKey, includeSubdirectories: !includeSub))
-                }
-            ))
-        }
-        for group in groups {
-            let isSelected = (currentFilter.selectedKey == group.key)
+        for (index, group) in groups.enumerated() {
             actions.append(SessionMenuAction(
                 id: "\(idPrefix)-\(group.id)",
                 label: "\(group.displayName) (\(group.items.count))",
-                icon: isSelected ? .check : .folderOpen,
+                selected: currentFilter.selectedKey == group.key,
+                startsSection: index == 0,
                 reason: group.fullPath,
                 run: {
                     let keepSub = currentFilter.includeSubdirectories && group.key.path != nil
                     onSelect(.workspace(group.key, includeSubdirectories: keepSub))
                 }
+            ))
+        }
+        if case let .workspace(selectedKey, includeSub) = currentFilter, selectedKey.path != nil {
+            actions.append(SessionMenuAction(
+                id: "\(idPrefix)-sub-toggle",
+                label: "包含子目录",
+                selected: includeSub,
+                startsSection: true,
+                run: { onSelect(.workspace(selectedKey, includeSubdirectories: !includeSub)) }
             ))
         }
         return actions
@@ -1678,11 +1183,7 @@ struct WorkspaceSidebarFilterMenuButton: View {
     }
 
     var body: some View {
-        TaskMenuTriggerButton(
-            rightAligned: true,
-            accessibilityLabel: "筛选工作区",
-            makeActions: makeActions
-        ) {
+        AnchoredMenuButton(alignRight: true, accessibilityLabel: "筛选工作区", actions: makeActions) {
             LucideIcon(.slidersHorizontal, size: 14)
                 .foregroundStyle((isFiltered ? palette.accent : palette.textMuted).color)
                 .frame(width: 25, height: 25)

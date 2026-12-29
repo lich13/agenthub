@@ -280,6 +280,17 @@ struct UnifiedProviderWorkspaceView: View {
                             guard model.provider != .grokbot, !model.batchBusy, sel.selecting, !sel.keys.isEmpty else { return false }
                             Task { await model.prepareBatch(operation: .delete, keys: sel.keys, partition: part) }
                             return true
+                        },
+                        menuTarget: {
+                            guard !model.batchBusy else { return nil }
+                            let part = model.activeSelectionPartition
+                            let sel = model.partitionedSelection.state(for: part)
+                            if sel.selecting {
+                                return sel.keys.last.map { ($0, buildBatchMenuActions(partition: part)) }
+                            }
+                            return model.selectedItem.map {
+                                ($0.sessionKey, buildMenuActionsForItem($0, isHeaderMenu: false))
+                            }
                         }
                     )
                 }
@@ -338,10 +349,7 @@ struct UnifiedProviderWorkspaceView: View {
         .onChange(of: model.archivedOpen) { isOpen in
             model.partitionedSelection.setArchivedOpen(isOpen)
             if !isOpen && model.batchTargetPartition == .archived {
-                model.batchPreview = nil
-                model.batchResult = nil
-                model.batchPrepareError = nil
-                model.batchExecuteError = nil
+                model.clearBatchFeedback()
             }
         }
         .onChange(of: model.selectedItem?.sessionKey) { _ in
@@ -616,10 +624,7 @@ struct UnifiedProviderWorkspaceView: View {
                     onSelectAll: model.selectAllVisible,
                     onClear: {
                         model.partitionedSelection.clear(partition: activePart)
-                        model.batchPreview = nil
-                        model.batchResult = nil
-                        model.batchPrepareError = nil
-                        model.batchExecuteError = nil
+                        model.clearBatchFeedback()
                     },
                     onPrepareOperation: { op in
                         Task { await model.prepareBatch(operation: op, keys: activeSel.keys, partition: activePart) }
@@ -667,29 +672,9 @@ struct UnifiedProviderWorkspaceView: View {
             canRename: item.canRename,
             renameBlockReason: item.renameBlockReason,
             externalRenameRequestId: model.renameRequestSeqByKey[item.sessionKey, default: 0],
-            hasRowMenu: true,
             batchSelectedCount: partState.keys.count,
-            makeRowMenuActions: {
-                buildMenuActionsForItem(item, isHeaderMenu: false)
-            },
-            makeBatchMenuActions: {
-                let currentState = model.partitionedSelection.state(for: partition)
-                return ProviderMenuMatrixBuilder.buildBatchContextMenuActions(
-                    selectedCount: currentState.keys.count,
-                    operations: model.batchOperations(for: partition),
-                    busy: model.batchBusy,
-                    onPrepare: { op in
-                        Task { await model.prepareBatch(operation: op, keys: currentState.keys, partition: partition) }
-                    },
-                    onClear: {
-                        model.partitionedSelection.clear(partition: partition)
-                        model.batchPreview = nil
-                        model.batchResult = nil
-                        model.batchPrepareError = nil
-                        model.batchExecuteError = nil
-                    }
-                )
-            },
+            rowMenuActions: buildMenuActionsForItem(item, isHeaderMenu: false),
+            batchMenuActions: buildBatchMenuActions(partition: partition),
             onRowClick: { click in
                 if model.provider == .grokbot {
                     if !(click.ctrlKey && click.detail != 0) {
@@ -709,10 +694,7 @@ struct UnifiedProviderWorkspaceView: View {
                     activeKey: model.selectedItem?.sessionKey
                 )
                 if !(click.ctrlKey && click.detail != 0) {
-                    model.batchPreview = nil
-                    model.batchResult = nil
-                    model.batchPrepareError = nil
-                    model.batchExecuteError = nil
+                    model.clearBatchFeedback()
                 }
                 if shouldOpen {
                     model.selectedKey = item.sessionKey
@@ -761,10 +743,10 @@ struct UnifiedProviderWorkspaceView: View {
                             },
                             onCancelInlineRename: { model.headerInlineRename = false }
                         ) {
-                            TaskMenuTriggerButton(
-                                rightAligned: true,
+                            AnchoredMenuButton(
+                                alignRight: true,
                                 accessibilityLabel: "会话菜单",
-                                makeActions: { buildMenuActionsForItem(item, isHeaderMenu: true) }
+                                actions: { buildMenuActionsForItem(item, isHeaderMenu: true) }
                             ) {
                                 LucideIcon(.moreHorizontal, size: 18)
                                     .foregroundStyle(palette.textMuted.color)
@@ -1116,6 +1098,20 @@ struct UnifiedProviderWorkspaceView: View {
                 }
             }
         }
+    }
+
+    private func buildBatchMenuActions(partition: SessionSelectionPartition) -> [SessionMenuAction] {
+        let keys = model.partitionedSelection.state(for: partition).keys
+        return ProviderMenuMatrixBuilder.buildBatchContextMenuActions(
+            selectedCount: keys.count,
+            operations: model.batchOperations(for: partition),
+            busy: model.batchBusy,
+            onPrepare: { op in Task { await model.prepareBatch(operation: op, keys: keys, partition: partition) } },
+            onClear: {
+                model.partitionedSelection.clear(partition: partition)
+                model.clearBatchFeedback()
+            }
+        )
     }
 
     private func buildMenuActionsForItem(_ item: UnifiedSessionSummaryItem, isHeaderMenu: Bool) -> [SessionMenuAction] {

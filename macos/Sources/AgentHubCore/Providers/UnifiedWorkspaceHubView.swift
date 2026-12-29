@@ -843,6 +843,17 @@ struct UnifiedWorkspaceHubView: View {
                     guard !hubModel.batchBusy, sel.selecting, !sel.keys.isEmpty else { return false }
                     Task { await hubModel.prepareBatch(operation: .delete, compositeKeys: sel.keys, partition: part) }
                     return true
+                },
+                menuTarget: {
+                    guard !hubModel.batchBusy else { return nil }
+                    let part = hubModel.activeSelectionPartition
+                    let sel = hubModel.partitionedSelection.state(for: part)
+                    if sel.selecting {
+                        return sel.keys.last.map { ($0, buildBatchMenuActions(partition: part)) }
+                    }
+                    return hubModel.selectedEntry.map {
+                        ($0.compositeKey, buildRowMenuActions($0, partition: $0.item.archived ? .archived : .active))
+                    }
                 }
             )
             .frame(width: 0, height: 0)
@@ -1087,26 +1098,9 @@ struct UnifiedWorkspaceHubView: View {
             canRename: item.canRename,
             renameBlockReason: item.renameBlockReason,
             externalRenameRequestId: hubModel.renameRequestSeqByKey[entry.compositeKey, default: 0],
-            hasRowMenu: true,
             batchSelectedCount: partState.keys.count,
-            makeRowMenuActions: {
-                buildRowMenuActions(entry, partition: partition)
-            },
-            makeBatchMenuActions: {
-                let currentState = hubModel.partitionedSelection.state(for: partition)
-                return ProviderMenuMatrixBuilder.buildBatchContextMenuActions(
-                    selectedCount: currentState.keys.count,
-                    operations: hubModel.batchOperations(for: partition),
-                    busy: hubModel.batchBusy,
-                    onPrepare: { op in
-                        Task { await hubModel.prepareBatch(operation: op, compositeKeys: currentState.keys, partition: partition) }
-                    },
-                    onClear: {
-                        hubModel.partitionedSelection.clear(partition: partition)
-                        hubModel.clearBatchFeedback()
-                    }
-                )
-            },
+            rowMenuActions: buildRowMenuActions(entry, partition: partition),
+            batchMenuActions: buildBatchMenuActions(partition: partition),
             onRowClick: { click in
                 guard !hubModel.batchBusy else { return }
                 let visible = (partition == .archived)
@@ -1128,6 +1122,22 @@ struct UnifiedWorkspaceHubView: View {
             },
             onRename: { nextTitle in
                 try await hubModel.performRename(entry: entry, newTitle: nextTitle)
+            }
+        )
+    }
+
+    private func buildBatchMenuActions(partition: SessionSelectionPartition) -> [SessionMenuAction] {
+        let keys = hubModel.partitionedSelection.state(for: partition).keys
+        return ProviderMenuMatrixBuilder.buildBatchContextMenuActions(
+            selectedCount: keys.count,
+            operations: hubModel.batchOperations(for: partition),
+            busy: hubModel.batchBusy,
+            onPrepare: { op in
+                Task { await hubModel.prepareBatch(operation: op, compositeKeys: keys, partition: partition) }
+            },
+            onClear: {
+                hubModel.partitionedSelection.clear(partition: partition)
+                hubModel.clearBatchFeedback()
             }
         )
     }

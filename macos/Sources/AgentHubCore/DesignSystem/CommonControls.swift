@@ -981,49 +981,98 @@ struct UnevenTopAccentBar: View {
     }
 }
 
-// MARK: - Custom-Styled Button Popping Up Native NSMenu Without NSPopUpButton '⌄' Chevron Hijack
+// MARK: - Native Menus
 
-struct NativeMenuEntry: Identifiable {
+struct SessionMenuAction: Identifiable {
     let id: String
-    let title: String
-    var disabled: Bool
-    var isSeparator: Bool
-    var isSelected: Bool = false
-    var action: () -> Void
+    let label: String
+    let icon: LucideIconName?
+    let danger: Bool
+    let disabled: Bool
+    let selected: Bool
+    /// Starts a new separator-delimited section; destructive entries always get their own.
+    let startsSection: Bool
+    /// Why the entry is disabled, or detail its label leaves out. Shown as the item's tooltip.
+    let reason: String?
+    let run: () -> Void
 
-    init(id: String, title: String, disabled: Bool = false, selected: Bool = false, action: @escaping () -> Void) {
+    init(
+        id: String,
+        label: String,
+        icon: LucideIconName? = nil,
+        danger: Bool = false,
+        disabled: Bool = false,
+        selected: Bool = false,
+        startsSection: Bool = false,
+        reason: String? = nil,
+        run: @escaping () -> Void
+    ) {
         self.id = id
-        self.title = title
+        self.label = label
+        self.icon = icon
+        self.danger = danger
         self.disabled = disabled
-        self.isSelected = selected
-        self.isSeparator = false
-        self.action = action
-    }
-
-    static func separator(_ id: String = UUID().uuidString) -> NativeMenuEntry {
-        NativeMenuEntry(id: id, title: "", disabled: true, isSeparator: true, action: {})
-    }
-
-    private init(id: String, title: String, disabled: Bool, isSeparator: Bool, action: @escaping () -> Void) {
-        self.id = id
-        self.title = title
-        self.disabled = disabled
-        self.isSeparator = isSeparator
-        self.action = action
+        self.selected = selected
+        self.startsSection = startsSection
+        self.reason = reason
+        self.run = run
     }
 }
 
 @MainActor
-private final class MenuTargetRelay: NSObject {
-    let entries: [NativeMenuEntry]
-
-    init(entries: [NativeMenuEntry]) {
-        self.entries = entries
+enum NativeMenu {
+    static func build(_ actions: [SessionMenuAction]) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for (index, action) in actions.enumerated() {
+            if index > 0, action.startsSection || action.danger != actions[index - 1].danger {
+                menu.addItem(.separator())
+            }
+            menu.addItem(NativeMenuItem(action))
+        }
+        return menu
     }
 
-    @objc func invokeEntry(_ sender: NSMenuItem) {
-        guard entries.indices.contains(sender.tag) else { return }
-        entries[sender.tag].action()
+    /// Runs the menu to completion; AppKit keeps it on screen and leaves the first responder alone.
+    static func popUp(_ actions: [SessionMenuAction], below anchor: NSView, alignRight: Bool = false) {
+        guard !actions.isEmpty, anchor.window != nil else { return }
+        let menu = build(actions)
+        let y: CGFloat = anchor.isFlipped ? anchor.bounds.maxY + 4 : -4
+        let x: CGFloat = alignRight ? anchor.bounds.maxX - menu.size.width : 0
+        menu.popUp(positioning: nil, at: NSPoint(x: x, y: y), in: anchor)
+    }
+}
+
+@MainActor
+private final class NativeMenuItem: NSMenuItem {
+    private let run: () -> Void
+
+    init(_ action: SessionMenuAction) {
+        run = action.run
+        super.init(title: action.label, action: #selector(invoke), keyEquivalent: "")
+        target = self
+        identifier = NSUserInterfaceItemIdentifier(action.id)
+        isEnabled = !action.disabled
+        state = action.selected ? .on : .off
+        toolTip = action.reason
+        if let icon = action.icon {
+            image = Self.image(for: icon, danger: action.danger && !action.disabled)
+        }
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func invoke() { run() }
+
+    /// Template images follow the menu's own colors, highlight included; only an enabled destructive entry is tinted.
+    private static func image(for icon: LucideIconName, danger: Bool) -> NSImage? {
+        let image = LucideVectorCatalog.nsImage(for: icon, size: 15, color: danger ? .systemRed : .black)
+        guard !danger, let template = image.copy() as? NSImage else { return image }
+        template.isTemplate = true
+        return template
     }
 }
 
@@ -1067,65 +1116,29 @@ struct MenuAnchorProbeNSView: NSViewRepresentable {
     }
 }
 
+/// Button that opens a native menu below its label. `NSPopUpButton` would add its own chevron and bezel.
 struct AnchoredMenuButton<Label: View>: View {
-    let entries: [NativeMenuEntry]
-    var alignRight: Bool
-    var accessibilityLabel: String?
+    var alignRight: Bool = false
+    let accessibilityLabel: String
+    let actions: () -> [SessionMenuAction]
     @ViewBuilder let label: () -> Label
 
     @State private var anchorView: NSView?
-    @State private var activeRelay: MenuTargetRelay?
-
-    init(
-        entries: [NativeMenuEntry],
-        alignRight: Bool = false,
-        accessibilityLabel: String? = nil,
-        @ViewBuilder label: @escaping () -> Label
-    ) {
-        self.entries = entries
-        self.alignRight = alignRight
-        self.accessibilityLabel = accessibilityLabel
-        self.label = label
-    }
 
     var body: some View {
         Button {
-            popMenu()
+            guard let anchorView else { return }
+            NativeMenu.popUp(
+                actions(),
+                below: MenuAnchorProbeNSView.resolveAnchorView(anchorView),
+                alignRight: alignRight
+            )
         } label: {
             label()
                 .background(MenuAnchorProbeNSView(capturedView: $anchorView))
         }
         .buttonStyle(PlainHitButtonStyle())
-        .accessibilityLabel(accessibilityLabel ?? "菜单")
-    }
-
-    @MainActor
-    private func popMenu() {
-        guard !entries.isEmpty else { return }
-        let relay = MenuTargetRelay(entries: entries)
-        activeRelay = relay
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        for (idx, item) in entries.enumerated() {
-            if item.isSeparator {
-                menu.addItem(.separator())
-                continue
-            }
-            let mi = NSMenuItem(title: item.title, action: #selector(MenuTargetRelay.invokeEntry(_:)), keyEquivalent: "")
-            mi.target = relay
-            mi.tag = idx
-            mi.state = item.isSelected ? .on : .off
-            mi.isEnabled = !item.disabled
-            menu.addItem(mi)
-        }
-        if let rawAnchor = anchorView, rawAnchor.window != nil {
-            let resolved = MenuAnchorProbeNSView.resolveAnchorView(rawAnchor)
-            let y: CGFloat = resolved.isFlipped ? resolved.bounds.maxY + 4 : -4
-            let x: CGFloat = alignRight ? (resolved.bounds.maxX - menu.size.width) : 0
-            menu.popUp(positioning: nil, at: NSPoint(x: x, y: y), in: resolved)
-        } else {
-            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
-        }
+        .accessibilityLabel(accessibilityLabel)
     }
 }
 

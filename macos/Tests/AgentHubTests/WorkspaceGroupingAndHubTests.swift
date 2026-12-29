@@ -443,12 +443,11 @@ final class WorkspaceGroupingAndHubTests: XCTestCase {
             groupedWin.orderOut(nil)
         }
 
-        // Render UnifiedWorkspaceHubView with active batch confirmation dialog + archived drawer expanded in Light & Dark,
-        // and verify right-aligned TaskMenuTriggerButton anchor geometry.
+        // Render UnifiedWorkspaceHubView with active batch confirmation dialog + archived drawer expanded in Light & Dark.
         hub.archivedOpen = true
-        for (scheme, appearance, modalName, menuName) in [
-            (ColorSchemeKind.light, NSAppearance.Name.aqua, "hub-confirm-modal-light.png", "hub-filter-menu-light.png"),
-            (ColorSchemeKind.dark, NSAppearance.Name.darkAqua, "hub-confirm-modal-dark.png", "hub-filter-menu-dark.png"),
+        for (scheme, appearance, modalName) in [
+            (ColorSchemeKind.light, NSAppearance.Name.aqua, "hub-confirm-modal-light.png"),
+            (ColorSchemeKind.dark, NSAppearance.Name.darkAqua, "hub-confirm-modal-dark.png"),
         ] {
             let pal = DesignPalette.resolve(scheme: scheme, workspace: .workspaces)
             let modalWin = UnconstrainedOffscreenWindow(
@@ -489,54 +488,6 @@ final class WorkspaceGroupingAndHubTests: XCTestCase {
                     try png.write(to: url)
                 }
             }
-
-            // Verify right-aligned menu presentation below the real MenuAnchorProbeNSView header button anchor
-            func findFilterMenuAnchor(_ view: NSView) -> NSView? {
-                if String(reflecting: type(of: view)).contains("MenuAnchorProbeNSView") {
-                    return view
-                }
-                for sub in view.subviews {
-                    if let found = findFilterMenuAnchor(sub) {
-                        return found
-                    }
-                }
-                return nil
-            }
-            let anchorButton = try XCTUnwrap(findFilterMenuAnchor(modalHost), "Expected MenuAnchorProbeNSView in UnifiedWorkspaceHubView header")
-            let filterActions = [
-                SessionMenuAction(id: "all", label: "全部工作区", icon: .check, run: {}),
-                SessionMenuAction(id: "sub", label: "包含子目录：已开启", icon: .check, run: {}),
-                SessionMenuAction(id: "ws1", label: "repos/AgentHub (3)", icon: .folderOpen, reason: "/workspace/repos/AgentHub", run: {}),
-            ]
-            AgentHubTaskMenuPresenter.shared.presentBelowAnchorView(
-                anchorButton,
-                rightAligned: true,
-                actions: filterActions,
-                palette: pal
-            )
-            try await Task.sleep(nanoseconds: 60_000_000)
-            if let panel = modalWin.childWindows?.first, let menuView = panel.contentView {
-                let anchorScreen = modalWin.convertToScreen(anchorButton.convert(anchorButton.bounds, to: nil))
-                XCTAssertEqual(panel.frame.maxX, anchorScreen.maxX, accuracy: 1.5, "Right-aligned menu maxX must align with anchor button maxX")
-                if let rep = menuView.bitmapImageRepForCachingDisplay(in: menuView.bounds) {
-                    menuView.cacheDisplay(in: menuView.bounds, to: rep)
-                    assertRegionHasForegroundPixels(
-                        rep: rep,
-                        rect: menuView.bounds,
-                        background: pal.elevated,
-                        label: "hub-filter-menu-\(scheme)"
-                    )
-                    if let outDir, !outDir.isEmpty,
-                       let png = rep.representation(using: .png, properties: [:])
-                    {
-                        let url = URL(fileURLWithPath: outDir).appendingPathComponent(menuName)
-                        try png.write(to: url)
-                    }
-                }
-            } else {
-                XCTFail("Expected child menu panel to be presented for \(scheme)")
-            }
-            AgentHubTaskMenuPresenter.shared.dismiss()
             modalWin.orderOut(nil)
         }
     }
@@ -754,6 +705,109 @@ final class WorkspaceGroupingAndHubTests: XCTestCase {
         XCTAssertEqual(codex.activeItems.first?.sessionKey, "th-2", "The fixture must really reorder the list")
         XCTAssertEqual(hub.selectedEntry?.compositeKey, "codex::th-1")
         XCTAssertEqual(codex.selectedItem?.sessionKey, "th-1")
+    }
+
+    @MainActor
+    func testRowMenuActsOnItsOwnSessionAndDeletesOnlyAfterConfirmation() async throws {
+        let suite = "com.lich13.agenthub.row-menu.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = MockRuntimeTransport { cmd, args in
+            switch cmd {
+            case "remote.get":
+                return Data(#"{"target":"local","revision":0,"sshHost":null,"configured":false,"machines":[]}"#.utf8)
+            case "system.capabilities":
+                return protocol2CapabilitiesFixture(remote: false)
+            case "threads.list":
+                return Data(#"""
+                [
+                  {"id":"th-1","title":"打开的会话","status":"Recent","message_count":2,"cwd":"/workspace/repo","updated_at":"2026-11-24T12:00:00Z"},
+                  {"id":"th-2","title":"另一会话","status":"Recent","message_count":2,"cwd":"/workspace/repo","updated_at":"2026-11-24T11:00:00Z"}
+                ]
+                """#.utf8)
+            case "sessions.bulkPreview":
+                XCTAssertTrue(args.contains("th-2") && !args.contains("th-1"), "The menu must target the clicked row")
+                return Data(#"{"provider":"codex","operation":"delete","items":[{"sessionKey":"th-2","id":"th-2","title":"另一会话","paths":["/workspace/r2.jsonl"],"fileCount":1,"bytes":5,"allowed":true}]}"#.utf8)
+            default:
+                return Data("null".utf8)
+            }
+        }
+        let store = RuntimeConnectionStore(transport: transport, defaults: defaults)
+        await store.bootstrap()
+        let model = ProviderWorkspaceStore(store: store, workspace: .codex)
+        await model.fetchSessionList()
+        XCTAssertEqual(model.selectedItem?.sessionKey, "th-1")
+
+        let win = UnconstrainedOffscreenWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 640),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let host = NSHostingView(rootView: UnifiedProviderWorkspaceView(model: model, scheme: .light).frame(width: 1000, height: 640))
+        win.contentView = host
+        win.orderBack(nil)
+        defer { win.orderOut(nil) }
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        let row = try XCTUnwrap(SessionRowMenuNSView.find(rowKey: "th-2", in: host))
+        let click = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        let menu = try XCTUnwrap(row.menu(for: click))
+        let focusBefore = win.firstResponder
+        menu.performActionForItem(at: menu.indexOfItem(withTitle: "永久删除"))
+        for _ in 0 ..< 50 where model.batchPreview == nil {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(model.batchPreview?.items.map(\.sessionKey), ["th-2"])
+        XCTAssertEqual(model.selectedItem?.sessionKey, "th-1", "A menu on another row must not open it")
+        XCTAssertTrue(win.firstResponder === focusBefore)
+        XCTAssertFalse(transport.recordedCalls.contains { $0.command == "sessions.bulkExecute" }, "Deleting still needs one confirmation")
+
+        // While selecting, a row outside the selection has no menu; selected rows share the batch menu.
+        model.batchPreview = nil
+        model.partitionedSelection.setState(SessionSelectionEngine.add(SessionSelectionState(scope: model.partitionedSelection.active.scope), keys: ["th-1"]), for: .active)
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNil(SessionRowMenuNSView.find(rowKey: "th-2", in: host)?.menu(for: click))
+        model.selectAllVisible()
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let batchMenu = try XCTUnwrap(SessionRowMenuNSView.find(rowKey: "th-2", in: host)?.menu(for: click))
+        XCTAssertEqual(batchMenu.items.filter { !$0.isSeparatorItem }.map(\.title), ["归档所选 2 项", "删除所选 2 项…", "取消选择"])
+    }
+
+    @MainActor
+    func testWorkspaceFilterMenuMarksTheActiveChoiceAndTogglesSubdirectories() throws {
+        let item = UnifiedSessionSummaryItem(
+            sessionKey: "th-1", nativeId: "th-1", title: "T", cwd: "/workspace/repo", path: "",
+            statusText: "最近", running: false, archived: false, canRename: true, canArchive: true, canDelete: true
+        )
+        let groups = ProjectWorkspaceEngine.buildGroups(items: [item])
+        let group = try XCTUnwrap(groups.first)
+        var chosen: [ProjectWorkspaceFilter] = []
+        func menu(_ filter: ProjectWorkspaceFilter) -> NSMenu {
+            NativeMenu.build(WorkspaceFilterMenuBuilder.buildActions(currentFilter: filter, groups: groups) { chosen.append($0) })
+        }
+
+        let unfiltered = menu(.all)
+        XCTAssertEqual(unfiltered.item(withTitle: "全部工作区")?.state, .on)
+        XCTAssertNil(unfiltered.item(withTitle: "包含子目录"))
+        let entry = try XCTUnwrap(unfiltered.items.last)
+        XCTAssertEqual(entry.toolTip, group.fullPath)
+        unfiltered.performActionForItem(at: unfiltered.index(of: entry))
+        XCTAssertEqual(chosen, [.workspace(group.key, includeSubdirectories: false)])
+
+        let filtered = menu(chosen[0])
+        XCTAssertEqual(filtered.item(withTitle: "全部工作区")?.state, .off)
+        let toggle = filtered.indexOfItem(withTitle: "包含子目录")
+        XCTAssertEqual(filtered.item(at: toggle)?.state, .off)
+        filtered.performActionForItem(at: toggle)
+        XCTAssertEqual(chosen.last, .workspace(group.key, includeSubdirectories: true))
+        XCTAssertEqual(menu(chosen[1]).item(withTitle: "包含子目录")?.state, .on)
     }
 
     @MainActor
