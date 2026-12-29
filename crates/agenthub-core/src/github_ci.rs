@@ -645,7 +645,7 @@ impl Monitor {
                     state.snapshot.account.clone().expect("known account")
                 };
                 account_ready = true;
-                self.scan_due(&mut state, &config, account, active, time, refresh)
+                self.scan_due(&mut state, &config, account, time, refresh)
                     .await
             }
             .await;
@@ -836,8 +836,8 @@ impl Monitor {
         Ok((value, next))
     }
     #[cfg(test)]
-    async fn scan(&mut self, state: &mut Stored, active: bool, time: i64) -> Result<()> {
-        self.scan_with_config(state, &Config::current_defaults().unwrap(), active, time)
+    async fn scan(&mut self, state: &mut Stored, time: i64) -> Result<()> {
+        self.scan_with_config(state, &Config::current_defaults().unwrap(), time)
             .await
     }
     #[cfg(test)]
@@ -845,12 +845,10 @@ impl Monitor {
         &mut self,
         state: &mut Stored,
         config: &Config,
-        active: bool,
         time: i64,
     ) -> Result<()> {
         let account = self.account().await?;
-        self.scan_due(state, config, account, active, time, true)
-            .await
+        self.scan_due(state, config, account, time, true).await
     }
     /// Asking gh starts a process, so its last answer is used again while
     /// neither its account file nor GitHub suggests that it changed.
@@ -904,7 +902,6 @@ impl Monitor {
         state: &mut Stored,
         config: &Config,
         account: Account,
-        active: bool,
         time: i64,
         refresh: bool,
     ) -> Result<()> {
@@ -947,7 +944,7 @@ impl Monitor {
             state.snapshot.repositories = repositories;
             state.repositories_at_ms = time;
         }
-        let baseline = active && (!state.snapshot.enabled || state.baseline_ms == 0);
+        let baseline = !state.snapshot.enabled || state.baseline_ms == 0;
         let mut runs = Vec::new();
         let mut errors = Vec::new();
         let mut scanned_repo_ids = HashSet::new();
@@ -1063,26 +1060,24 @@ impl Monitor {
                 }
             }
         }
-        reconcile_with_config(state, account, runs, config, active, baseline, time);
-        if active {
-            state.snapshot.repository_observed_ms.extend(observed);
-            state.monitored_repo_ids.extend(&scanned_repo_ids);
-            for id in scanned_repo_ids {
-                state
-                    .snapshot
-                    .repository_baselines_ms
-                    .entry(id)
-                    .or_insert(time);
-            }
+        reconcile_with_config(state, account, runs, config, baseline, time);
+        state.snapshot.repository_observed_ms.extend(observed);
+        state.monitored_repo_ids.extend(&scanned_repo_ids);
+        for id in scanned_repo_ids {
             state
                 .snapshot
                 .repository_baselines_ms
-                .retain(|id, _| state.monitored_repo_ids.contains(id));
-            state
-                .snapshot
-                .repository_observed_ms
-                .retain(|id, _| state.monitored_repo_ids.contains(id));
+                .entry(id)
+                .or_insert(time);
         }
+        state
+            .snapshot
+            .repository_baselines_ms
+            .retain(|id, _| state.monitored_repo_ids.contains(id));
+        state
+            .snapshot
+            .repository_observed_ms
+            .retain(|id, _| state.monitored_repo_ids.contains(id));
         if !errors.is_empty() {
             anyhow::bail!("{}", errors.join("；"));
         }
@@ -1123,20 +1118,12 @@ impl Monitor {
     }
 }
 #[cfg(test)]
-fn reconcile(
-    state: &mut Stored,
-    account: Account,
-    runs: Vec<Run>,
-    active: bool,
-    baseline: bool,
-    time: i64,
-) {
+fn reconcile(state: &mut Stored, account: Account, runs: Vec<Run>, baseline: bool, time: i64) {
     reconcile_with_config(
         state,
         account,
         runs,
         &Config::current_defaults().unwrap(),
-        active,
         baseline,
         time,
     );
@@ -1146,92 +1133,84 @@ fn reconcile_with_config(
     account: Account,
     mut runs: Vec<Run>,
     config: &Config,
-    active: bool,
     baseline: bool,
     time: i64,
 ) {
     let repositories = &config.probe.notifications.github_ci_repositories;
     let filter_bots = config.probe.notifications.github_ci_filter_bots;
-    if !active {
-        state.pending.clear();
-        state.baseline_ms = 0;
-        state.monitored_repo_ids.clear();
+    let mut previous = HashMap::with_capacity(state.snapshot.runs.len());
+    for run in &state.snapshot.runs {
+        previous.entry((run.repository_id, run.id)).or_insert(run);
     }
-    if active {
-        let mut previous = HashMap::with_capacity(state.snapshot.runs.len());
-        for run in &state.snapshot.runs {
-            previous.entry((run.repository_id, run.id)).or_insert(run);
-        }
-        let mut pending: HashSet<_> = state
-            .pending
-            .iter()
-            .map(|event| (event.run.repository_id, event.run.id, event.run.run_attempt))
-            .collect();
-        let has_monitored_baseline =
-            !state.monitored_repo_ids.is_empty() || !state.snapshot.repositories.is_empty();
-        for run in &runs {
-            let repo_newly_monitored = has_monitored_baseline
-                && !state.monitored_repo_ids.contains(&run.repository_id)
-                && !state
-                    .snapshot
-                    .runs
-                    .iter()
-                    .any(|existing| existing.repository_id == run.repository_id);
-            if baseline
-                || repo_newly_monitored
-                || run.notification_kind().is_none()
-                || !matches_run_filter(run, repositories, filter_bots)
-            {
-                continue;
-            }
-            let repository_baseline = state
+    let mut pending: HashSet<_> = state
+        .pending
+        .iter()
+        .map(|event| (event.run.repository_id, event.run.id, event.run.run_attempt))
+        .collect();
+    let has_monitored_baseline =
+        !state.monitored_repo_ids.is_empty() || !state.snapshot.repositories.is_empty();
+    for run in &runs {
+        let repo_newly_monitored = has_monitored_baseline
+            && !state.monitored_repo_ids.contains(&run.repository_id)
+            && !state
                 .snapshot
-                .repository_baselines_ms
-                .get(&run.repository_id)
-                .copied()
-                .unwrap_or(0);
-            let source_baseline = repository_baseline.max(if run.is_bot {
-                state.snapshot.bot_baseline_ms
-            } else {
-                0
-            });
-            let observed_ms = state
-                .snapshot
-                .repository_observed_ms
-                .get(&run.repository_id)
-                .copied()
-                .unwrap_or(0);
-            let newly_finished = previous.get(&(run.repository_id, run.id)).map_or_else(
-                || run.finished_ms() > state.baseline_ms.max(source_baseline),
-                |old| {
-                    (old.run_attempt != run.run_attempt || old.status != "completed")
-                        && (observed_ms >= source_baseline
-                            || run.finished_ms() > source_baseline
-                            || (run.is_bot
-                                && old.run_attempt == run.run_attempt
-                                && old.status != "completed"
-                                && observed_ms >= repository_baseline
-                                && run.finished_ms().div_euclid(1000)
-                                    == state.snapshot.bot_baseline_ms.div_euclid(1000)))
-                },
-            );
-            if newly_finished && pending.insert((run.repository_id, run.id, run.run_attempt)) {
-                state.pending.push(Event {
-                    observed_ms: time,
-                    account: account.clone(),
-                    run: run.clone(),
-                });
-            }
+                .runs
+                .iter()
+                .any(|existing| existing.repository_id == run.repository_id);
+        if baseline
+            || repo_newly_monitored
+            || run.notification_kind().is_none()
+            || !matches_run_filter(run, repositories, filter_bots)
+        {
+            continue;
         }
-        state.monitored_repo_ids.retain(|id| {
-            state.snapshot.repositories.iter().any(|repo| {
-                repo.id == *id && !repo.archived && matches_repository_filter(repo, repositories)
-            })
+        let repository_baseline = state
+            .snapshot
+            .repository_baselines_ms
+            .get(&run.repository_id)
+            .copied()
+            .unwrap_or(0);
+        let source_baseline = repository_baseline.max(if run.is_bot {
+            state.snapshot.bot_baseline_ms
+        } else {
+            0
         });
-        state
-            .monitored_repo_ids
-            .extend(runs.iter().map(|run| run.repository_id));
+        let observed_ms = state
+            .snapshot
+            .repository_observed_ms
+            .get(&run.repository_id)
+            .copied()
+            .unwrap_or(0);
+        let newly_finished = previous.get(&(run.repository_id, run.id)).map_or_else(
+            || run.finished_ms() > state.baseline_ms.max(source_baseline),
+            |old| {
+                (old.run_attempt != run.run_attempt || old.status != "completed")
+                    && (observed_ms >= source_baseline
+                        || run.finished_ms() > source_baseline
+                        || (run.is_bot
+                            && old.run_attempt == run.run_attempt
+                            && old.status != "completed"
+                            && observed_ms >= repository_baseline
+                            && run.finished_ms().div_euclid(1000)
+                                == state.snapshot.bot_baseline_ms.div_euclid(1000)))
+            },
+        );
+        if newly_finished && pending.insert((run.repository_id, run.id, run.run_attempt)) {
+            state.pending.push(Event {
+                observed_ms: time,
+                account: account.clone(),
+                run: run.clone(),
+            });
+        }
     }
+    state.monitored_repo_ids.retain(|id| {
+        state.snapshot.repositories.iter().any(|repo| {
+            repo.id == *id && !repo.archived && matches_repository_filter(repo, repositories)
+        })
+    });
+    state
+        .monitored_repo_ids
+        .extend(runs.iter().map(|run| run.repository_id));
     retain_summaries(&mut runs);
     let current: HashSet<_> = runs
         .iter()
@@ -1255,7 +1234,7 @@ fn reconcile_with_config(
     });
     state.snapshot.runs = runs;
     state.snapshot.account = Some(account);
-    state.snapshot.enabled = active;
+    state.snapshot.enabled = true;
     if baseline {
         state.baseline_ms = time;
     }
