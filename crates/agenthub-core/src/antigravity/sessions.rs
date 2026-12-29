@@ -26,23 +26,22 @@ use crate::{
 };
 
 mod endpoint;
-#[cfg(test)]
-use endpoint::resolve_daemon_hub_endpoint;
 pub(crate) use endpoint::{
     connect_all_endpoints, connect_all_endpoints_for_mutation, connect_endpoint, connect_rpc_post,
     fetch_live_trajectory_steps, ConnectRpcHttpError, LiveEndpointSet, LiveHistoryUnavailable,
     LiveRpc,
 };
 pub use endpoint::{
-    discover_host_endpoints, evict_idle_endpoint_cache, get_cached_live_endpoint,
-    get_cached_live_endpoints, record_endpoint_failure, record_verified_live_endpoint,
-    record_verified_live_endpoints, DiscoveredAntigravityEndpoint,
+    discover_host_endpoints, evict_idle_endpoint_cache, get_cached_live_endpoints,
+    record_endpoint_failure, record_verified_live_endpoints, DiscoveredAntigravityEndpoint,
 };
 #[cfg(test)]
 pub(crate) use endpoint::{
     is_antigravity_language_server_args, parse_loopback_listener_port,
     parse_proc_net_tcp_loopback_ports,
 };
+#[cfg(test)]
+use endpoint::{read_daemon_hub_records, resolve_daemon_hub_endpoint};
 
 pub(super) mod annotations;
 #[cfg(test)]
@@ -3853,27 +3852,27 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         evict_idle_endpoint_cache(std::time::Duration::ZERO);
-        assert_eq!(get_cached_live_endpoint(), None);
+        assert_eq!(get_cached_live_endpoints(), None);
 
         let sample = DiscoveredAntigravityEndpoint {
             pid: 99_999,
             ports: vec![51_234],
             token: "fixture-csrf".into(),
         };
-        record_verified_live_endpoint(99_999, 51_234, "fixture-csrf".into());
-        assert_eq!(get_cached_live_endpoint(), Some(Ok(sample)));
+        record_verified_live_endpoints(vec![sample.clone()]);
+        assert_eq!(get_cached_live_endpoints(), Some(Ok(vec![sample.clone()])));
 
         // Transient RPC failure while candidate processes exist clears positive cache without negative-caching Err(())
         record_endpoint_failure(true);
-        assert_eq!(get_cached_live_endpoint(), None);
+        assert_eq!(get_cached_live_endpoints(), None);
 
         // Failure when no candidate process exists records a 5s negative cache (Some(Err(())))
         record_endpoint_failure(false);
-        assert_eq!(get_cached_live_endpoint(), Some(Err(())));
+        assert_eq!(get_cached_live_endpoints(), Some(Err(())));
 
         // Idle eviction clears the cache
         evict_idle_endpoint_cache(std::time::Duration::ZERO);
-        assert_eq!(get_cached_live_endpoint(), None);
+        assert_eq!(get_cached_live_endpoints(), None);
     }
 
     fn encode_proto_test_len(field_num: u64, payload: &[u8], out: &mut Vec<u8>) {
@@ -4547,17 +4546,13 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        let hubs = read_daemon_hub_records(std::slice::from_ref(&daemon_dir), uid);
         assert_eq!(
-            resolve_daemon_hub_endpoint(
-                std::slice::from_ref(&daemon_dir),
-                22_222,
-                uid,
-                &[50002, 50003],
-            ),
+            resolve_daemon_hub_endpoint(&hubs, 22_222, &[50002, 50003]),
             Some((vec![50002], "live_token_222".into()))
         );
         assert_eq!(
-            resolve_daemon_hub_endpoint(std::slice::from_ref(&daemon_dir), 22_222, uid, &[59999]),
+            resolve_daemon_hub_endpoint(&hubs, 22_222, &[59999]),
             None,
             "hub_*.json port not in live process loopback listeners must be rejected"
         );
@@ -7287,7 +7282,11 @@ mod tests {
                     "AutoDiscover mutation must bypass negative endpoint cache"
                 );
                 // Seed stale single-window positive cache (simulating 2nd window opening within 3s TTL).
-                record_verified_live_endpoint(self_pid, ok_port, "tok_ok".into());
+                record_verified_live_endpoints(vec![DiscoveredAntigravityEndpoint {
+                    pid: self_pid,
+                    ports: vec![ok_port],
+                    token: "tok_ok".into(),
+                }]);
                 assert!(
                     execute_batch_item(&auto_paths, shared_id, SessionOperation::Delete, &[], true)
                         .is_err(),
