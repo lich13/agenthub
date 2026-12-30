@@ -62,7 +62,7 @@
 - 受管文件只有 Codex `hooks.json` 与 `config.toml` 的 `features.hooks`、Claude `settings.json`、Grok `hooks/agenthub.json`、Antigravity `hooks.json`、Pi `extensions/agenthub-status.ts`。启动修复只改能核实归属的过期内容；用户改过的内容、其他 Hook 和用户停用状态原样保留，冲突时报告。
 - Claude 与 Grok 的条目是单一 shell 命令字符串，不写 `args`：Grok 不执行 exec 形式。
 - Hook 与扩展只观察：不输出审批决定，不阻塞宿主，不向宿主抛异常或泄露载荷，自身五秒内结束。Grok 与 Codex Stop 的前台只读输入（Codex 另同步完成账号标记清理）便返回，取证与投递由脱离的子进程完成；Grok 前台不输出任何内容。
-- 只有判定为有效安装的 Claude、Grok 与 Pi 把轮询降为对账扫描，其他来源照旧每轮扫描，条件见[通知与监测](docs/ARCHITECTURE.md#通知与监测)。
+- 监控每 2 秒比对各来源的文件，有变动才读，并至少每 `max(poll_seconds, 300)` 秒完整对账；扫描不看 Hook 是否安装，也不等待 Bark。新增来源须给出监看的文件，见[通知与监测](docs/ARCHITECTURE.md#通知与监测)。
 
 ## 通知
 

@@ -14,7 +14,7 @@ v2.1.28 将 macOS 桌面端全面重构为原生 Swift 6（SwiftUI + AppKit）�
 | --- | --- |
 | **七大平台统一会话中枢** | 原生纳管 Codex、Claude Code、Grok Build、Grok Bot（本机 `.blob`／`.kblob` 近期缓存只读）、Antigravity（桌面端与 `agy` CLI 双目录统一纳管）、DeepSeek Harness 与 Pi（JSONL 会话树活动分支）；支持跨平台「工作区」分组总览、`⌘F` 跨会话／单线程检索（上限 200 条）、一键复制线程 ID 与最优交接路径、本机 `在 Finder 中显示`（`⌘⇧R`）及 Codex／Grok Plan Markdown 导出。 |
 | **无框流式排版与有界内存读取** | 保持文本与工具调用原始时序，同一回合连续思考与命令执行自动收敛为单行 `<details>` 披露块；距顶部 `200px` 无感反向分页并严格锁定可见消息像素偏移；共享 32 MiB／64 项历史缓存、300 秒空闲释放与 K／M／G 三级体积徽章（`< 100 MiB` 绿、`100–300 MiB` 琥珀、`>= 300 MiB` 红）。 |
-| **可折叠 Probe 控制台与六平台实时 Hooks** | 默认展开 GitHub CI（`260pt` 有界内部滚动＋边界滚轮透传）、常驻「通知配置」（主控与平台总开关＋内联事件细项胶囊，高级设置默认收起）、紧凑 Bark 与 Hooks／宿主接入（六平台合一），其余实时态势、最近事件与执行记录默认收起为 `48pt` 摘要披露卡（新异常自动展开一次），支持分面板独立局部保存，实时回调（`<1 秒`）与 Probe 轮询（已装有效 Hook 的平台降为对账）共享 SQLite 原子幂等去重。 |
+| **可折叠 Probe 控制台与六平台实时 Hooks** | 默认展开 GitHub CI（`260pt` 有界内部滚动＋边界滚轮透传）、常驻「通知配置」（主控与平台总开关＋内联事件细项胶囊，高级设置默认收起）、紧凑 Bark 与 Hooks／宿主接入（六平台合一），其余实时态势、最近事件与执行记录默认收起为 `48pt` 摘要披露卡（新异常自动展开一次），支持分面板独立局部保存，实时回调（`<1 秒`）与监控共享 SQLite 原子幂等去重。 |
 | **GitHub CI 双通道监控与 Bot 过滤** | 自动发现所选机器活跃 `gh` 账号名下公开、私有与 fork 仓库的最新运行；支持**按仓库持久化筛选**与**默认过滤 Bot 提交的工作流运行**（自动识别 `dependabot[bot]`、`renovate[bot]`、`github-actions[bot]` 及对应分支），将成功、失败和超时精准推送至 Bark 与 macOS 系统通知。 |
 | **纵深防御清理与零端口 SSH 远端** | 覆盖六大平台七大清理作用域，执行端独立重算目标集、核验预览指纹交集、检查运行锁与子代理闭包并隔离符号链接；远端 Linux 通过常驻 SSH `rpc-stdio` 直连私有 Unix 套接字，无需开放 HTTP 端口、API Key 或反向代理。 |
 
@@ -60,13 +60,13 @@ Probe 仅保留控件、状态、错误、事件数据和确认对象；「全�
 Bark 通知统一采用 `Provider｜状态｜线程标题` 格式（状态涵盖：`完成`、`需要回复`、`需要授权`、`失败`），正文提炼最多 4 个非空行、300 个 Unicode 字符的纯净摘要，剥离 Markdown、代码块、工具输出与内部元数据。
 
 - **平台通知开关**：Probe 独立控制各 Provider 总开关与事件细项；Grok Bot 默认关闭，开启后在本机按 send-message 文字／附件消息及待回复／待授权请求提醒，沿用消息游标、启用基线和去重。提醒按消息识别，不保证整轮任务彻底结束；会话阅读与原生交互展示保持。Antigravity 与 Pi 通知在本机 macOS 与远端 Linux 同步生效（Pi 默认关闭）；Grok Bot 与 DSH 通知仅本机生效。
-- **Hook 安装与轮询对账**：Claude Code、Grok Build、Antigravity 的 Hook 与 Pi 扩展都可在 Probe 对本机或远程 Linux 机器安装／移除，均需确认，请求不带路径。远程服务须与运行代理的账号相同，账号不符时拒绝并说明原因；服务启动时尚不存在的 `~/.claude`、`~/.grok`、`~/.gemini/config` 须由服务账号建立后重启服务。连接缺少 `provider_hooks` 能力的旧服务时，Hook 行只读并提示升级。已安装且有效的 Hook 让该平台改为 Hook 即时通知加对账扫描，对账间隔为 `max(poll_seconds, 300)` 秒；对账若补到 Hook 漏掉的事件，该平台在本次服务运行期间退回每轮轮询。Claude 设置的 `disableAllHooks` 为 true，或其他工具覆写设置使 AgentHub 条目消失时，显示未安装并恢复每轮轮询。Codex（审批没有 Hook）、Antigravity（提问与授权等待没有 Hook）、DSH 与 Grok Bot 照旧每轮轮询。
+- **Hook 安装与监控**：Claude Code、Grok Build、Antigravity 的 Hook 与 Pi 扩展都可在 Probe 对本机或远程 Linux 机器安装／移除，均需确认，请求不带路径。远程服务须与运行代理的账号相同，账号不符时拒绝并说明原因；服务启动时尚不存在的 `~/.claude`、`~/.grok`、`~/.gemini/config` 须由服务账号建立后重启服务。连接缺少 `provider_hooks` 能力的旧服务时，Hook 行只读并提示升级。不论是否安装 Hook，监控都每 2 秒检查各平台的会话文件，有变动才读取，并至少每 `max(poll_seconds, 300)` 秒完整对账一次；没有 Hook 的事件（DSH、Grok Bot，以及 Antigravity 的提问与授权等待）由此发现。Antigravity 桌面端没有可检查的文件，按 `poll_seconds` 探测。Claude 设置的 `disableAllHooks` 为 true，或其他工具覆写设置使 AgentHub 条目消失时，显示未安装，通知改由监控发现。
 - **四平台实时 Hooks、Pi 受管扩展与 DSH 原生流**：
   - **Codex**：管理 `~/.codex/hooks.json` 的 Stop Hook，并保留逐问题识别与去重；
   - **Claude Code**：管理 `~/.claude/settings.json` 的 `Stop`、`Notification`、`StopFailure` Hooks，以及只观察的 `PermissionRequest`：计划待批准（`ExitPlanMode`）与提问（`AskUserQuestion`）立即推送「需要回复」，其他工具授权仍由 `Notification` 在约 6 秒无操作后提醒；
-  - **Grok Build**：管理 `~/.grok/hooks/agenthub.json`，完成、失败与待回复以 `<1 秒` 实时回调送达，轮询降为对账兜底。Claude 与 Grok 的 Hook 命令都是单一 shell 字符串：旧版写入的 `args` 形式 Grok 不执行、从未生效（Grok 也会执行 Claude 设置中的 Hook），升级后在安装或服务启动时自动迁移；
-  - **Antigravity**：管理 `~/.gemini/config/hooks.json` 中 `"agenthub"` 命名空间的 `Stop` Hook（立即返回 `{"decision":"allow"}` 不阻塞 IDE），实现回合结束瞬间实时推送，并与每轮原生 Language Server 轮询共享去重；
-  - **Pi**：管理受管扩展 `~/.pi/agent/extensions/agenthub-status.ts`（内容与路径固定，本机与远端 Linux 均可在 Probe 安装／移除），由它登记运行状态与未结束的提问／授权对话框；完成／失败绑定 pi 的最终空闲事件 `agent_settled`，不把自动重试前的中间结束当作终态。本机与远端都在该事件与对话框出现时即时唤醒一次针对该会话的扫描；扩展未更新或未 `/reload` 的 pi 按轮询发现，两次轮询之间开启又关闭的对话框不通知；新会话发出第一条消息前弹出的对话框也不通知；
+  - **Grok Build**：管理 `~/.grok/hooks/agenthub.json`，完成、失败与待回复以 `<1 秒` 实时回调送达，监控兜底。Claude 与 Grok 的 Hook 命令都是单一 shell 字符串：旧版写入的 `args` 形式 Grok 不执行、从未生效（Grok 也会执行 Claude 设置中的 Hook），升级后在安装或服务启动时自动迁移；
+  - **Antigravity**：管理 `~/.gemini/config/hooks.json` 中 `"agenthub"` 命名空间的 `Stop` Hook（立即返回 `{"decision":"allow"}` 不阻塞 IDE），实现回合结束瞬间实时推送，并与原生 Language Server 的定时探测共享去重；
+  - **Pi**：管理受管扩展 `~/.pi/agent/extensions/agenthub-status.ts`（内容与路径固定，本机与远端 Linux 均可在 Probe 安装／移除），由它登记运行状态与未结束的提问／授权对话框；完成／失败绑定 pi 的最终空闲事件 `agent_settled`，不把自动重试前的中间结束当作终态。本机与远端都在该事件与对话框出现时即时唤醒一次针对该会话的扫描；扩展未更新或未 `/reload` 的 pi 由监控发现，两次检查之间开启又关闭的对话框不通知；新会话发出第一条消息前弹出的对话框也不通知；
   - **DeepSeek Harness**：直接通过原生 `session.lock` 与 `.zstd`／v4 JSONL 增量流及 `turn/end` 精确结算，无需外部 Hook 文件即可零侵入实时监测。
 - **后台命令未结束时暂缓完成**：回合结束而本轮启动的后台命令仍在跑时，完成通知先不发送；最后一则用户消息之前就在运行的长驻命令不影响。命令全部结束后补推一次；期间开始新回合或发出新消息，则由新回合推送；自回合结束起最多暂缓 4 小时。失败、需要回复与需要授权照常推送，Pi 与 Grok Bot 不适用。
 - **安全校验与有限重试**：Bark 仅允许 HTTPS 服务或 HTTP 本机回环地址；临时网络故障按 15 秒、1、2、5 分钟、之后每 10 分钟重试，最长 2 小时，升级和重启保留已有队列与未确认分段。首次启用或重新启用建立基线，不补发此前历史通知。
