@@ -160,7 +160,9 @@ async fn run_with_loader(
 ) -> Result<()> {
     let threads = super::question_monitor::load_threads(&load_config()?).await?;
     run_with_threads(load_config, load_config, db, &threads).await?;
-    super::notification_delivery::retry_pending_with_config(db, load_config).await
+    super::notification_delivery::retry_pending_with_config(db, load_config)
+        .await
+        .map(drop)
 }
 
 /// Returns when to read again even if no rollout changes: one was unreadable.

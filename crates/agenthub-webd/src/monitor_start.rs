@@ -205,10 +205,14 @@ impl<'a> Monitor<'a> {
                 warn("held notification review", error);
             }
         }
-        if let Err(error) =
-            notification_delivery::retry_pending_with_config(db, self.load_config).await
-        {
-            warn("pending notification retry", error);
+        match notification_delivery::retry_pending_with_config(db, self.load_config).await {
+            // Nothing else would get through now; the next round goes on.
+            Ok(true) => {
+                timer.shorten(now_ms, 0);
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => warn("pending notification retry", error),
         }
         if timed || found {
             match deliver_pending(self.load_config, db, None, None).await {
@@ -467,17 +471,15 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// The server takes the request and never answers it.
-    #[tokio::test]
-    async fn a_stalled_push_server_does_not_hold_up_the_scans() {
+    /// Only Grok completions, pushed to the server at `listener`.
+    fn grok_monitor(listener: &tokio::net::TcpListener) -> (Config, PanelDb, PathBuf) {
         let (mut config, root) = sandboxed_test_config();
-        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         config.security.secret_key = "11".repeat(32);
         config.probe.enabled = true;
         config.probe.error_monitor.enabled = false;
         let n = &mut config.probe.notifications;
         n.enabled = true;
-        n.server_url = format!("http://{}", server.local_addr().unwrap());
+        n.server_url = format!("http://{}", listener.local_addr().unwrap());
         n.notify_codex = false;
         n.notify_grok = true;
         n.notify_grok_completion = true;
@@ -486,24 +488,84 @@ mod tests {
         n.notify_antigravity = false;
         n.notify_dsh = false;
         n.notify_pi = false;
-        let grok = root.join("grok");
-        std::fs::create_dir_all(grok.join("sessions")).unwrap();
-        let _env = AsyncEnvGuard::set_many(&[("GROK_HOME", &grok)]).await;
-        let path = root.join("config.toml");
-        std::fs::write(&path, toml::to_string_pretty(&config).unwrap()).unwrap();
+        std::fs::create_dir_all(root.join("grok/sessions")).unwrap();
+        std::fs::write(
+            root.join("config.toml"),
+            toml::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
         let db = open_panel_db(&config).unwrap();
         db.set_secret_setting_bytes("probe_bark_device_key", b"fixture-device")
             .unwrap();
-        let statuses = || -> Vec<String> {
+        (config, db, root)
+    }
+
+    fn native_statuses(db: &PanelDb) -> Vec<String> {
+        rusqlite::Connection::open(db.path())
+            .unwrap()
+            .prepare("SELECT status FROM native_probe_deliveries ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_push_server_is_asked_once_per_round() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (config, db, root) = grok_monitor(&listener);
+        drop(listener);
+        let grok = root.join("grok");
+        let _env = AsyncEnvGuard::set_many(&[("GROK_HOME", &grok)]).await;
+        let path = root.join("config.toml");
+        let load = || Ok(config.clone());
+        let open_db = |_: &Config| Ok(db.clone());
+        let monitor = Monitor::new(&path, &load, &open_db);
+        let mut scans = Scans::new(&path);
+        let mut timer = Timer::default();
+        scans.round(&monitor).await;
+        let ended_ms = jiff::Timestamp::now().as_millisecond() + 1_000;
+        grok_turn(&grok, &grok_id(1), ended_ms, true);
+        scans.round(&monitor).await;
+        monitor.deliver(&mut timer, true).await;
+        let queued = || {
             rusqlite::Connection::open(db.path())
                 .unwrap()
-                .prepare("SELECT status FROM native_probe_deliveries ORDER BY rowid")
-                .unwrap()
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
+                .query_row(
+                    "SELECT count(*),sum(attempts) FROM probe_notification_deliveries",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
                 .unwrap()
         };
+        assert_eq!(queued(), (1, 1));
+        // The retry fails again, so the new event is not tried in this round,
+        // but it is in the next one.
+        grok_turn(&grok, &grok_id(2), ended_ms, true);
+        scans.round(&monitor).await;
+        rusqlite::Connection::open(db.path())
+            .unwrap()
+            .execute("UPDATE probe_notification_deliveries SET next_ms=0", [])
+            .unwrap();
+        monitor.deliver(&mut timer, true).await;
+        assert_eq!(queued(), (1, 2));
+        assert_eq!(native_statuses(&db)[1], "pending");
+        monitor.deliver(&mut timer, false).await;
+        assert_eq!(queued(), (2, 3));
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The server takes the request and never answers it.
+    #[tokio::test]
+    async fn a_stalled_push_server_does_not_hold_up_the_scans() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (config, db, root) = grok_monitor(&server);
+        let grok = root.join("grok");
+        let _env = AsyncEnvGuard::set_many(&[("GROK_HOME", &grok)]).await;
+        let path = root.join("config.toml");
+        let statuses = || native_statuses(&db);
         let load = || Ok(config.clone());
         let open_db = |_: &Config| Ok(db.clone());
         let monitor = Monitor {

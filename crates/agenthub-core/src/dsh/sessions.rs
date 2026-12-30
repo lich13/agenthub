@@ -1591,6 +1591,20 @@ fn find_descendants(all: &[DiscoveredSession], root_id: &str) -> Vec<String> {
     out.into_iter().collect()
 }
 
+/// A deletion takes the copies of an ID in every project, so all of them have
+/// to be the same session.
+fn ensure_one_owner(all: &[DiscoveredSession], ids: &[String]) -> Result<()> {
+    for id in ids {
+        let mut copies = all.iter().filter(|s| &s.id == id);
+        let first = copies.next().map(|s| &s.origin);
+        ensure!(
+            copies.all(|s| Some(&s.origin) == first),
+            "DSH 同一身份的父子关系冲突，拒绝删除"
+        );
+    }
+    Ok(())
+}
+
 fn collect_owned_paths_for_ids(
     paths: &DshPaths,
     all: &[DiscoveredSession],
@@ -1731,6 +1745,9 @@ fn preview_from_sessions(
     };
     let mut all_ids = vec![summary.id.clone()];
     all_ids.extend(descendants.iter().cloned());
+    if operation == SessionOperation::Delete {
+        ensure_one_owner(all, &all_ids)?;
+    }
     let target_paths = collect_owned_paths_for_ids(paths, all, &all_ids);
     let (_, bytes) = session_delete::size(&target_paths);
     let stamp = file_stamp(&summary.path).ok();
@@ -1840,6 +1857,7 @@ impl<'a> Batch<'a> {
         });
         ordered_ids.dedup();
         ordered_ids.push(key.to_owned());
+        ensure_one_owner(all, &ordered_ids)?;
 
         let mut leases = Vec::new();
         for id in &ordered_ids {
@@ -3693,6 +3711,37 @@ mod tests {
                 .into()
         );
         assert!(session_summary(&home.0, "side").is_err());
+
+        // Another project's session of the same ID is not a side conversation.
+        let elsewhere = home.0.home.join("sessions/elsewhere/side");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let log = home.0.home.join("sessions/project/side/session.v4.jsonl");
+        let header = fs::read_to_string(&log)
+            .unwrap()
+            .replace("\"side\",\"parent", "\"rewind\",\"parent");
+        assert!(header.contains("rewind"));
+        fs::write(elsewhere.join("session.v4.jsonl"), header).unwrap();
+        assert!(preview_batch_item_checked(
+            &home.0,
+            "root",
+            SessionOperation::Delete,
+            true,
+            || Ok(())
+        )
+        .is_err());
+        let descendants = ["agent", "side"].map(str::to_owned);
+        assert!(execute_batch_item_checked(
+            &home.0,
+            "root",
+            SessionOperation::Delete,
+            &descendants,
+            true,
+            || Ok(()),
+        )
+        .is_err());
+        assert!(log.exists() && elsewhere.join("session.v4.jsonl").exists());
+        fs::remove_dir_all(elsewhere.parent().unwrap()).unwrap();
+
         let preview =
             preview_batch_item_checked(&home.0, "root", SessionOperation::Delete, true, || Ok(()))
                 .unwrap();

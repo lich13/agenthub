@@ -1077,6 +1077,10 @@ async fn process(
             .legacy_chunks
             .as_deref()
             .unwrap_or_else(|| std::slice::from_ref(&candidate.request.body));
+        // An interrupted send is queued again without the limits of a test.
+        let test_over = matches!(candidate.source, Source::Test)
+            && (lease.chunk_attempts > TEST_ATTEMPTS
+                || Timestamp::now().as_millisecond() >= candidate.event_ms + TEST_LIFETIME_MS);
         let mut outcome = if !enabled
             || !event_enabled(config, &candidate)
             || !valid_target
@@ -1090,6 +1094,11 @@ async fn process(
             )
         } else if secret.is_empty() {
             ProbeBarkOutcome::skipped("device_key_missing", enabled, true, false)
+        } else if test_over {
+            ProbeBarkOutcome {
+                skipped: false,
+                ..ProbeBarkOutcome::skipped("retry_deadline_exceeded", enabled, true, true)
+            }
         } else if let SourceState::Pending(reason) = state {
             pending_outcome(reason)
         } else if let Some(chunk) = parts.get(lease.chunk_index) {
@@ -1670,19 +1679,19 @@ async fn blocking_background_work(
 
 /// One round of the delivery queue. A delivery that fails on its own does not
 /// stop the others; an unreachable push server leaves them, uncounted, for the
-/// next round.
+/// next round. Returns whether it was unreachable.
 pub(crate) async fn retry_pending_with_config(
     db: &PanelDb,
     load_config: &ConfigLoader<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let due = db.due_notification_deliveries(10)?;
     if due.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     db.sync_notification_channels_from_config(&|| latest_config(load_config))?;
     for job in due {
         match retry_one(db, load_config, job).await {
-            Ok(true) => break,
+            Ok(true) => return Ok(true),
             Ok(false) => {}
             Err(error) => tracing::warn!(
                 "queued notification delivery failed: {}",
@@ -1690,7 +1699,7 @@ pub(crate) async fn retry_pending_with_config(
             ),
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Returns whether the push server was unreachable.

@@ -35,7 +35,9 @@ async fn current(config: &Config, db: &PanelDb, candidate: &Candidate) -> bool {
 }
 
 async fn retry_pending(config: &Config, db: &PanelDb) -> Result<()> {
-    retry_pending_with_config(db, &|| Ok(config.clone())).await
+    retry_pending_with_config(db, &|| Ok(config.clone()))
+        .await
+        .map(drop)
 }
 
 #[derive(Clone)]
@@ -2314,10 +2316,36 @@ async fn an_explicit_test_ends_early_and_leaves_the_rest_of_the_queue_alone() {
         assert_eq!(outcome.status.as_deref(), Some(expected));
     }
     fixture.assert_payload_cleared("test:attempts");
-    // The monitor may pick up what a stopped job left.
+    // The monitor may pick up what a stopped job left, but sends it neither
+    // late nor a fourth time.
+    let asked = fixture.bark.count();
     staged("test:left", TEST_LIFETIME_MS);
     retry_pending(&fixture.config, &fixture.db).await.unwrap();
     assert_eq!(fixture.status("test:left"), "failed");
+    staged("test:interrupted", 0);
+    for _ in 0..TEST_ATTEMPTS {
+        fixture.due_now("test:interrupted");
+        let lease = fixture
+            .db
+            .claim_notification_delivery("test:interrupted")
+            .unwrap()
+            .unwrap();
+        fixture.db.begin_notification_send(&lease).unwrap().unwrap();
+        fixture
+            .connection()
+            .execute(
+                "UPDATE probe_notification_deliveries SET lease_until_ms=1 WHERE event_key='test:interrupted'",
+                [],
+            )
+            .unwrap();
+        fixture.db.due_notification_deliveries(10).unwrap();
+        assert_eq!(fixture.status("test:interrupted"), "pending");
+    }
+    fixture.due_now("test:interrupted");
+    retry_pending(&fixture.config, &fixture.db).await.unwrap();
+    assert_eq!(fixture.status("test:interrupted"), "unknown");
+    fixture.assert_payload_cleared("test:interrupted");
+    assert_eq!(fixture.bark.count(), asked);
 
     let [other] = fixture.stage_events(["fixture-other"]);
     let path = fixture.root.join("config.toml");
