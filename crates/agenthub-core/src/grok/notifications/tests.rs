@@ -508,6 +508,95 @@ fn a_completion_waits_for_the_tasks_its_turn_left_running() {
 }
 
 #[test]
+fn a_completion_waits_only_for_tasks_started_since_the_user_last_spoke() {
+    let session = Session::new();
+    session.start(0, "Serve it");
+    session.background(10, "server");
+    session.list(11, &[("server", "running"), ("logs", "running")], false);
+    session.end(1_000, "p1", "Serving.");
+    assert!(session.last().background);
+
+    session.start(2_000, "Fix the title");
+    session.end(3_000, "p2", "Fixed.");
+    let event = session.last();
+    assert!(!event.background, "left over from the first turn");
+    assert_eq!(
+        session.work(&event),
+        BackgroundWork::Finished {
+            at_ms: BASE + 3_000
+        }
+    );
+
+    // Reloading the task list starts nothing.
+    session.list(3_500, &[], false);
+    session.start(4_000, "Test it");
+    session.list(4_010, &[("server", "running"), ("logs", "running")], false);
+    session.background(4_020, "tests");
+    session.end(5_000, "p3", "Testing.");
+    let event = session.last();
+    assert!(event.background);
+    session.complete(6_000, "server", false);
+    assert_eq!(session.work(&event), BackgroundWork::Running);
+    session.complete(7_000, "tests", false);
+    let finished = BackgroundWork::Finished {
+        at_ms: BASE + 7_000,
+    };
+    assert_eq!(session.work(&event), finished);
+    session.list(60_000, &[("logs", "completed")], false);
+    assert_eq!(
+        session.work(&event),
+        finished,
+        "not delayed by the first turn"
+    );
+}
+
+#[test]
+fn a_turn_grok_starts_by_itself_keeps_waiting_for_what_the_user_started() {
+    for prompt in [
+        "task-completed-tests",
+        "notifications-1",
+        "subagent-completed-child",
+        "scheduler-fired-1",
+    ] {
+        let session = Session::new();
+        session.start(0, "Serve it");
+        session.background(10, "server");
+        session.end(1_000, "p1", "Serving.");
+        session.start(2_000, "Test it");
+        session.background(2_010, "tests");
+        session.background(2_020, "lint");
+        session.end(3_000, "p2", "Testing.");
+        session.complete(4_000, "tests", true);
+        session.start(4_100, "Background task \"tests\" completed (exit code: 0).");
+        session.end(5_000, prompt, "Tests pass.");
+        let event = session.last();
+        assert!(event.background, "{prompt}");
+        session.complete(6_000, "lint", false);
+        assert_eq!(
+            session.work(&event),
+            BackgroundWork::Finished {
+                at_ms: BASE + 6_000
+            },
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
+fn a_message_typed_into_a_running_turn_counts_as_the_users_last() {
+    let session = Session::new();
+    session.start(0, "Serve it");
+    session.background(10, "server");
+    session.update(
+        500,
+        None,
+        json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Also fix the title"},"_meta":{"interjection":true}}),
+    );
+    session.end(1_000, "p1", "Done.");
+    assert!(!session.last().background);
+}
+
+#[test]
 fn only_a_plain_completion_of_the_session_itself_waits_for_its_tasks() {
     let session = Session::new();
     session.start(0, "Delegate it");
