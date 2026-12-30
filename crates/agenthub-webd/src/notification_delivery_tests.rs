@@ -2585,6 +2585,46 @@ async fn a_completion_released_after_hours_still_waits_for_an_unreadable_rollout
     assert_eq!(fixture.bark.count(), 1);
 }
 
+#[tokio::test]
+async fn an_idle_reminder_ends_with_a_turn_that_an_api_error_ended() {
+    let mut fixture = Fixture::new().await;
+    fixture.config.probe.notifications.notify_claude_completion = true;
+    let (_env_guard, projects) = claude_projects(&fixture).await;
+    let error = json!({"type":"assistant","uuid":"error","parentUuid":"request","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"Fixture API error"}],"stop_reason":"stop_sequence"}});
+    let working = call("tool", "Bash", json!({"command":"true"}));
+    for (name, records, expected) in [
+        ("ended", vec![error.clone()], "skipped"),
+        ("retried", vec![error, working.clone()], "pending"),
+        ("unfinished", vec![working], "pending"),
+    ] {
+        let path = projects.join(format!("fixture/{name}.jsonl"));
+        append(&path, name, prompt("prompt"));
+        for record in records {
+            append(&path, name, record);
+        }
+        let idle = json!({"hook_event_name":"Notification","notification_type":"idle_prompt","message":"Fixture idle"});
+        claude_hook(
+            &|| Ok(fixture.config.clone()),
+            &fixture.db,
+            hook(name, &path, "prompt", idle),
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let (status, attempts): (String, usize) = fixture
+            .connection()
+            .query_row(
+                "SELECT status,attempts FROM probe_notification_deliveries ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, expected, "{name}");
+        assert_eq!(attempts, usize::from(expected == "skipped"), "{name}");
+    }
+    assert_eq!(fixture.bark.count(), 0);
+}
+
 /// Retries every Claude hook notification that still waits for its transcript.
 async fn retry_claude_hooks(fixture: &Fixture) {
     fixture

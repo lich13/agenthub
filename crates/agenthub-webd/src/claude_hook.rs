@@ -42,8 +42,14 @@ impl HookEvent {
         context: &claude::ClaudeNotificationContext,
         observed_records: Option<u64>,
     ) -> claude::ClaudeNotificationState {
+        let prompt = self.prompt_id.as_deref().unwrap_or("");
+        // The reminder comes a minute after its turn, so an API error that
+        // nothing followed is that turn's end and no completion will appear.
+        if self.idle && context.ended_by_api_error(prompt) {
+            return claude::ClaudeNotificationState::Obsolete;
+        }
         context.hook_state(
-            self.prompt_id.as_deref().unwrap_or(""),
+            prompt,
             &self.kind,
             self.tool.as_deref(),
             self.received_ms,

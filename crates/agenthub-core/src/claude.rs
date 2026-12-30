@@ -1095,6 +1095,15 @@ impl ClaudeNotificationContext {
             .is_some_and(|call| call.settled.is_some())
     }
 
+    /// Whether an API error is the last thing the prompt's turn did.
+    pub fn ended_by_api_error(&self, prompt_id: &str) -> bool {
+        self.prompts.get(prompt_id).is_some_and(|prompt| {
+            prompt
+                .last_api_error_position
+                .is_some_and(|error| error > prompt.last_activity_position)
+        })
+    }
+
     /// A hook is terminal evidence for its own prompt, not for the whole process.
     /// Successful historical turns remain deliverable; failures must still be
     /// current, and a reply or permission notice must still be unanswered.
