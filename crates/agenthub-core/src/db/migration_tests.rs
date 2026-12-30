@@ -435,6 +435,7 @@ fn claim_and_stage_codex_delivery_is_atomic_with_dedupe_and_marker() {
     let first = db
         .claim_and_stage_codex_delivery(
             Some("probe_feedback:th-1:turn-1"),
+            None,
             "probe_events",
             "codex:th-1:turn-1",
             3600,
@@ -457,6 +458,7 @@ fn claim_and_stage_codex_delivery_is_atomic_with_dedupe_and_marker() {
     let duplicate = db
         .claim_and_stage_codex_delivery(
             Some("probe_feedback:th-1:turn-1"),
+            None,
             "probe_events",
             "codex:th-1:turn-1",
             3600,
@@ -470,4 +472,33 @@ fn claim_and_stage_codex_delivery_is_atomic_with_dedupe_and_marker() {
         .unwrap();
     assert_eq!(duplicate, (false, false, false));
     assert_eq!(db.due_notification_deliveries(10).unwrap().len(), 1);
+}
+
+#[test]
+fn only_a_repeated_stop_hook_shares_the_claim_on_its_turn() {
+    use crate::db::CodexTurnClaim;
+
+    let fixture = Fixture::new();
+    let key = SecretBox::random_key_material();
+    let db =
+        PanelDb::open_with_secret_box(&fixture.path, SecretBox::from_key_material(&key).unwrap())
+            .unwrap();
+    let claim = |turn: &str, monitor: bool, body: &str| {
+        let turn = CodexTurnClaim {
+            key: format!("probe_completion_delivery:{turn}"),
+            monitor,
+        };
+        db.claim_and_stage_codex_delivery(None, Some(&turn), "probe_event", body, 60, None)
+            .unwrap()
+            .1
+    };
+    assert!(claim("hooked", false, "first"));
+    assert!(claim("hooked", false, "after another hook continued it"));
+    assert!(!claim("hooked", false, "first"));
+    assert!(!claim("hooked", true, "read from the rollout"));
+    assert!(claim("missed", true, "read from the rollout"));
+    assert!(!claim("missed", true, "read again"));
+    assert!(!claim("missed", false, "late hook"));
+    // A refused turn leaves no dedupe key behind.
+    assert!(!db.has_probe_dedupe("probe_event", "late hook").unwrap());
 }

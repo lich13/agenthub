@@ -1,6 +1,6 @@
 //! Durable Bark delivery claims and bounded retries; credentials stay outside the queue.
 use super::{
-    async_question_monitor, bark,
+    async_question_monitor, bark, codex_completion_monitor,
     provider_monitor::{HOOK_READS, HOOK_REREAD_DELAY},
     question_monitor, ProbeBarkOutcome, ProbeBarkRequest,
 };
@@ -339,9 +339,11 @@ pub(crate) async fn codex_with_claims(
     let (key, mut candidate) = build_codex_candidate(config, db, event)?;
     let enabled = config.probe.notifications.enabled;
     let switch_enabled = event_enabled(config, &candidate);
+    let turn = codex_completion_monitor::turn_claim(event);
     if !enabled || !switch_enabled || passive_sent {
         let (feedback_claimed, dedupe_claimed, _) = db.claim_and_stage_codex_delivery(
             feedback_key,
+            turn.as_ref(),
             &event.dedupe_namespace,
             &event.dedupe_key,
             event.ttl_seconds,
@@ -373,6 +375,7 @@ pub(crate) async fn codex_with_claims(
     if feedback_key.is_some_and(|fk| db.get_setting(fk).ok().flatten().is_some()) {
         let (feedback_claimed, dedupe_claimed, _) = db.claim_and_stage_codex_delivery(
             feedback_key,
+            turn.as_ref(),
             &event.dedupe_namespace,
             &event.dedupe_key,
             event.ttl_seconds,
@@ -401,6 +404,7 @@ pub(crate) async fn codex_with_claims(
     let held = candidate.held();
     let (feedback_claimed, dedupe_claimed, staged) = db.claim_and_stage_codex_delivery(
         feedback_key,
+        turn.as_ref(),
         &event.dedupe_namespace,
         &event.dedupe_key,
         event.ttl_seconds,

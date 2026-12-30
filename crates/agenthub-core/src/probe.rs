@@ -792,6 +792,12 @@ impl ProbeEventInput {
         self
     }
 
+    pub fn with_completion_monitor_source(mut self) -> Self {
+        self.scan_source = Some("completion-monitor".to_string());
+        self.source_override = Some("agenthub-webd probe completion-monitor".to_string());
+        self
+    }
+
     pub fn with_call_id(mut self, call_id: Option<&str>) -> Self {
         self.call_id = call_id
             .map(str::trim)

@@ -20,8 +20,9 @@ mod native_probe;
 mod notification_channels;
 pub use native_probe::{NativeDelivery, NativeStaged};
 pub use notification_channels::{
-    notification_retry_delay_ms, CodexStage, NotificationDelivery, NotificationLease,
-    NOTIFICATION_LIFETIME_MS, NOTIFICATION_SOURCE_WAIT_MS,
+    notification_retry_delay_ms, CodexStage, CodexTurnClaim, NotificationDelivery,
+    NotificationLease, CODEX_COMPLETION_BASELINE, NOTIFICATION_LIFETIME_MS,
+    NOTIFICATION_SOURCE_WAIT_MS,
 };
 
 pub(crate) fn table_columns(
@@ -459,6 +460,21 @@ impl PanelDb {
         Ok(())
     }
 
+    /// The completion monitor reports no turn that ended before this baseline.
+    pub(crate) fn sync_completion_baseline(
+        tx: &rusqlite::Transaction<'_>,
+        config: &crate::config::Config,
+        now_ms: i64,
+    ) -> Result<()> {
+        Self::notification_baseline_in_transaction(
+            tx,
+            CODEX_COMPLETION_BASELINE,
+            config.probe.codex_completions_enabled(),
+            now_ms,
+        )?;
+        Ok(())
+    }
+
     pub fn touch_setting_if_older_than(&self, key: &str, min_age_seconds: i64) -> Result<bool> {
         let now = Self::now();
         let threshold = now - min_age_seconds.max(1);
@@ -827,6 +843,7 @@ impl PanelDb {
                      key LIKE 'probe_feedback_delivery:%'
                      OR key LIKE 'probe_passive_sent_marker:%'
                      OR key LIKE 'probe_async_question_delivery:%'
+                     OR key LIKE 'probe_completion_delivery:%'
                  ) AND updated_at < ?1
                  ORDER BY updated_at ASC
                  LIMIT ?2",
@@ -1192,12 +1209,12 @@ mod tests {
             conn.execute("INSERT INTO probe_dedupe VALUES ('fixture','renew',?1,?1),('fixture','other',?1,?1)", [now-1]).unwrap();
         }
         assert!(
-            db.claim_and_stage_codex_delivery(None, "fixture", "renew", 60, None)
+            db.claim_and_stage_codex_delivery(None, None, "fixture", "renew", 60, None)
                 .unwrap()
                 .1
         );
         assert!(
-            !db.claim_and_stage_codex_delivery(None, "fixture", "renew", 60, None)
+            !db.claim_and_stage_codex_delivery(None, None, "fixture", "renew", 60, None)
                 .unwrap()
                 .1
         );
@@ -1217,7 +1234,7 @@ mod tests {
             .map(|_| {
                 let db = db.clone();
                 std::thread::spawn(move || {
-                    db.claim_and_stage_codex_delivery(None, "fixture", "concurrent", 60, None)
+                    db.claim_and_stage_codex_delivery(None, None, "fixture", "concurrent", 60, None)
                         .unwrap()
                         .1
                 })
@@ -1241,11 +1258,11 @@ mod tests {
         .unwrap();
 
         let first_claim = db
-            .claim_and_stage_codex_delivery(None, "reply_needed", "thread-a:turn-1", 60, None)
+            .claim_and_stage_codex_delivery(None, None, "reply_needed", "thread-a:turn-1", 60, None)
             .unwrap()
             .1;
         let duplicate_claim = db
-            .claim_and_stage_codex_delivery(None, "reply_needed", "thread-a:turn-1", 60, None)
+            .claim_and_stage_codex_delivery(None, None, "reply_needed", "thread-a:turn-1", 60, None)
             .unwrap()
             .1;
         assert!(first_claim);
@@ -1366,6 +1383,8 @@ mod tests {
                 ("probe_async_question_delivery:old", old_secs),
                 ("probe_async_question_delivery:fresh", fresh_secs),
                 ("probe_feedback_delivery:old", old_secs),
+                ("probe_completion_delivery:old", old_secs),
+                ("probe_completion_delivery:fresh", fresh_secs),
                 ("admin_api_key_sha256", old_secs),
             ] {
                 conn.execute(
@@ -1419,6 +1438,8 @@ mod tests {
         assert!(!has_setting("probe_async_question_delivery:old"));
         assert!(has_setting("probe_async_question_delivery:fresh"));
         assert!(!has_setting("probe_feedback_delivery:old"));
+        assert!(!has_setting("probe_completion_delivery:old"));
+        assert!(has_setting("probe_completion_delivery:fresh"));
         assert!(has_setting("admin_api_key_sha256"));
 
         let delivery_keys: Vec<String> = conn

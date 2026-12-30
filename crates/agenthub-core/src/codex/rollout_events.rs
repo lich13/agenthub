@@ -1,8 +1,10 @@
 mod activity;
+mod completion;
 mod message_builder;
 mod pagination;
 
 pub use activity::*;
+pub use completion::*;
 use message_builder::{compact_chat_history, MessageBlockBuilder, PendingToolCall};
 pub use pagination::*;
 
@@ -12,7 +14,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
     sync::Arc,
 };

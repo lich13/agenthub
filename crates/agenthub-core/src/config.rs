@@ -1379,4 +1379,11 @@ impl ProbeConfig {
             && self.notifications.notify_codex
             && self.notifications.notify_reply_needed
     }
+
+    pub fn codex_completions_enabled(&self) -> bool {
+        self.enabled
+            && self.notifications.enabled
+            && self.notifications.notify_codex
+            && self.notifications.notify_completion
+    }
 }

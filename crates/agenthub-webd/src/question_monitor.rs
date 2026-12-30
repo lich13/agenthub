@@ -17,9 +17,9 @@ fn is_fresh(completed_ms: i64) -> bool {
 
 pub(super) type CodexThread = (codex::ThreadSummary, CodexTaskIdentity);
 
-/// Main threads for both question monitors, most recently updated first.
+/// Main threads for the question and completion monitors, most recently updated first.
 pub(super) async fn load_threads(config: &Config) -> Result<Vec<CodexThread>> {
-    if !config.probe.codex_questions_enabled() {
+    if !config.probe.codex_questions_enabled() && !config.probe.codex_completions_enabled() {
         return Ok(Vec::new());
     }
     let paths = codex::resolve_codex_paths(&config.codex.home).codex_paths();

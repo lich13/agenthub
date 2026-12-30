@@ -1,25 +1,84 @@
 //! Existing hooks implementation, split without changing dispatch order.
 use super::*;
+use std::os::unix::process::CommandExt;
 
-pub(super) async fn handle_hook_stop_command(
-    load_config: &notification_delivery::ConfigLoader<'_>,
-    db: &PanelDb,
-    thread_id: Option<String>,
-    turn_id: Option<String>,
-    kind: String,
-) -> Result<HookStopResult> {
-    let config = &load_config()?;
-    let stdin_payload = read_optional_stdin_json()?;
-    clear_account_scope(config, stdin_payload.as_ref(), thread_id.as_deref());
-    let event_input = hook_stop_event_input(
-        config,
-        stdin_payload.as_ref(),
-        thread_id.as_deref(),
-        turn_id.as_deref(),
-        &kind,
-    )?;
-    let event = build_probe_event(config, event_input);
-    handle_built_probe_event(load_config, db, event).await
+/// Codex waits for its Stop hook. Only the header rewrite has to happen before
+/// the thread goes on; a detached helper reads the turn and delivers its event.
+pub(super) fn handle_hook_stop_command(
+    config_path: &Path,
+    thread_id: Option<&str>,
+    turn_id: Option<&str>,
+    kind: &str,
+) -> Result<()> {
+    let payload = read_optional_stdin_json()?;
+    let config = Config::load_runtime(config_path)?;
+    clear_account_scope(&config, payload.as_ref(), thread_id);
+    let mut helper = detached_helper(config_path)?;
+    helper.args(["probe", "hook-stop", "--detached", "--kind", kind]);
+    for (flag, id) in [("--thread-id", thread_id), ("--turn-id", turn_id)] {
+        if let Some(id) = id {
+            helper.args([flag, id]);
+        }
+    }
+    spawn_with_payload(helper, payload.as_ref())
+}
+
+/// Runs in the detached helper, on the input the Stop hook handed over.
+pub(super) async fn deliver_hook_stop(
+    config_path: &Path,
+    thread_id: Option<&str>,
+    turn_id: Option<&str>,
+    kind: &str,
+) -> Result<()> {
+    let payload = read_optional_stdin_json()?;
+    let cache = monitor_start::DaemonMonitorCache::default();
+    let load_config = || cache.load_config(config_path);
+    let config = load_config()?;
+    let input = hook_stop_event_input(&config, payload.as_ref(), thread_id, turn_id, kind)?;
+    let event = build_probe_event(&config, input);
+    record_probe_event_with_bark_timeout(
+        &load_config,
+        &open_panel_db(&config)?,
+        event,
+        Duration::from_secs(3),
+    )
+    .await?;
+    Ok(())
+}
+
+/// This executable again, for work that outlives the hook its host waits for.
+/// Neither the host nor a closing terminal signals a process group of its own.
+pub(super) fn detached_helper(config_path: &Path) -> Result<ProcessCommand> {
+    let executable = env::current_exe().context("resolve current helper executable")?;
+    let mut helper = ProcessCommand::new(executable);
+    helper
+        .arg("--config")
+        .arg(config_path)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(helper)
+}
+
+/// Hands the hook's input over on stdin, never on the command line or in a file.
+fn spawn_with_payload(mut helper: ProcessCommand, payload: Option<&Value>) -> Result<()> {
+    let bytes = payload
+        .map(serde_json::to_vec)
+        .transpose()
+        .context("serialize hook payload")?
+        .unwrap_or_default();
+    let mut child = helper
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("start hook helper")?;
+    let mut stdin = child.stdin.take().context("open hook helper stdin")?;
+    match stdin.write_all(&bytes) {
+        Err(err) if err.kind() != io::ErrorKind::BrokenPipe => {
+            Err(err).context("send hook payload to helper")
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Runs before the event is built so this turn's delivery proof covers the rewritten header.
@@ -44,7 +103,9 @@ pub(super) async fn handle_hook_request_user_input_command(config_path: &Path) -
     let payload = read_optional_stdin_json()?.context("PreToolUse stdin is required")?;
     let config = Config::load_runtime(config_path)?;
     if hook_question(&config, &payload)?.is_some() {
-        schedule_hook_request_user_input_confirmation(config_path, &payload)?;
+        let mut helper = detached_helper(config_path)?;
+        helper.args(["probe", "hook-request-user-input-confirm"]);
+        spawn_with_payload(helper, Some(&payload))?;
     }
     Ok(())
 }
@@ -82,38 +143,6 @@ pub(super) async fn handle_hook_request_user_input_confirm_command(
         std::time::Duration::from_secs(3),
     )
     .await?;
-    Ok(())
-}
-
-pub(super) fn schedule_hook_request_user_input_confirmation(
-    config_path: &Path,
-    payload: &Value,
-) -> Result<()> {
-    let executable = env::current_exe().context("resolve current helper executable")?;
-    let mut child = ProcessCommand::new(executable)
-        .args([
-            "--config",
-            config_path
-                .to_str()
-                .context("config path is not valid UTF-8")?,
-            "probe",
-            "hook-request-user-input-confirm",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("start question confirmation helper")?;
-    let payload = serde_json::to_vec(payload).context("serialize PreToolUse payload")?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .context("open question confirmation stdin")?;
-    if let Err(err) = stdin.write_all(&payload) {
-        if err.kind() != std::io::ErrorKind::BrokenPipe {
-            return Err(err).context("send PreToolUse payload to confirmation helper");
-        }
-    }
     Ok(())
 }
 
