@@ -8,6 +8,12 @@ fn lock_test_cache() -> std::sync::MutexGuard<'static, ()> {
     TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn read(path: &Path, id: &str, key: &str) -> Result<Option<NativeStreamSnapshot>> {
+    with_state(path, FILE_LIMIT, |state, identity| {
+        state.snapshot(id, key, identity)
+    })
+}
+
 fn state() -> State {
     let mut s = State::default();
     s.consume(
@@ -182,6 +188,27 @@ fn only_this_sessions_own_running_commands_mark_its_completion() {
     // It is still running when a later turn ends.
     event(&mut s, "turn/start", json!({"turn":3}));
     assert!(complete(&mut s, 3, "completed"));
+
+    // The user writes again: the server was already there when they asked,
+    // and only what their request starts holds its completion.
+    for (turn, kind) in [(4, "subagent"), (5, "bash"), (6, "pwsh"), (7, "pty-send")] {
+        event(&mut s, "turn/start", json!({"turn":turn}));
+        event(
+            &mut s,
+            "user/message",
+            json!({"source":{"kind":"user"},"content":"fixture"}),
+        );
+        event(&mut s, "job/registered", job(kind, "fixture", kind));
+        assert_eq!(complete(&mut s, turn, "completed"), kind != "subagent");
+    }
+    // A turn DSH starts by itself still belongs to that request.
+    event(&mut s, "turn/start", json!({"turn":8}));
+    event(
+        &mut s,
+        "user/message",
+        json!({"source":{"kind":"tool-jobs"},"content":"fixture"}),
+    );
+    assert!(complete(&mut s, 8, "completed"));
     assert_eq!(
         s.next_seq,
         s.snapshot("fixture", "p/fixture", "x")
@@ -260,6 +287,27 @@ fn background_work_follows_the_log_and_the_session_lock() {
         at_ms: 1_800_000_009_000,
     };
     assert_eq!(work().unwrap(), finished);
+    // A server from an earlier request neither holds the completion nor
+    // moves the time its own commands ended.
+    let mut older = ended.to_vec();
+    older.push(("job/settled", settled("server", 1_800_000_020_000)));
+    let request = [
+        ("job/registered", job("server")),
+        ("user/message", json!({"content":"fixture"})),
+    ];
+    let with_server =
+        |more: &[(&'static str, Value)]| write(&[&request[..], &turn[..], more].concat());
+    with_server(&ended);
+    let held = scan(&paths).unwrap().streams[0].events[0].clone();
+    assert!(held.background);
+    for more in [&ended[..], &older[..]] {
+        with_server(more);
+        assert_eq!(
+            background_work_in(&paths, "project/fixture", "fixture", &held).unwrap(),
+            finished
+        );
+    }
+
     // Context DSH adds by itself is not the user writing again.
     let message = |source: &str| {
         (
@@ -335,6 +383,121 @@ fn fork_inherited_events_do_not_produce_notifications() {
     );
     assert_eq!(kinds(&s), ["completion"]);
 }
+/// The records a source leaves behind when it is forked inside its second
+/// turn: a finished turn, and an open one with a call, a question, an
+/// approval, and a command.
+fn source_records() -> Vec<(&'static str, Value)> {
+    vec![
+        ("session/title", json!({"title":"Fixture"})),
+        ("turn/start", json!({"turn":1})),
+        ("turn/end", json!({"turn":1,"reason":{"kind":"completed"}})),
+        ("turn/start", json!({"turn":2})),
+        (
+            "tool/call",
+            json!({"turn":2,"name":"ask_user_question","callId":"ask","arguments":{"questions":[{"question":"Continue?"}]}}),
+        ),
+        ("approval/asked", json!({"id":"approval"})),
+        (
+            "job/registered",
+            json!({"jobId":"job","owner":"fixture","kind":"bash"}),
+        ),
+    ]
+}
+/// What DSH appends to close an open turn after the fact.
+fn closers(turn: u64, reason: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "tool/result",
+            json!({"turn":turn,"message":{"toolCallId":"ask","isError":true,"content":[]},"error":{"code":"TOOL_OUTCOME_UNKNOWN"}}),
+        ),
+        ("step/end", json!({"turn":turn,"step":0})),
+        ("turn/end", json!({"turn":turn,"reason":{"kind":reason}})),
+    ]
+}
+#[test]
+fn a_fork_inside_a_turn_reports_only_the_turns_of_its_own() {
+    let marker = || ("session/end-seed", json!({"inherited":true}));
+    let fork = |records: Vec<(&'static str, Value)>| {
+        let mut s = State::default();
+        s.consume(
+            json!({"type":"session","version":4,"id":"fixture","isSeeded":true})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        for (kind, data) in records {
+            event(&mut s, kind, data);
+        }
+        s
+    };
+    let turn = |turn: u64| {
+        vec![
+            ("turn/start", json!({"turn":turn})),
+            (
+                "turn/end",
+                json!({"turn":turn,"reason":{"kind":"completed"}}),
+            ),
+        ]
+    };
+    let once = [source_records(), vec![marker()], closers(2, "forked")].concat();
+    let nested = [
+        once.clone(),
+        turn(3),
+        vec![("turn/start", json!({"turn":4}))],
+        vec![marker()],
+        closers(4, "forked"),
+    ]
+    .concat();
+    for (inherited, next) in [(once, 3), (nested, 5)] {
+        let s = fork(inherited.clone());
+        assert!(kinds(&s).is_empty());
+        assert_eq!(s.title, "Fixture");
+        let s = fork([inherited, turn(next)].concat());
+        assert_eq!(kinds(&s), ["completion"]);
+        assert_eq!(s.events[0].turn_id, format!("turn:{next}"));
+        assert!(!s.events[0].background, "the source runs the command");
+    }
+    // Without its marker nothing tells which records are its own.
+    assert!(fork(turn(1)).snapshot("fixture", "p/fixture", "x").is_err());
+}
+#[test]
+fn reopening_a_session_ends_what_was_open_and_keeps_what_was_reported() {
+    let mut s = state();
+    for (kind, data) in [source_records(), closers(2, "interrupted")].concat() {
+        event(&mut s, kind, data);
+    }
+    event(&mut s, "session/end-seed", json!({}));
+    assert_eq!(kinds(&s), ["completion"]);
+    assert!(s.commands.is_empty());
+    // The command ended with the process, so nothing holds the next turn.
+    event(&mut s, "turn/start", json!({"turn":3}));
+    event(
+        &mut s,
+        "turn/end",
+        json!({"turn":3,"reason":{"kind":"completed"}}),
+    );
+    assert_eq!(kinds(&s), ["completion", "completion"]);
+    assert!(!s.events[1].background);
+}
+#[test]
+fn side_conversations_stay_quiet_and_rewind_children_report_like_any_session() {
+    for (origin, reports) in [
+        ("subagent", false),
+        ("side", false),
+        ("rewind", true),
+        ("future", true),
+    ] {
+        let mut s = State::default();
+        s.consume(
+            json!({"type":"session","version":4,"id":"fixture","origin":origin,"parentSession":"root"})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let stream = s.snapshot("fixture", "p/fixture", "x").unwrap();
+        assert_eq!(stream.is_some(), reports, "{origin}");
+    }
+}
 struct FileFixture(PathBuf);
 impl FileFixture {
     fn new(extension: &str) -> Self {
@@ -396,7 +559,7 @@ fn compressed_frames_incrementally_accept_only_complete_records_and_replacement_
         .is_empty());
 }
 #[test]
-fn plaintext_partial_tail_and_unknown_required_events_are_not_published() {
+fn plaintext_partial_tail_is_not_published() {
     let _cache_guard = lock_test_cache();
     let f = FileFixture::new("jsonl");
     let l = lines();
@@ -424,10 +587,59 @@ fn plaintext_partial_tail_and_unknown_required_events_are_not_published() {
             .len(),
         1
     );
+}
+
+#[test]
+fn unknown_records_never_stop_a_session_and_doubtful_ones_show_in_its_source_status() {
+    let end = |turn: u64, reason: &str| ("turn/end", json!({"turn":turn,"reason":{"kind":reason}}));
+    let start = |turn: u64| ("turn/start", json!({"turn":turn}));
+    for (skipped, doubtful) in [
+        (("future/record", json!({"turn":1})), false),
+        (("tool/future", json!({"turn":1})), false),
+        (("approval/policy", json!({"policy":"fixture"})), false),
+        (("turn/suspended", json!({"turn":1})), true),
+        (("approval/withdrawn", json!({"id":"a"})), true),
+    ] {
+        let mut s = state();
+        for (kind, data) in [start(1), skipped, end(1, "completed")] {
+            event(&mut s, kind, data);
+        }
+        assert_eq!(kinds(&s), ["completion"]);
+        assert_eq!(s.unrecognized, doubtful);
+    }
+    // The writer itself says this one may be skipped.
     let mut s = state();
-    assert!(s
-        .consume(br#"{"type":"future-required","seq":0,"time":1800000000000,"data":{}}"#)
-        .is_err());
+    s.consume(br#"{"type":"turn/note","seq":0,"time":1800000000000,"ignorable":true,"data":{}}"#)
+        .unwrap();
+    assert!(!s.unrecognized);
+
+    // An outcome without a meaning here closes its turn and reports nothing.
+    for (kind, data) in [
+        start(1),
+        end(1, "handed-over"),
+        start(2),
+        end(2, "completed"),
+    ] {
+        event(&mut s, kind, data);
+    }
+    assert_eq!(kinds(&s), ["completion"]);
+    assert_eq!(s.events[0].turn_id, "turn:2");
+    assert!(s.unrecognized);
+
+    // Damage and turns that do not pair up are still errors.
+    for broken in [
+        json!({"type":"turn/end","seq":5,"time":1,"data":{"turn":3,"reason":{"kind":"completed"}}}),
+        json!({"type":"future/record","seq":7,"time":1,"data":{}}),
+        json!({"seq":5,"time":1,"data":{}}),
+    ] {
+        let mut s = state();
+        for (kind, data) in [start(1), end(1, "aborted"), start(2), end(2, "aborted")] {
+            event(&mut s, kind, data);
+        }
+        event(&mut s, "step/end", json!({}));
+        assert!(s.consume(broken.to_string().as_bytes()).is_err());
+    }
+    assert!(state().consume(b"{\"type\":").is_err());
 }
 
 #[test]

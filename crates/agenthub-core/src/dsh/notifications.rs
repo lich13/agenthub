@@ -36,19 +36,26 @@ pub(crate) fn evict_idle_cache(max_idle: std::time::Duration) {
 struct State {
     header: Option<Value>,
     next_seq: u64,
-    inherited: u64,
+    /// Where this session's own records start. A fork tells by a marker that
+    /// follows everything it inherited.
+    own_from: Option<u64>,
     open_turn: Option<u64>,
     last_text: String,
     title: String,
     timed: bool,
     pending: BTreeMap<String, (NativeTurnEvent, bool, bool)>,
     events: VecDeque<NativeTurnEvent>,
-    /// This session's own shell commands that have not settled.
-    commands: BTreeSet<String>,
-    /// When the last of them settled.
+    /// This session's own shell commands that have not settled, with the
+    /// position of their registration.
+    commands: BTreeMap<String, u64>,
+    /// When the last one a completion waits for settled.
     settled_ms: Option<i64>,
     /// Position of the last turn start or message a person sent.
     resumed: u64,
+    /// Position of the last message a person sent.
+    asked: u64,
+    /// A skipped record may have changed what this session waits for.
+    unrecognized: bool,
 }
 
 fn text(value: &Value) -> String {
@@ -103,16 +110,11 @@ impl State {
                 "unsupported DSH format"
             );
             valid_id(row["id"].as_str().context("missing DSH identity")?)?;
-            ensure!(
-                row.get("origin").is_none() || row["origin"] == "subagent",
-                "unknown DSH origin"
-            );
-            self.inherited = if row["isSeeded"] == true {
-                row["inheritedEventCount"]
-                    .as_u64()
-                    .context("missing DSH inherited boundary")?
+            self.own_from = if row["isSeeded"] == true {
+                // Older logs name the boundary here.
+                row["inheritedEventCount"].as_u64()
             } else {
-                0
+                Some(0)
             };
             self.header = Some(row);
             return Ok(());
@@ -121,7 +123,7 @@ impl State {
         ensure!(seq < 200_000, "DSH source exceeds record limit");
         ensure!(seq == self.next_seq, "DSH sequence changed");
         self.next_seq = seq.checked_add(1).context("invalid DSH sequence")?;
-        if seq < self.inherited {
+        if self.own_from.is_some_and(|from| seq < from) {
             return Ok(());
         }
         let kind = row["type"].as_str().context("missing DSH event type")?;
@@ -154,6 +156,7 @@ impl State {
                 // DSH adds context, skills and job results as user messages too.
                 if matches!(source, None | Some("user" | "user-question-reply")) {
                     self.resumed = seq + 1;
+                    self.asked = seq + 1;
                 }
                 if source == Some("user-question-reply") {
                     if let Some(id) = data["source"]["callId"].as_str() {
@@ -257,34 +260,59 @@ impl State {
                     .header
                     .as_ref()
                     .is_some_and(|header| header["id"] == data["owner"]);
-                if own && data["kind"] == "bash" {
+                if own && matches!(data["kind"].as_str(), Some("bash" | "pwsh" | "pty-send")) {
                     if let Some(id) = data["jobId"].as_str() {
-                        self.commands.insert(id.to_owned());
+                        self.commands.insert(id.to_owned(), seq + 1);
                     }
                 }
             }
             "job/settled" => {
-                if data["jobId"]
+                let started = data["jobId"]
                     .as_str()
-                    .is_some_and(|id| self.commands.remove(id))
-                {
+                    .and_then(|id| self.commands.remove(id));
+                if started.is_some_and(|at| at > self.asked) {
                     self.settled_ms = native_probe::timestamp(&data["finishedAt"])
                         .or_else(|| native_probe::timestamp(&row["time"]))
                         .max(self.settled_ms);
                 }
             }
-            "turn/end" => {
-                let turn = turn
-                    .filter(|value| Some(*value) == self.open_turn)
-                    .context("unmatched DSH turn end")?;
+            "session/end-seed" if data["inherited"] == true => {
+                // Everything so far belongs to the session this one was
+                // forked from. Its title and tools still hold.
+                *self = Self {
+                    header: self.header.take(),
+                    next_seq: self.next_seq,
+                    own_from: Some(seq),
+                    title: std::mem::take(&mut self.title),
+                    timed: self.timed,
+                    ..Self::default()
+                };
+            }
+            "session/end-seed" => {
+                // DSH opened the session again: what the process before left
+                // open ended with it, and what it reported stays.
                 self.open_turn = None;
-                self.pending.retain(|_, (_, _, continued)| *continued);
+                self.pending.clear();
+                if self.waits() {
+                    self.settled_ms = native_probe::timestamp(&row["time"]).max(self.settled_ms);
+                }
+                self.commands.clear();
+            }
+            "turn/end" => {
                 let reason = data["reason"]["kind"]
                     .as_str()
                     .context("missing DSH turn outcome")?;
+                // DSH closes a turn after the fact when it reopens a session
+                // or forks one inside a turn. The fork inherited its start.
+                let late = matches!(reason, "interrupted" | "forked");
+                let turn = turn
+                    .filter(|value| late || Some(*value) == self.open_turn)
+                    .context("unmatched DSH turn end")?;
+                self.open_turn = None;
+                self.pending.retain(|_, (_, _, continued)| *continued);
                 let event = match reason {
                     "completed" => Some(NativeTurnEvent {
-                        background: !self.commands.is_empty(),
+                        background: self.waits(),
                         ..make("completion", format!("turn:{turn}"), self.last_text.clone())?
                     }),
                     "error" | "max-tokens" => Some(make(
@@ -292,8 +320,11 @@ impl State {
                         format!("turn:{turn}"),
                         "主回合未能完成，请打开 DSH 查看详情。".into(),
                     )?),
-                    "aborted" | "blocked" => None,
-                    _ => anyhow::bail!("unknown DSH turn outcome"),
+                    "aborted" | "blocked" | "interrupted" | "forked" => None,
+                    _ => {
+                        self.unrecognized = true;
+                        None
+                    }
                 };
                 if let Some(event) = event {
                     self.events.push_back(event);
@@ -302,68 +333,26 @@ impl State {
                     self.events.pop_front();
                 }
             }
-            // Released v4 events that do not alter these four notification states.
-            "action-cards/decision"
-            | "agent-preset/selected"
-            | "agent/inbox/spliced"
-            | "approval/policy"
-            | "assistant/attempt"
-            | "assistant/message"
-            | "command/done"
-            | "command/run"
-            | "compaction/end"
-            | "compaction/prune"
-            | "compaction/start"
-            | "compaction/summary"
-            | "deliverables/presented"
-            | "developer/message"
-            | "environment/change"
-            | "feedback/message-delete"
-            | "feedback/message-put"
-            | "feedback/record"
-            | "goal/change"
-            | "hook/invoked"
-            | "hook/result"
-            | "image/offload"
-            | "llm/retry"
-            | "model/selection"
-            | "permission/preset"
-            | "plan/mode"
-            | "request/context"
-            | "sandbox/mode"
-            | "schedule/change"
-            | "session-log-deepseek/delivery-accepted"
-            | "session/end-seed"
-            | "session/title-llm-request"
-            | "step/end"
-            | "subagent/catalog"
-            | "subagent/descriptor"
-            | "subagent/model-selection-policy"
-            | "system/message"
-            | "team/member"
-            | "team/message/delivered"
-            | "team/message/queued"
-            | "team/mode"
-            | "team/task"
-            | "todo/write"
-            | "tool-workflow/agent-end"
-            | "tool-workflow/agent-start"
-            | "tool-workflow/run-end"
-            | "tool-workflow/run-start"
-            | "tool/call"
-            | "tool/ptc-dispatch"
-            | "tool/ptc-dispatch-start"
-            | "web/deepseek-search-llm-request"
-            | "working-directory/change"
-            | "workspace-root/change"
-            | "workspace/changes" => {}
-            _ => ensure!(row["ignorable"] == true, "unknown required DSH event"),
+            // No other record alters these four notification states. A new one
+            // among the families that do is worth a look.
+            _ => {
+                self.unrecognized |= row["ignorable"] != true
+                    && kind != "approval/policy"
+                    && ["turn/", "approval/", "job/", "user/"]
+                        .iter()
+                        .any(|family| kind.starts_with(family));
+            }
         }
         ensure!(
             self.pending.len() <= EVENT_LIMIT,
             "too many DSH pending requests"
         );
         Ok(())
+    }
+    /// Whether a command started since the user last wrote is still running.
+    /// An older one, such as a server, was already running when they asked.
+    fn waits(&self) -> bool {
+        self.commands.values().any(|at| *at > self.asked)
     }
     fn snapshot(
         &self,
@@ -373,9 +362,10 @@ impl State {
     ) -> Result<Option<NativeStreamSnapshot>> {
         let header = self.header.as_ref().context("missing DSH header")?;
         ensure!(header["id"] == id, "DSH identity mismatch");
-        if header["origin"] == "subagent" {
+        if matches!(origin(header), Origin::Child(_)) {
             return Ok(None);
         }
+        self.own_from.context("missing DSH inherited boundary")?;
         let title =
             native_probe::notification_title(&self.title, id, header["cwd"].as_str().unwrap_or(""));
         let mut events = self.events.iter().cloned().collect::<Vec<_>>();
@@ -391,12 +381,6 @@ impl State {
             events: events.into(),
         }))
     }
-}
-
-fn read(path: &Path, id: &str, key: &str) -> Result<Option<NativeStreamSnapshot>> {
-    with_state(path, FILE_LIMIT, |state, identity| {
-        state.snapshot(id, key, identity)
-    })
 }
 
 /// Folds the log up to its last complete record and hands the result, with
@@ -512,7 +496,7 @@ fn with_state<T>(
         + current
             .state
             .commands
-            .iter()
+            .keys()
             .map(|id| id.len() + 64)
             .sum::<usize>();
     CACHE.insert(current, |c| c.path == path, |c| c.bytes as u64);
@@ -533,8 +517,9 @@ pub(super) struct SessionDirectory {
 }
 
 pub(super) fn session_directories(paths: &DshPaths) -> Result<(Vec<SessionDirectory>, usize)> {
+    ensure!(paths.home.is_absolute(), "DSH_HOME 必须是绝对路径");
     let root = paths.home.join("sessions");
-    if !directory(&root)? {
+    if !directory(&paths.home)? || !directory(&root)? {
         return Ok((Vec::new(), 0));
     }
     let mut dirs = Vec::new();
@@ -568,11 +553,9 @@ pub fn scan(paths: &DshPaths) -> Result<NativeScan> {
 }
 
 pub fn scan_selected(paths: &DshPaths, selected: Option<&str>) -> Result<NativeScan> {
-    let index = registry(paths)?;
     let (dirs, count) = session_directories(paths)?;
     ensure!(count <= 10_000, "DSH source inventory exceeds limit");
-    let archived = index.map(|r| r.archived).unwrap_or_default();
-    Ok(scan_directories(&dirs, &archived, |id| {
+    Ok(scan_directories(&dirs, &archived(paths).ids, |id| {
         selected.is_none_or(|selected| selected == id)
     }))
 }
@@ -596,9 +579,17 @@ pub(super) fn scan_directories(
             continue;
         }
         let key = format!("{}/{id}", dir.project);
-        match session_log(&dir.path).and_then(|log| read(&log, id, &key)) {
-            Ok(Some(stream)) => scan.streams.push(stream),
-            Ok(None) => {}
+        let read = session_log(&dir.path).and_then(|log| {
+            with_state(&log, FILE_LIMIT, |state, identity| {
+                Ok((state.snapshot(id, &key, identity)?, state.unrecognized))
+            })
+        });
+        match read {
+            Ok((Some(stream), unrecognized)) => {
+                scan.streams.push(stream);
+                scan.errors += usize::from(unrecognized);
+            }
+            Ok((None, _)) => {}
             Err(_) => scan.errors += 1,
         }
     }
@@ -655,12 +646,12 @@ fn background_work_in(
         );
         Ok(if state.resumed > event.position {
             BackgroundWork::Superseded
-        } else if state.commands.is_empty() {
+        } else if state.waits() {
+            BackgroundWork::Running
+        } else {
             BackgroundWork::Finished {
                 at_ms: state.settled_ms.unwrap_or(event.timestamp_ms),
             }
-        } else {
-            BackgroundWork::Running
         })
     })?;
     if work != BackgroundWork::Running {

@@ -68,6 +68,41 @@ pub(crate) struct DshArchiveDeleteResult {
     pub deleted_bytes: u64,
 }
 
+/// Where DSH says a session came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Origin {
+    /// An ordinary session, a fork, or the rewind child that took its
+    /// source's place.
+    Main,
+    /// A subagent or a side conversation: DSH hides it, and it is deleted
+    /// with the session it names as its parent.
+    Child(Option<String>),
+    /// A kind this version does not know. Readers show it like an ordinary
+    /// session; a cleanup leaves it alone.
+    Unknown,
+}
+
+pub(super) fn origin(header: &Value) -> Origin {
+    match header.get("origin").map(Value::as_str) {
+        None | Some(Some("rewind")) => Origin::Main,
+        Some(Some("subagent" | "side")) => Origin::Child(
+            header["parentSession"]
+                .as_str()
+                .filter(|parent| valid_id(parent).is_ok())
+                .map(str::to_owned),
+        ),
+        Some(_) => Origin::Unknown,
+    }
+}
+
+/// The archive list as far as a reader needs it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Archived {
+    pub ids: BTreeSet<String>,
+    /// Why the list may be wrong, for the sessions shown with it.
+    pub warning: Option<&'static str>,
+}
+
 struct Registry {
     path: PathBuf,
     bytes: Vec<u8>,
@@ -181,6 +216,59 @@ fn standard_layout(paths: &DshPaths) -> Result<()> {
     Ok(())
 }
 
+fn missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The archived sessions an index names, whatever its version.
+fn archived_ids(index: &Value) -> Result<BTreeSet<String>> {
+    let global = index["global"].as_object().context("DSH 归档索引损坏")?;
+    let Some(ids) = global.get("archivedSessionIds") else {
+        return Ok(BTreeSet::new());
+    };
+    ids.as_array()
+        .context("DSH 归档名单损坏")?
+        .iter()
+        .map(|id| {
+            let id = id.as_str().context("DSH 归档线程身份损坏")?;
+            valid_id(id)?;
+            Ok(id.to_owned())
+        })
+        .collect()
+}
+
+/// Reads the archive list for display and notifications. An index of another
+/// version or layout still answers; one that cannot be read costs the
+/// archived state, never the sessions themselves. Writers use [`registry`].
+pub(super) fn archived(paths: &DshPaths) -> Archived {
+    let path = paths.home.join("storages/workspace.json");
+    if missing(&path) {
+        return Archived::default();
+    }
+    let ids = read_bounded(&path, INDEX_LIMIT)
+        .and_then(|bytes| Ok(serde_json::from_slice::<Value>(&bytes)?))
+        .and_then(|index| archived_ids(&index));
+    match ids {
+        Ok(ids) => Archived { ids, warning: None },
+        Err(_) => Archived {
+            warning: Some("DSH 归档索引无法识别，归档状态可能不准确"),
+            ..Archived::default()
+        },
+    }
+}
+
+/// The archive list of an index that also passed the checks of [`registry`].
+fn archived_for_change(paths: &DshPaths) -> Result<Archived> {
+    Ok(Archived {
+        ids: registry(paths)?
+            .map(|index| index.archived)
+            .unwrap_or_default(),
+        warning: None,
+    })
+}
+
+/// Reads the index for a change or a cleanup, which only happens on a layout
+/// and version whose rules are known.
 fn registry(paths: &DshPaths) -> Result<Option<Registry>> {
     ensure!(paths.home.is_absolute(), "DSH_HOME 必须是绝对路径");
     if !directory(&paths.home)? {
@@ -192,16 +280,17 @@ fn registry(paths: &DshPaths) -> Result<Option<Registry>> {
         return Ok(None);
     }
     let path = storages.join("workspace.json");
-    if !path.try_exists()? {
+    if missing(&path) {
         return Ok(None);
     }
     let stamp = file_stamp(&path)?;
     let bytes = read_bounded(&path, INDEX_LIMIT)?;
     ensure!(stamp == file_stamp(&path)?, "DSH 归档索引正在变化，请重试");
     let value: Value = serde_json::from_slice(&bytes).context("DSH 归档索引损坏")?;
+    let version = value.pointer("/unit/version").and_then(Value::as_u64);
     ensure!(
         value.pointer("/unit/name").and_then(Value::as_str) == Some("workspace")
-            && value.pointer("/unit/version").and_then(Value::as_u64) == Some(2),
+            && matches!(version, Some(2 | 3)),
         "不支持的 DSH 归档索引格式"
     );
     ensure!(
@@ -210,16 +299,7 @@ fn registry(paths: &DshPaths) -> Result<Option<Registry>> {
             .is_none_or(Value::is_null),
         "DSH 工作区变更未完成，请先在 DSH 中恢复后重试"
     );
-    let ids = value
-        .pointer("/global/archivedSessionIds")
-        .and_then(Value::as_array)
-        .context("DSH 归档名单损坏")?;
-    let mut archived = BTreeSet::new();
-    for value in ids {
-        let id = value.as_str().context("DSH 归档线程身份损坏")?;
-        valid_id(id)?;
-        archived.insert(id.to_owned());
-    }
+    let archived = archived_ids(&value)?;
     let workspaces = value
         .pointer("/tables/workspaces")
         .and_then(Value::as_object)
@@ -240,6 +320,14 @@ fn registry(paths: &DshPaths) -> Result<Option<Registry>> {
         ensure!(
             row.get("sessionIds").is_some_and(valid_references),
             "DSH 工作区线程索引损坏"
+        );
+        // Version 3 keeps the directories of a workspace in its environment.
+        ensure!(
+            version == Some(2)
+                || row["defaultEnvironmentId"]
+                    .as_str()
+                    .is_some_and(|id| value["tables"]["environments"].get(id).is_some()),
+            "DSH 工作区环境索引损坏"
         );
     }
     Ok(Some(Registry {
@@ -282,15 +370,10 @@ fn header(path: &Path, compressed: bool, id: &str) -> Result<Option<String>> {
                 .is_some_and(|v| (1..=4).contains(&v)),
         "不支持或不匹配的 DSH 会话身份"
     );
-    if value["origin"] == "subagent" {
-        let parent = value["parentSession"]
-            .as_str()
-            .context("DSH 子线程缺少父线程身份")?;
-        valid_id(parent)?;
-        Ok(Some(parent.into()))
-    } else {
-        ensure!(value.get("origin").is_none(), "无法确认 DSH 会话来源");
-        Ok(None)
+    match origin(&value) {
+        Origin::Main => Ok(None),
+        Origin::Child(parent) => parent.context("DSH 子线程缺少父线程身份").map(Some),
+        Origin::Unknown => anyhow::bail!("无法确认 DSH 会话来源"),
     }
 }
 

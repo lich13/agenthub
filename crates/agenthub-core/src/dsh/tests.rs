@@ -121,6 +121,59 @@ fn removes_archived_tree_and_exact_references_but_preserves_forks_and_shared_dat
 }
 
 #[test]
+fn cleanup_takes_side_conversations_along_and_leaves_rewinds_and_unknown_origins() {
+    let f = Fixture::new(&["root", "odd"]);
+    let mut index = f.read_index();
+    index["unit"]["version"] = json!(3);
+    let workspace = &mut index["tables"]["workspaces"]["workspace"];
+    workspace["defaultEnvironmentId"] = json!("environment");
+    workspace.as_object_mut().unwrap().remove("path");
+    index["tables"]["environments"] =
+        json!({"environment":{"resources":[{"kind":"dir","path":"/fixture"}]}});
+    f.index(index);
+    let root = f.session("root", None, false, false);
+    let with_origin = |id: &str, origin: &str, parent: &str| {
+        let dir = f.session(id, Some(parent), true, false);
+        let log = dir.join("session.v4.jsonl");
+        let text = fs::read_to_string(&log).unwrap();
+        let origin = format!("\"origin\":\"{origin}\"");
+        fs::write(&log, text.replace("\"origin\":\"subagent\"", &origin)).unwrap();
+        dir
+    };
+    let agent = with_origin("child", "subagent", "root");
+    let side = with_origin("side", "side", "child");
+    let rewind = with_origin("rewind", "rewind", "root");
+    let odd = with_origin("odd", "future", "root");
+    let (plan, _) = preview_with_bytes(&f.paths).unwrap();
+    let candidates: Vec<_> = plan
+        .candidates
+        .iter()
+        .map(|c| (c.id.as_str(), c.archive_id.as_str(), c.reason.is_some()))
+        .collect();
+    assert_eq!(
+        candidates,
+        [
+            ("child", "root", false),
+            ("odd", "odd", true),
+            ("root", "root", false),
+            ("side", "root", false),
+        ]
+    );
+    let result = f.execute(&["root", "child", "side", "odd"]);
+    assert_eq!(result.deleted_threads, 3);
+    assert!(!root.exists() && !agent.exists() && !side.exists());
+    assert!(rewind.exists() && odd.exists());
+    let index = f.read_index();
+    assert_eq!(index["global"]["archivedSessionIds"], json!(["odd"]));
+    assert!(index["tables"]["environments"]["environment"].is_object());
+
+    let mut broken = index;
+    broken["tables"]["environments"] = json!({});
+    f.index(broken);
+    assert!(preview_with_bytes(&f.paths).is_err());
+}
+
+#[test]
 fn restored_targets_are_skipped_and_new_archives_are_not_added_to_execution() {
     let f = Fixture::new(&["root"]);
     let root = f.session("root", None, false, false);

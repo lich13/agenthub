@@ -1,5 +1,5 @@
 //! DeepSeek Harness (DSH) native session listing, reading, and 5-action mutations.
-//! Backed by `$DSH_HOME/storages/workspace.json` (v2), `storages/session_projcache`,
+//! Backed by `$DSH_HOME/storages/workspace.json`, `storages/session_projcache`,
 //! and `sessions/<project>/<session>/session.v{1..4}.jsonl[.zstd]`.
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -13,9 +13,10 @@ use std::{
 };
 
 use super::{
-    directory, ensure_no_running_dsh_process, file_stamp, first_line, leaf_first, log_reader,
-    read_bounded, registry, regular_file, remove_cache, remove_references, remove_session,
-    save_registry, standard_layout, valid_id, DshPaths, HEADER_LIMIT, RESUME_PINS,
+    archived, archived_for_change, directory, ensure_no_running_dsh_process, file_stamp,
+    first_line, leaf_first, log_reader, origin, read_bounded, registry, regular_file, remove_cache,
+    remove_references, remove_session, save_registry, valid_id, Archived, DshPaths, Origin,
+    HEADER_LIMIT, RESUME_PINS,
 };
 
 /// How long one session list serves the items of a batch.
@@ -44,14 +45,19 @@ struct DiscoveredSession {
     version: u32,
     compressed: bool,
     header: Value,
-    parent_subagent_of: Option<String>,
+    origin: Origin,
 }
 
 impl DiscoveredSession {
-    fn is_subagent(&self) -> bool {
-        self.parent_subagent_of.is_some()
-            || self.header["origin"].as_str() == Some("subagent")
-            || self.header["delegationDepth"].as_u64().unwrap_or(0) > 0
+    fn is_child(&self) -> bool {
+        matches!(self.origin, Origin::Child(_))
+    }
+
+    fn parent(&self) -> Option<&str> {
+        match &self.origin {
+            Origin::Child(parent) => parent.as_deref(),
+            _ => None,
+        }
     }
 
     fn is_internal_no_cwd(&self) -> bool {
@@ -161,11 +167,6 @@ fn read_header_json(path: &Path, compressed: bool, expected_id: &str) -> Result<
 }
 
 fn discover_all_sessions(paths: &DshPaths) -> Result<Vec<DiscoveredSession>> {
-    ensure!(paths.home.is_absolute(), "DSH_HOME 必须是绝对路径");
-    if !directory(&paths.home)? {
-        return Ok(Vec::new());
-    }
-    standard_layout(paths)?;
     let (dirs, _) = super::notifications::session_directories(paths)?;
     Ok(discover_directories(&dirs))
 }
@@ -189,14 +190,6 @@ fn discover_session(
         return Ok(None);
     };
     let header = read_header_json(&log_path, compressed, id)?;
-    let parent_subagent_of = if header["origin"].as_str() == Some("subagent") {
-        header["parentSession"]
-            .as_str()
-            .filter(|p| valid_id(p).is_ok())
-            .map(str::to_owned)
-    } else {
-        None
-    };
     Ok(Some(DiscoveredSession {
         id: id.into(),
         project_key,
@@ -204,8 +197,8 @@ fn discover_session(
         log_path,
         version,
         compressed,
+        origin: origin(&header),
         header,
-        parent_subagent_of,
     }))
 }
 
@@ -363,7 +356,8 @@ fn try_read_projcache(paths: &DshPaths, session: &DiscoveredSession) -> Option<F
     let updated_at_ms = rows["sessionListMetadata"]["val"]["lastPromptAt"]
         .as_i64()
         .or_else(|| session.header["createdAt"].as_i64());
-    let outline = rows["turnOutline"]["val"].as_array();
+    let outline = &rows["turnOutline"]["val"];
+    let outline = outline.as_array().or_else(|| outline["turns"].as_array());
     let message_count = outline.map_or(0, |arr| arr.len() * 2);
     let prompt = |item: &Value, limit: usize| {
         item["prompt"]
@@ -571,7 +565,7 @@ fn dsh_pending_result(content: &Value) -> bool {
 fn build_summary(
     paths: &DshPaths,
     session: &DiscoveredSession,
-    archived_set: &BTreeSet<String>,
+    archive: &Archived,
 ) -> ProviderSessionSummary {
     let locked = probe_session_locked_readonly(&session.dir).unwrap_or(false);
     let folded = fold_log_metadata(session).unwrap_or_else(|_| {
@@ -579,7 +573,7 @@ fn build_summary(
         // or too damaged to read.
         std::sync::Arc::new(try_read_projcache(paths, session).unwrap_or_default())
     });
-    let archived = archived_set.contains(&session.id);
+    let archived = archive.ids.contains(&session.id);
     let running = !archived && locked && folded.open_turn;
     let title = folded
         .title
@@ -652,7 +646,7 @@ fn build_summary(
         delete_block_reason: locked
             .then(|| "该会话正在 DeepSeek Harness 中运行，请先退出后再删除".into()),
         read_error: None,
-        read_warning: None,
+        read_warning: archive.warning.map(str::to_owned),
     }
 }
 
@@ -672,9 +666,9 @@ fn attach_storage_size(paths: &DshPaths, summary: &mut ProviderSessionSummary) {
 fn summary_with_storage(
     paths: &DshPaths,
     session: &DiscoveredSession,
-    archived: &BTreeSet<String>,
+    archive: &Archived,
 ) -> ProviderSessionSummary {
-    let mut summary = build_summary(paths, session, archived);
+    let mut summary = build_summary(paths, session, archive);
     attach_storage_size(paths, &mut summary);
     summary
 }
@@ -683,16 +677,16 @@ fn list_discovered(
     paths: &DshPaths,
     request: &ProviderListRequest,
     discovered: &[DiscoveredSession],
-    archived_set: &BTreeSet<String>,
+    archive: &Archived,
 ) -> Vec<ProviderSessionSummary> {
     let mut items: Vec<ProviderSessionSummary> = discovered
         .iter()
-        .filter(|s| !s.is_subagent() && !s.is_internal_no_cwd())
+        .filter(|s| !s.is_child() && !s.is_internal_no_cwd())
         .filter(|s| match request.archived {
-            Some(flag) => archived_set.contains(&s.id) == flag,
+            Some(flag) => archive.ids.contains(&s.id) == flag,
             None => true,
         })
-        .map(|s| build_summary(paths, s, archived_set))
+        .map(|s| build_summary(paths, s, archive))
         .filter(|item| matches_query(item, request.q.as_deref()))
         .collect();
 
@@ -715,12 +709,11 @@ pub(crate) fn list_sessions_without_storage(
     paths: &DshPaths,
     request: &ProviderListRequest,
 ) -> Result<Vec<ProviderSessionSummary>> {
-    let archived = registry(paths)?.map(|r| r.archived).unwrap_or_default();
     Ok(list_discovered(
         paths,
         request,
         &discover_all_sessions(paths)?,
-        &archived,
+        &archived(paths),
     ))
 }
 
@@ -729,18 +722,16 @@ pub(crate) fn probe_sessions(
     request: &ProviderListRequest,
     candidate: impl Fn(&ProviderSessionSummary) -> bool,
 ) -> Result<(Vec<ProviderSessionSummary>, crate::native_probe::NativeScan)> {
-    ensure!(paths.home.is_absolute(), "DSH_HOME 必须是绝对路径");
-    standard_layout(paths)?;
-    let archived = registry(paths)?.map(|r| r.archived).unwrap_or_default();
+    let archive = archived(paths);
     let (dirs, count) = super::notifications::session_directories(paths)?;
-    let items = list_discovered(paths, request, &discover_directories(&dirs), &archived);
+    let items = list_discovered(paths, request, &discover_directories(&dirs), &archive);
     let selected: BTreeSet<_> = items
         .iter()
         .filter(|s| candidate(s))
         .map(|s| s.id.as_str())
         .collect();
     let scan = if count <= 10_000 && !selected.is_empty() {
-        super::notifications::scan_directories(&dirs, &archived, |id| selected.contains(id))
+        super::notifications::scan_directories(&dirs, &archive.ids, |id| selected.contains(id))
     } else {
         crate::native_probe::NativeScan::default()
     };
@@ -751,7 +742,6 @@ fn find_root_session(paths: &DshPaths, id: &str) -> Result<DiscoveredSession> {
     valid_id(id)?;
     ensure!(paths.home.is_absolute(), "DSH_HOME 必须是绝对路径");
     if directory(&paths.home)? {
-        standard_layout(paths)?;
         let root = paths.home.join("sessions");
         if directory(&root)? {
             for project in fs::read_dir(root)? {
@@ -769,7 +759,7 @@ fn find_root_session(paths: &DshPaths, id: &str) -> Result<DiscoveredSession> {
                     continue;
                 }
                 if let Ok(Some(session)) = discover_session(dir, key, id) {
-                    if !session.is_subagent() {
+                    if !session.is_child() {
                         return Ok(session);
                     }
                 }
@@ -789,9 +779,49 @@ pub(crate) fn session_summary_without_storage(
     paths: &DshPaths,
     id: &str,
 ) -> Result<ProviderSessionSummary> {
-    let archived = registry(paths)?.map(|r| r.archived).unwrap_or_default();
     let found = find_root_session(paths, id)?;
-    Ok(build_summary(paths, &found, &archived))
+    Ok(build_summary(paths, &found, &archived(paths)))
+}
+
+/// The stored object of an image reference. Files DSH keeps verbatim live in
+/// a tree of their own and are never read as images.
+fn stored_image(paths: &DshPaths, part: &Value) -> Option<PathBuf> {
+    let digest = part["attachment"]["attachmentId"]
+        .as_str()
+        .filter(|_| part["type"] == "image")?
+        .strip_prefix("sha256:")?;
+    let valid = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    valid.then(|| {
+        paths
+            .home
+            .join("attachments/v1/objects")
+            .join(&digest[..2])
+            .join(digest)
+    })
+}
+
+/// Stored objects are named after their digest; the message knows the name
+/// the user gave them.
+fn name_stored_images(message: &mut crate::user_message::UserMessage, content: &Value) {
+    for attachment in &mut message.attachments {
+        let digest = attachment
+            .path
+            .as_deref()
+            .and_then(|p| p.rsplit('/').next());
+        let name = content.as_array().into_iter().flatten().find_map(|part| {
+            let image = &part["attachment"];
+            let id = image["attachmentId"].as_str()?;
+            (id.strip_prefix("sha256:") == digest)
+                .then(|| image["name"].as_str())
+                .flatten()
+        });
+        if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+            attachment.name = name.chars().filter(|c| !c.is_control()).take(160).collect();
+        }
+    }
 }
 
 fn resolve_dsh_attachment_parts(paths: &DshPaths, content: &Value) -> Value {
@@ -802,26 +832,28 @@ fn resolve_dsh_attachment_parts(paths: &DshPaths, content: &Value) -> Value {
     for part in arr {
         let ptype = part["type"].as_str().unwrap_or("");
         if ptype == "image" || ptype == "attachment" || ptype == "file" {
-            let candidate_path = part["path"].as_str().map(PathBuf::from).or_else(|| {
-                part["sha256"].as_str().and_then(|hash| {
-                    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        let p1 = paths
+            let older = || {
+                part["path"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        let hash = part["sha256"].as_str().filter(|hash| {
+                            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                        })?;
+                        let request = paths
                             .home
                             .join("cache/attachments/request-images")
                             .join(&hash[..2])
                             .join(hash);
-                        if p1.is_file() {
-                            return Some(p1);
-                        }
-                        let p2 = paths.home.join("attachments").join(hash);
-                        if p2.is_file() {
-                            return Some(p2);
-                        }
-                    }
-                    None
-                })
-            });
-            if let Some(resolved) = candidate_path.filter(|p| p.is_file()) {
+                        Some(if request.is_file() {
+                            request
+                        } else {
+                            paths.home.join("attachments").join(hash)
+                        })
+                    })
+                    .filter(|path| path.is_file())
+            };
+            if let Some(resolved) = stored_image(paths, part).or_else(older) {
                 let pstr = resolved.to_string_lossy().into_owned();
                 out.push(json!({"type": "text", "text": format!("<image path=\"{pstr}\">")}));
                 out.push(json!({
@@ -908,6 +940,11 @@ fn parse_events(
                     current_turn = Some(format!("turn-{t}"));
                 }
             }
+            // A fork inside a turn: the results DSH adds for its open calls
+            // and the end of that turn follow the marker.
+            "session/end-seed" if data["inherited"] == true => {
+                turn_assistant_indices.clear();
+            }
             "turn/end" | "session/end-seed" => {
                 turn_assistant_indices.clear();
                 let reason = data["reason"]["kind"].as_str().unwrap_or("completed");
@@ -932,8 +969,9 @@ fn parse_events(
                 }
                 let event_id = format!("seq-{seq}-user");
                 let normalized_content = resolve_dsh_attachment_parts(paths, &data["content"]);
-                let user_msg =
+                let mut user_msg =
                     crate::user_message::parse_user_message(&event_id, &normalized_content);
+                name_stored_images(&mut user_msg, &data["content"]);
                 if user_msg.text.trim().is_empty() && user_msg.attachments.is_empty() {
                     return Ok(());
                 }
@@ -1165,8 +1203,7 @@ pub fn session_detail(
         "DeepSeek Harness 暂不支持子智能体详情读取"
     );
     let session = find_root_session(paths, &request.session_key)?;
-    let archived = registry(paths)?.map(|r| r.archived).unwrap_or_default();
-    let summary = summary_with_storage(paths, &session, &archived);
+    let summary = summary_with_storage(paths, &session, &archived(paths));
     let events = cached_events(paths, &session)?;
     paginate_provider_detail(summary, &events, request)
 }
@@ -1176,8 +1213,7 @@ pub fn read_attachment(
     request: &crate::user_message::SessionAttachmentRequest,
 ) -> Result<crate::user_message::SessionAttachmentResponse> {
     let session = find_root_session(paths, &request.session_key)?;
-    let archived = registry(paths)?.map(|r| r.archived).unwrap_or_default();
-    let summary = build_summary(paths, &session, &archived);
+    let summary = build_summary(paths, &session, &archived(paths));
     cached_events(paths, &session)?.read_attachment(&summary.cwd, request)
 }
 
@@ -1266,6 +1302,9 @@ pub fn rename_session(
         session.version == 4,
         "旧版 DSH 会话格式（v1-v3）为只读，不支持改名"
     );
+    // A layout or index this version does not know is refused before the log
+    // changes; nothing after the append can fail on it any more.
+    let archive = archived_for_change(paths)?;
     let Some(_lease) = try_acquire_session_lease(&session.dir)? else {
         bail!("该会话正在 DeepSeek Harness 中打开，请先关闭或切换会话后再改名");
     };
@@ -1356,10 +1395,7 @@ pub fn rename_session(
     let mut cache_outcome = Outcome::default();
     let _ = remove_cache(paths, id, &mut cache_outcome);
 
-    let archived = registry(paths)?
-        .map(|index| index.archived)
-        .unwrap_or_default();
-    Ok(summary_with_storage(paths, &session, &archived))
+    Ok(summary_with_storage(paths, &session, &archive))
 }
 
 fn ensure_registered_in_workspace(value: &mut Value, id: &str, cwd: &str) {
@@ -1430,25 +1466,35 @@ pub fn set_archived_checked(
     archived: bool,
     check_stopped: impl Fn() -> Result<()>,
 ) -> Result<ProviderSessionSummary> {
-    valid_id(id)?;
-    check_stopped()?;
     let root = find_root_session(paths, id)?;
+    let check = || {
+        check_stopped()?;
+        ensure!(
+            !probe_session_locked_readonly(&root.dir).context("无法校验 DSH 会话锁状态")?,
+            "该会话正在 DeepSeek Harness 中打开，请先退出后再归档或恢复"
+        );
+        Ok(())
+    };
+    check()?;
     let cwd = root.header["cwd"].as_str().unwrap_or("");
     let index = registry(paths)?;
-    let mut archived_set = index
+    let mut ids = index
         .as_ref()
         .map(|index| index.archived.clone())
         .unwrap_or_default();
     if let Some(index) = index {
         let mut value = index.value.clone();
         if archived {
-            ensure_registered_in_workspace(&mut value, id, cwd);
-            if let Some(arr) = value
-                .pointer_mut("/global/archivedSessionIds")
-                .and_then(Value::as_array_mut)
-            {
-                if !arr.iter().any(|v| v.as_str() == Some(id)) {
-                    arr.push(Value::String(id.to_owned()));
+            // Since version 3 the archive is a list of its own: DSH archives
+            // a session without a workspace as it is.
+            if value["unit"]["version"] == 2 {
+                ensure_registered_in_workspace(&mut value, id, cwd);
+            }
+            if ids.insert(id.to_owned()) {
+                let list = &mut value["global"]["archivedSessionIds"];
+                match list.as_array_mut() {
+                    Some(list) => list.push(json!(id)),
+                    None => *list = json!([id]),
                 }
             }
             // Native @deepseek-ai/dsh-workspace rule: archiving unpins in the same write
@@ -1463,8 +1509,9 @@ pub fn set_archived_checked(
             .and_then(Value::as_array_mut)
         {
             arr.retain(|v| v.as_str() != Some(id));
+            ids.remove(id);
         }
-        save_registry(&index, &value, &check_stopped)?;
+        save_registry(&index, &value, &check)?;
     } else if archived {
         let storages = paths.home.join("storages");
         fs::create_dir_all(&storages)?;
@@ -1501,24 +1548,25 @@ pub fn set_archived_checked(
                 file.write_all(b"\n")?;
                 Ok(())
             },
-            &check_stopped,
+            || {
+                check()?;
+                ensure!(registry(paths)?.is_none(), "DSH 归档索引正在变化，请重试");
+                Ok(())
+            },
         )?;
+        ids.insert(id.to_owned());
     }
-
-    if archived {
-        archived_set.insert(id.to_owned());
-    } else {
-        archived_set.remove(id);
-    }
-    Ok(summary_with_storage(paths, &root, &archived_set))
+    let archive = Archived { ids, warning: None };
+    Ok(summary_with_storage(paths, &root, &archive))
 }
 
-fn find_subagent_descendants(all: &[DiscoveredSession], root_id: &str) -> Vec<String> {
+/// The subagents and side conversations below a session, at any depth.
+fn find_descendants(all: &[DiscoveredSession], root_id: &str) -> Vec<String> {
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for s in all {
-        if let Some(parent) = &s.parent_subagent_of {
+        if let Some(parent) = s.parent() {
             children
-                .entry(parent.clone())
+                .entry(parent.to_owned())
                 .or_default()
                 .push(s.id.clone());
         }
@@ -1592,31 +1640,29 @@ fn preview_batch_checked(
 ) -> Vec<Result<SessionBatchItem>> {
     let context = (|| -> Result<_> {
         check_stopped()?;
-        let archived = registry(paths)?
-            .map(|index| index.archived)
-            .unwrap_or_default();
+        let archive = archived_for_change(paths)?;
         // Only a deletion has to know every other session.
         let all = (operation == SessionOperation::Delete)
             .then(|| discover_all_sessions(paths))
             .transpose()?;
-        Ok((archived, all))
+        Ok((archive, all))
     })();
     keys.iter()
         .map(|key| {
-            let (archived, all) = context
+            let (archive, all) = context
                 .as_ref()
                 .map_err(|error| anyhow::anyhow!("{error:#}"))?;
             valid_id(key)?;
             let Some(all) = all else {
                 let root = find_root_session(paths, key)?;
                 let all = std::slice::from_ref(&root);
-                return preview_from_sessions(paths, &root, archived, all, operation, false);
+                return preview_from_sessions(paths, &root, archive, all, operation, false);
             };
             let root = all
                 .iter()
-                .find(|session| session.id == *key && !session.is_subagent())
+                .find(|session| session.id == *key && !session.is_child())
                 .with_context(|| format!("未找到 DeepSeek Harness 会话：{key}"))?;
-            preview_from_sessions(paths, root, archived, all, operation, include_descendants)
+            preview_from_sessions(paths, root, archive, all, operation, include_descendants)
         })
         .collect()
 }
@@ -1624,7 +1670,7 @@ fn preview_batch_checked(
 fn preview_from_sessions(
     paths: &DshPaths,
     root: &DiscoveredSession,
-    archived: &BTreeSet<String>,
+    archive: &Archived,
     all: &[DiscoveredSession],
     operation: SessionOperation,
     include_descendants: bool,
@@ -1645,7 +1691,7 @@ fn preview_from_sessions(
             );
         }
     }
-    let summary = build_summary(paths, root, archived);
+    let summary = build_summary(paths, root, archive);
     if operation == SessionOperation::Delete && !summary.can_delete {
         bail!(
             "{}",
@@ -1656,7 +1702,7 @@ fn preview_from_sessions(
         );
     }
     let all_descendants = if operation == SessionOperation::Delete {
-        find_subagent_descendants(all, &summary.id)
+        find_descendants(all, &summary.id)
     } else {
         Vec::new()
     };
@@ -1768,9 +1814,9 @@ impl<'a> Batch<'a> {
             none => none.insert((discover_all_sessions(paths)?, std::time::Instant::now())),
         };
         all.iter()
-            .find(|s| s.id == key && !s.is_subagent())
+            .find(|s| s.id == key && !s.is_child())
             .with_context(|| format!("未找到 DeepSeek Harness 会话：{key}"))?;
-        let verified_descendants = find_subagent_descendants(all, key);
+        let verified_descendants = find_descendants(all, key);
         let verified_set: BTreeSet<&str> =
             verified_descendants.iter().map(String::as_str).collect();
         for child in descendants {
@@ -1784,7 +1830,7 @@ impl<'a> Batch<'a> {
         leaf_first(&mut ordered_ids, |id| {
             all.iter()
                 .find(|s| s.id == id)
-                .and_then(|s| s.parent_subagent_of.as_deref())
+                .and_then(DiscoveredSession::parent)
         });
         ordered_ids.dedup();
         ordered_ids.push(key.to_owned());
@@ -1800,10 +1846,7 @@ impl<'a> Batch<'a> {
                 // the session that was judged, under the same parent.
                 let current = discover_session(s.dir.clone(), s.project_key.clone(), id)?;
                 ensure!(
-                    current.is_some_and(|now| {
-                        now.parent_subagent_of == s.parent_subagent_of
-                            && now.is_subagent() == s.is_subagent()
-                    }),
+                    current.is_some_and(|now| now.origin == s.origin),
                     "DSH 会话已变化，请重新预览后再删除"
                 );
             }
@@ -1980,7 +2023,11 @@ mod tests {
         ];
         let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
         fs::write(&log, text).unwrap();
-        fs::write(&cache, json!({"version":7,"record":{"identity":{"createdAt":1},"rows":{"title":{"val":"From the projection"},"turnOutline":{"val":[{"prompt":"First prompt"},{"prompt":"Last prompt"}]}}}}).to_string()).unwrap();
+        let turns = json!([{"prompt":"First prompt"},{"prompt":"Last prompt"}]);
+        let write_cache = |outline: &Value| {
+            fs::write(&cache, json!({"version":7,"record":{"identity":{"createdAt":1},"rows":{"title":{"val":"From the projection"},"turnOutline":{"val":outline}}}}).to_string()).unwrap()
+        };
+        write_cache(&turns);
         let summary = || session_summary(&paths, "session-outline").unwrap();
         let read = summary();
         assert_eq!(
@@ -1990,13 +2037,17 @@ mod tests {
 
         let file = OpenOptions::new().write(true).open(&log).unwrap();
         file.set_len(LOG_FILE_LIMIT + 1).unwrap();
-        File::open(&cache)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
-            .unwrap();
-        let projected = summary();
-        assert_eq!(projected.title, "From the projection");
-        assert_eq!(projected.last_message.as_deref(), Some("Last prompt"));
+        for outline in [turns.clone(), json!({"turns":turns,"draft":""})] {
+            write_cache(&outline);
+            File::open(&cache)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
+                .unwrap();
+            let projected = summary();
+            assert_eq!(projected.title, "From the projection");
+            assert_eq!(projected.last_message.as_deref(), Some("Last prompt"));
+            assert_eq!(projected.message_count, 4);
+        }
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -3273,5 +3324,499 @@ mod tests {
         assert_eq!(fail_row.status, "failed");
 
         fs::remove_dir_all(home).unwrap();
+    }
+
+    /// A synthetic `$DSH_HOME` with plain v4 logs in one project.
+    struct Home(DshPaths);
+    impl Home {
+        fn new() -> Self {
+            let home =
+                std::env::temp_dir().join(format!("agenthub-dsh-home-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(home.join("storages")).unwrap();
+            fs::create_dir_all(home.join("sessions/project")).unwrap();
+            Self(DshPaths { home })
+        }
+        fn session(&self, id: &str, header: Value, rows: &[(&str, Value)]) -> PathBuf {
+            let dir = self.0.home.join("sessions/project").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            let mut first = json!({"type":"session","version":4,"id":id,"createdAt":1,"cwd":"/workspace/fixture"});
+            first
+                .as_object_mut()
+                .unwrap()
+                .extend(header.as_object().unwrap().clone());
+            let mut text = format!("{first}\n");
+            for (seq, (kind, data)) in rows.iter().enumerate() {
+                let row = json!({"type":kind,"seq":seq,"time":2 + seq,"data":data});
+                text += &format!("{row}\n");
+            }
+            let log = dir.join("session.v4.jsonl");
+            fs::write(&log, text).unwrap();
+            log
+        }
+        fn index_path(&self) -> PathBuf {
+            self.0.home.join("storages/workspace.json")
+        }
+        fn write_index(&self, index: &Value) {
+            fs::write(self.index_path(), index.to_string()).unwrap();
+        }
+        fn index(&self) -> Value {
+            serde_json::from_slice(&fs::read(self.index_path()).unwrap()).unwrap()
+        }
+        fn list(&self) -> Vec<ProviderSessionSummary> {
+            list_sessions(&self.0, &ProviderListRequest::default()).unwrap()
+        }
+        fn archive(&self, id: &str, archived: bool) -> Result<ProviderSessionSummary> {
+            set_archived_checked(&self.0, id, archived, || Ok(()))
+        }
+        fn detail(&self, id: &str) -> ProviderSessionDetail {
+            let request = ProviderDetailRequest {
+                session_key: id.into(),
+                agent_id: None,
+                limit: None,
+                before: None,
+            };
+            session_detail(&self.0, &request).unwrap()
+        }
+    }
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0.home);
+        }
+    }
+
+    /// A version 3 index: two workspaces that own `first` and `second`.
+    fn index_v3(first: &[&str], second: &[&str]) -> Value {
+        let workspace = |environment: &str, ids: &[&str]| json!({"title":"Fixture","defaultEnvironmentId":environment,"sessionIds":ids,"createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"});
+        let environment = |path: &str| json!({"resources":[{"kind":"dir","path":path}],"createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"});
+        json!({
+            "unit": {"name":"workspace","version":3},
+            "global": {"initialized":true,"defaultWorkspaceId":"w1","workspaceIds":["w1","w2"]},
+            "tables": {
+                "workspaces": {"w1":workspace("e1", first),"w2":workspace("e2", second)},
+                "environments": {"e1":environment("/workspace/one"),"e2":environment("/workspace/two")}
+            }
+        })
+    }
+
+    /// What DSH itself requires of a version 3 index it opens.
+    fn assert_native_v3(index: &Value) {
+        let unique = |ids: &Value| {
+            let ids: Vec<String> = serde_json::from_value(ids.clone()).unwrap();
+            let set: BTreeSet<_> = ids.iter().cloned().collect();
+            assert_eq!(set.len(), ids.len(), "{ids:?}");
+            set
+        };
+        assert_eq!(index["unit"], json!({"name":"workspace","version":3}));
+        let global = &index["global"];
+        assert!(global["initialized"].is_boolean() && global.get("pendingMutation").is_none());
+        let workspaces = index["tables"]["workspaces"].as_object().unwrap();
+        assert_eq!(
+            unique(&global["workspaceIds"]),
+            workspaces.keys().cloned().collect()
+        );
+        let mut environments = BTreeSet::new();
+        let mut owned = BTreeSet::new();
+        for workspace in workspaces.values() {
+            assert!(workspace.get("path").is_none());
+            let environment = workspace["defaultEnvironmentId"].as_str().unwrap();
+            assert!(environments.insert(environment), "{environment} is shared");
+            let resources = &index["tables"]["environments"][environment]["resources"];
+            assert!(!resources.as_array().unwrap().is_empty());
+            for id in unique(&workspace["sessionIds"]) {
+                assert!(owned.insert(id), "a session has one workspace");
+            }
+        }
+        let list = |key: &str| global.get(key).map(unique).unwrap_or_default();
+        assert!(list("archivedSessionIds").is_disjoint(&list("pinnedSessionIds")));
+    }
+
+    fn write_attempts(home: &Home, id: &str) -> [Result<()>; 4] {
+        let keys = [id.to_owned()];
+        [
+            home.archive(id, true).map(drop),
+            home.archive(id, false).map(drop),
+            rename_session(&home.0, id, "renamed").map(drop),
+            preview_batch_checked(&home.0, &keys, SessionOperation::Delete, true, || Ok(()))
+                .remove(0)
+                .map(drop),
+        ]
+    }
+
+    #[test]
+    fn sessions_stay_readable_whatever_the_index_is_and_writes_need_a_known_one() {
+        let home = Home::new();
+        let rows = [
+            ("turn/start", json!({"turn":1})),
+            ("user/message", json!({"content":"fixture prompt"})),
+            ("turn/end", json!({"turn":1,"reason":{"kind":"completed"}})),
+        ];
+        let kept = home.session("kept", json!({}), &rows);
+        home.session("old", json!({}), &rows);
+        let logged = fs::read(&kept).unwrap();
+        let global = |version: u64, global: Value| {
+            json!({"unit":{"name":"workspace","version":version},"global":global,"tables":{"workspaces":{}}}).to_string()
+        };
+        let old = json!(["old"]);
+        // The index, whether it names `old` as archived, whether a reader
+        // warns about it, and whether a writer accepts it.
+        for (index, archived, warns, writable) in [
+            (None, false, false, true),
+            (
+                Some(global(2, json!({"archivedSessionIds":old}))),
+                true,
+                false,
+                true,
+            ),
+            (
+                Some(global(3, json!({"archivedSessionIds":old}))),
+                true,
+                false,
+                true,
+            ),
+            (Some(global(3, json!({}))), false, false, true),
+            (
+                Some(global(
+                    9,
+                    json!({"archivedSessionIds":old,"pendingMutation":{}}),
+                )),
+                true,
+                false,
+                false,
+            ),
+            (
+                Some(global(3, json!({"archivedSessionIds":"old"}))),
+                false,
+                true,
+                false,
+            ),
+            (
+                Some(global(3, json!({"archivedSessionIds":["../old"]}))),
+                false,
+                true,
+                false,
+            ),
+            (Some("[]".into()), false, true, false),
+            (Some("{\"unit\":".into()), false, true, false),
+        ] {
+            let label = format!("{index:?}");
+            let _ = fs::remove_file(home.index_path());
+            if let Some(index) = &index {
+                fs::write(home.index_path(), index).unwrap();
+            }
+            let listed = home.list();
+            assert_eq!(listed.len(), 2, "{label}");
+            for item in &listed {
+                assert_eq!(item.archived, archived && item.id == "old", "{label}");
+                assert_eq!(item.read_warning.is_some(), warns, "{label}");
+            }
+            assert_eq!(home.detail("old").events.len(), 1, "{label}");
+            assert_eq!(
+                home.detail("old").summary.read_warning.is_some(),
+                warns,
+                "{label}"
+            );
+            let (items, probed) =
+                probe_sessions(&home.0, &ProviderListRequest::default(), |_| true).unwrap();
+            assert_eq!(items.len(), 2, "{label}");
+            for scan in [probed, crate::dsh::notifications::scan(&home.0).unwrap()] {
+                assert_eq!(scan.errors, 0, "{label}");
+                assert_eq!(scan.streams.len(), 2 - usize::from(archived), "{label}");
+            }
+            if !writable {
+                for attempt in write_attempts(&home, "kept") {
+                    assert!(attempt.is_err(), "{label}");
+                }
+                assert_eq!(
+                    fs::read(home.index_path()).unwrap(),
+                    index.unwrap().as_bytes()
+                );
+                assert_eq!(fs::read(&kept).unwrap(), logged, "{label}");
+            }
+        }
+
+        // A storage backend of the user's own: reads go on, writes do not.
+        home.write_index(&index_v3(&["kept", "old"], &[]));
+        fs::write(
+            home.0.home.join("cordis.patch.yml"),
+            "- id: storage-json\n  config:\n    root: /fixture/custom\n",
+        )
+        .unwrap();
+        assert_eq!(home.list().len(), 2);
+        for attempt in write_attempts(&home, "kept") {
+            assert!(attempt.unwrap_err().to_string().contains("自定义持久化"));
+        }
+        assert_eq!(fs::read(&kept).unwrap(), logged);
+        assert!(!kept.with_file_name("session.lock").exists());
+    }
+
+    #[test]
+    fn version_3_archive_restore_and_delete_keep_the_index_as_dsh_writes_it() {
+        let home = Home::new();
+        for id in ["one", "two", "loose"] {
+            home.session(id, json!({}), &[]);
+        }
+        home.session("child", json!({"origin":"side","parentSession":"one"}), &[]);
+        let mut index = index_v3(&["one", "child"], &["two"]);
+        index["global"]["pinnedSessionIds"] = json!(["two", "one"]);
+        index["global"]["unknown"] = json!("preserved");
+        home.write_index(&index);
+
+        // `loose` has no workspace and gets none.
+        for (id, archived) in [("one", json!(["one"])), ("loose", json!(["one", "loose"]))] {
+            assert!(home.archive(id, true).unwrap().archived);
+            index["global"]["archivedSessionIds"] = archived;
+            index["global"]["pinnedSessionIds"] = json!(["two"]);
+            assert_eq!(home.index(), index);
+            assert_native_v3(&home.index());
+        }
+        // Archiving again and restoring what is not archived change nothing.
+        home.archive("one", true).unwrap();
+        home.archive("two", false).unwrap();
+        assert_eq!(home.index(), index);
+        assert!(!home.archive("one", false).unwrap().archived);
+        index["global"]["archivedSessionIds"] = json!(["loose"]);
+        assert_eq!(home.index(), index);
+        assert_native_v3(&home.index());
+
+        home.archive("one", true).unwrap();
+        let children = ["child".to_owned()];
+        let deleted = execute_batch_item_checked(
+            &home.0,
+            "one",
+            SessionOperation::Delete,
+            &children,
+            true,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(deleted.deleted_ids, ["child", "one"]);
+        index["tables"]["workspaces"]["w1"]["sessionIds"] = json!([]);
+        assert_eq!(home.index(), index);
+        assert_native_v3(&home.index());
+
+        // An environment that is gone means the index is not what DSH wrote.
+        index["tables"]["environments"]
+            .as_object_mut()
+            .unwrap()
+            .remove("e2");
+        home.write_index(&index);
+        assert!(home.archive("two", true).is_err());
+        assert_eq!(home.index(), index);
+        assert_eq!(home.list().len(), 2);
+    }
+
+    #[test]
+    fn archiving_needs_the_session_released_and_creates_only_a_missing_index() {
+        let home = Home::new();
+        let log = home.session("held", json!({}), &[]);
+        let lock = try_acquire_session_lease(log.parent().unwrap())
+            .unwrap()
+            .unwrap();
+        for archived in [true, false] {
+            let error = home.archive("held", archived).unwrap_err().to_string();
+            assert!(error.contains("正在 DeepSeek Harness 中打开"), "{error}");
+        }
+        assert!(!home.index_path().exists());
+        drop(lock);
+        // A lock that cannot be checked does not count as released.
+        let lock_path = log.with_file_name("session.lock");
+        fs::remove_file(&lock_path).unwrap();
+        std::os::unix::fs::symlink(&log, &lock_path).unwrap();
+        assert!(home.archive("held", true).is_err());
+        fs::remove_file(&lock_path).unwrap();
+        // Neither does a link to nowhere count as a missing index.
+        std::os::unix::fs::symlink("/nonexistent/fixture", home.index_path()).unwrap();
+        assert!(home.archive("held", true).is_err());
+        assert!(fs::symlink_metadata(home.index_path())
+            .unwrap()
+            .is_symlink());
+        fs::remove_file(home.index_path()).unwrap();
+
+        assert!(home.archive("held", true).unwrap().archived);
+        assert!(!lock_path.exists(), "the probe leaves no lock file");
+        assert_eq!(
+            home.index()["global"]["archivedSessionIds"],
+            json!(["held"])
+        );
+    }
+
+    #[test]
+    fn side_conversations_go_with_their_session_and_rewind_children_stand_alone() {
+        let home = Home::new();
+        let child = |origin: &str, parent: &str| json!({"origin":origin,"parentSession":parent});
+        home.session("root", json!({}), &[]);
+        home.session("agent", child("subagent", "root"), &[]);
+        home.session("side", child("side", "agent"), &[]);
+        home.session("rewind", child("rewind", "root"), &[]);
+        home.session("fork", json!({"parentSession":"root","isSeeded":true}), &[]);
+        home.session("future", child("future", "root"), &[]);
+        let listed = |home: &Home| -> BTreeSet<String> {
+            home.list().into_iter().map(|item| item.id).collect()
+        };
+        assert_eq!(
+            listed(&home),
+            ["fork", "future", "rewind", "root"]
+                .map(str::to_owned)
+                .into()
+        );
+        assert!(session_summary(&home.0, "side").is_err());
+        let preview =
+            preview_batch_item_checked(&home.0, "root", SessionOperation::Delete, true, || Ok(()))
+                .unwrap();
+        assert_eq!(preview.descendants, ["agent", "side"]);
+        let deleted = execute_batch_item_checked(
+            &home.0,
+            "root",
+            SessionOperation::Delete,
+            &preview.descendants,
+            true,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(deleted.deleted_ids, ["side", "agent", "root"]);
+        assert_eq!(
+            listed(&home),
+            ["fork", "future", "rewind"].map(str::to_owned).into()
+        );
+    }
+
+    #[test]
+    fn history_and_status_of_a_fork_or_a_reopened_session_settle_with_its_closers() {
+        let home = Home::new();
+        let open = [
+            ("turn/start", json!({"turn":1})),
+            ("user/message", json!({"content":"fixture"})),
+            (
+                "tool/call",
+                json!({"turn":1,"callId":"answered","name":"bash","arguments":"{}"}),
+            ),
+            (
+                "tool/result",
+                json!({"turn":1,"message":{"toolCallId":"answered","content":[{"type":"text","text":"ok"}]}}),
+            ),
+            (
+                "tool/call",
+                json!({"turn":1,"callId":"open","name":"bash","arguments":"{}"}),
+            ),
+        ];
+        let closers = |reason: &str| {
+            [
+                (
+                    "tool/result",
+                    json!({"turn":1,"message":{"toolCallId":"open","isError":true,"content":[{"type":"text","text":"outcome unknown"}]},"error":{"code":"TOOL_OUTCOME_UNKNOWN"}}),
+                ),
+                ("turn/end", json!({"turn":1,"reason":{"kind":reason}})),
+            ]
+        };
+        let forked = [
+            &open[..],
+            &[("session/end-seed", json!({"inherited":true}))],
+            &closers("forked"),
+        ]
+        .concat();
+        let reopened = [
+            &open[..],
+            &closers("interrupted"),
+            &[("session/end-seed", json!({}))],
+        ]
+        .concat();
+        for (id, seeded, rows) in [("forked", true, forked), ("reopened", false, reopened)] {
+            let log = home.session(id, json!({"isSeeded":seeded}), &rows);
+            let _lock = try_acquire_session_lease(log.parent().unwrap())
+                .unwrap()
+                .unwrap();
+            let detail = home.detail(id);
+            assert_eq!(detail.summary.status, "idle", "{id}");
+            let tools: Vec<_> = detail
+                .events
+                .iter()
+                .filter(|event| event.call_id.is_some())
+                .map(|event| {
+                    (
+                        event.kind.as_str(),
+                        event.call_id.as_deref().unwrap(),
+                        event.status.as_deref().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                tools,
+                [
+                    ("tool_call", "answered", "completed"),
+                    ("tool_result", "answered", "completed"),
+                    ("tool_call", "open", "failed"),
+                    ("tool_result", "open", "failed"),
+                ],
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_images_are_read_by_digest_and_nothing_else_is() {
+        let home = Home::new();
+        let mut image = vec![0u8; 33];
+        image[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        image[12..16].copy_from_slice(b"IHDR");
+        let digest = crate::sha256_hex(&image);
+        let store = home.0.home.join("attachments/v1");
+        let object = store.join("objects").join(&digest[..2]).join(&digest);
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        fs::write(&object, &image).unwrap();
+        let block = |kind: &str, id: &str| json!({"type":kind,"attachment":{"attachmentId":id,"mediaType":"image/png","bytes":33,"width":1,"height":1,"name":"fixture.png"}});
+        let attachments = |id: &str, content: Value| {
+            home.session(
+                id,
+                json!({}),
+                &[("user/message", json!({"content":content}))],
+            );
+            home.detail(id).events[0].user_message.clone().unwrap()
+        };
+        let text = json!({"type":"text","text":"fixture"});
+        let message = attachments(
+            "shown",
+            json!([text, block("image", &format!("sha256:{digest}"))]),
+        );
+        assert_eq!(message.text, "fixture");
+        assert_eq!(message.attachments.len(), 1);
+        assert_eq!(message.attachments[0].name, "fixture.png");
+        assert_eq!(message.attachments[0].reason, None);
+        let request = crate::user_message::SessionAttachmentRequest {
+            root_thread_id: None,
+            provider: crate::services::sessions::SessionProvider::Dsh,
+            session_key: "shown".into(),
+            message_id: message.id.clone(),
+            attachment_id: message.attachments[0].id.clone(),
+        };
+        let read = read_attachment(&home.0, &request).unwrap();
+        assert_eq!(read.mime_type, "image/png");
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        assert_eq!(STANDARD.decode(read.base64).unwrap(), image);
+
+        // An object that is gone is named, not dropped.
+        fs::remove_file(&object).unwrap();
+        assert!(home.detail("shown").events[0]
+            .user_message
+            .as_ref()
+            .unwrap()
+            .attachments[0]
+            .reason
+            .is_some());
+        fs::write(&object, &image).unwrap();
+
+        // Identities DSH does not write, and a file kept verbatim.
+        for (at, part) in [
+            block("image", &digest),
+            block("image", &format!("sha256:{}", digest.to_uppercase())),
+            block("image", &format!("sha256:{}", &digest[1..])),
+            block("image", &format!("sha256:{}{digest}", "../".repeat(3))),
+            block("file", &format!("sha256:{digest}")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let message = attachments(&format!("ignored-{at}"), json!([text, part]));
+            assert!(message.attachments.is_empty(), "{part}");
+        }
     }
 }
