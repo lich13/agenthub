@@ -7,6 +7,7 @@ use std::{
 };
 
 const MAX_BYTES: u64 = crate::resource_limits::CLAUDE_FILE_BYTES;
+const UNVERIFIED_VERSION: &str = "此 Claude 版本尚未验证，改名已禁用";
 
 #[cfg(test)]
 thread_local! { pub(super) static BODY_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -379,11 +380,16 @@ pub(super) fn probe_snapshot(
     parsed: &Parsed,
 ) -> Result<crate::native_probe::NativeStreamSnapshot> {
     ensure!(
-        parsed.issues.is_empty(),
+        parsed
+            .issues
+            .iter()
+            .all(|issue| issue == UNVERIFIED_VERSION),
         "Claude notification transcript contains corrupt records"
     );
     Ok(crate::native_probe::NativeStreamSnapshot {
         provider: crate::native_probe::NativeProvider::Claude,
+    // A new major version only keeps the transcript from being edited; what a
+    // notification reads is checked record by record.
         session_key: super::key_for(projects_root, path),
         id: parsed.id.clone(),
         title: crate::native_probe::notification_title(&parsed.title, &parsed.id, &parsed.cwd),
@@ -1617,11 +1623,9 @@ impl Parser {
         };
         if version != "unknown"
             && !version.starts_with("2.")
-            && !issues
-                .iter()
-                .any(|i| i == "此 Claude 版本尚未验证，改名已禁用")
+            && !issues.iter().any(|i| i == UNVERIFIED_VERSION)
         {
-            issues.push("此 Claude 版本尚未验证，改名已禁用".into());
+            issues.push(UNVERIFIED_VERSION.into());
         }
         let has_fatal_issues = !issues.is_empty();
         if partial_tail && !issues.iter().any(|i| i == "会话尾行尚未写完，请稍后刷新")

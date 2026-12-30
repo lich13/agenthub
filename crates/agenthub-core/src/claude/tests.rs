@@ -2889,6 +2889,33 @@ fn a_completion_waits_for_its_own_shells_and_monitors() {
 }
 
 #[test]
+fn a_new_major_version_still_notifies_but_cannot_be_renamed() {
+    let f = Fixture::new();
+    f.complete();
+    let mut rows: Vec<Value> = fs::read_to_string(&f.file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for row in &mut rows {
+        row["version"] = json!("3.0.1");
+    }
+    f.write(&rows);
+    let scan = notification_snapshots(&f.paths).unwrap();
+    assert_eq!(scan.errors, 0);
+    assert_eq!(scan.streams[0].events.len(), 1);
+    assert!(notification_context(&f.paths, &f.file).is_ok());
+    let summary = claude_session_summary(&f.paths, &f.key()).unwrap();
+    assert!(!summary.can_rename && summary.read_error.is_some());
+    assert!(rename_claude_session(&f.paths, &f.key(), "Blocked").is_err());
+    // Any other issue still ends the read.
+    f.append(&json!({"type":"system","subtype":"init","sessionId":"other-fixture"}));
+    let scan = notification_snapshots(&f.paths).unwrap();
+    assert!(scan.streams.is_empty() && scan.errors == 1);
+    assert!(notification_context(&f.paths, &f.file).is_err());
+}
+
+#[test]
 fn only_completions_carry_background_work() {
     let f = Fixture::new();
     let mut rows = shell_turn(&f);
