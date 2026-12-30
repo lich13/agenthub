@@ -110,11 +110,15 @@ fn insert_delivery(
     } else {
         ("pending", 0, None)
     };
-    Ok(tx.execute(
-        "INSERT OR IGNORE INTO probe_notification_deliveries(event_key,channel,ciphertext,nonce,status,created_ms,updated_ms,queue_version,chunk_count,next_ms,outcome_json)
+    Ok(tx
+        .prepare_cached(
+            "INSERT OR IGNORE INTO probe_notification_deliveries(event_key,channel,ciphertext,nonce,status,created_ms,updated_ms,queue_version,chunk_count,next_ms,outcome_json)
          VALUES(?1,'bark',?2,?3,?4,?5,?5,1,?6,?7,?8)",
-        params![key, ciphertext, nonce, status, now, chunks, next_ms, outcome],
-    )? > 0)
+        )?
+        .execute(params![
+            key, ciphertext, nonce, status, now, chunks, next_ms, outcome
+        ])?
+        > 0)
 }
 
 fn settle_held(
@@ -534,12 +538,11 @@ impl PanelDb {
 
     pub fn notification_instance_id(&self) -> Result<String> {
         let conn = self.conn.lock().expect("db mutex");
-        conn.execute("INSERT OR IGNORE INTO settings(key,value,updated_at) VALUES('notification_instance_id',?1,unixepoch())", [Uuid::new_v4().to_string()])?;
-        Ok(conn.query_row(
-            "SELECT value FROM settings WHERE key='notification_instance_id'",
-            [],
-            |r| r.get(0),
-        )?)
+        conn.prepare_cached("INSERT OR IGNORE INTO settings(key,value,updated_at) VALUES('notification_instance_id',?1,unixepoch())")?
+            .execute([Uuid::new_v4().to_string()])?;
+        let mut read =
+            conn.prepare_cached("SELECT value FROM settings WHERE key='notification_instance_id'")?;
+        Ok(read.query_row([], |r| r.get(0))?)
     }
 
     pub fn notification_delivery_outcome(&self, key: &str) -> Result<Option<Value>> {
@@ -559,21 +562,22 @@ impl PanelDb {
         let mut conn = self.conn.lock().expect("db mutex");
         let now = Timestamp::now().as_millisecond();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute("UPDATE probe_notification_deliveries SET status='delivering',attempts=attempts+1,chunk_attempts=chunk_attempts+1,
+        let changed = tx.prepare_cached("UPDATE probe_notification_deliveries SET status='delivering',attempts=attempts+1,chunk_attempts=chunk_attempts+1,
             first_attempt_ms=coalesce(first_attempt_ms,?2),lease_owner=?3,lease_until_ms=?2+?4,updated_ms=?2
             WHERE event_key=?1 AND channel='bark' AND status='pending' AND queue_version=1 AND next_ms<=?2
-            AND ciphertext IS NOT NULL AND (first_attempt_ms IS NULL OR first_attempt_ms+?5>?2)",
-            params![key,now,owner,LEASE_MS,NOTIFICATION_LIFETIME_MS])?;
+            AND ciphertext IS NOT NULL AND (first_attempt_ms IS NULL OR first_attempt_ms+?5>?2)")?
+            .execute(params![key,now,owner,LEASE_MS,NOTIFICATION_LIFETIME_MS])?;
         if changed == 0 {
             return Ok(None);
         }
-        let lease = tx.query_row("SELECT chunk_index,chunk_count,chunk_attempts,attempts,first_attempt_ms,chunk_uncertain FROM probe_notification_deliveries WHERE event_key=?1 AND channel='bark'",
-            [key], |r| Ok(NotificationLease {event_key:key.into(),owner,chunk_index:r.get(0)?,chunk_count:r.get(1)?,chunk_attempts:r.get(2)?,attempts:r.get(3)?,deadline_ms:r.get::<_,i64>(4)?+NOTIFICATION_LIFETIME_MS,uncertain:r.get(5)?}))?;
-        tx.execute("UPDATE probe_notification_deliveries SET outcome_json=json_set(coalesce(outcome_json,'{}'),
+        let lease = tx.prepare_cached("SELECT chunk_index,chunk_count,chunk_attempts,attempts,first_attempt_ms,chunk_uncertain FROM probe_notification_deliveries WHERE event_key=?1 AND channel='bark'")?
+            .query_row([key], |r| Ok(NotificationLease {event_key:key.into(),owner,chunk_index:r.get(0)?,chunk_count:r.get(1)?,chunk_attempts:r.get(2)?,attempts:r.get(3)?,deadline_ms:r.get::<_,i64>(4)?+NOTIFICATION_LIFETIME_MS,uncertain:r.get(5)?}))?;
+        tx.prepare_cached("UPDATE probe_notification_deliveries SET outcome_json=json_set(coalesce(outcome_json,'{}'),
             '$.sent',json('false'),'$.skipped',json('false'),'$.status','retrying',
             '$.attempts',chunk_attempts,'$.request_count',attempts,'$.chunk_count',chunk_count,
             '$.confirmed_chunks',chunk_index,'$.next_retry_ms',NULL,'$.checking',json('true'))
-            WHERE event_key=?1 AND channel='bark'",[key])?;
+            WHERE event_key=?1 AND channel='bark'")?
+            .execute([key])?;
         publish_outcome(&tx, key, now)?;
         tx.commit()?;
         Ok(Some(lease))
@@ -686,11 +690,11 @@ impl PanelDb {
             value["reason"] = json!("retry_deadline_exceeded");
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed=tx.execute("UPDATE probe_notification_deliveries SET status=?3,outcome_json=?4,updated_ms=?5,next_ms=?6,chunk_index=?7,
+        let changed = tx.prepare_cached("UPDATE probe_notification_deliveries SET status=?3,outcome_json=?4,updated_ms=?5,next_ms=?6,chunk_index=?7,
             chunk_attempts=CASE WHEN ?8 THEN 0 ELSE chunk_attempts END,chunk_uncertain=?9,lease_owner=NULL,lease_until_ms=0,
             ciphertext=CASE WHEN ?3='pending' THEN ciphertext ELSE NULL END,nonce=CASE WHEN ?3='pending' THEN nonce ELSE NULL END
-            WHERE event_key=?1 AND channel='bark' AND status='delivering' AND lease_owner=?2 AND lease_until_ms>?5",
-            params![lease.event_key,lease.owner,status,value.to_string(),now,next,confirmed,sent,uncertain])?;
+            WHERE event_key=?1 AND channel='bark' AND status='delivering' AND lease_owner=?2 AND lease_until_ms>?5")?
+            .execute(params![lease.event_key,lease.owner,status,value.to_string(),now,next,confirmed,sent,uncertain])?;
         if changed == 0 {
             return Ok(None);
         }

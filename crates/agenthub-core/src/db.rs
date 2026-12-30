@@ -165,6 +165,9 @@ impl PanelDb {
         }
         let conn = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        // Room for every statement of a monitor round: the default of 16 has
+        // each one compiled again on every wake-up.
+        conn.set_prepared_statement_cache_capacity(96);
         let db = Self {
             path,
             conn: Arc::new(Mutex::new(conn)),

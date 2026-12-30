@@ -310,7 +310,7 @@ pub(super) fn scanned(path: &Path) -> Result<Arc<Parsed>> {
         || {
             Ok(Parsed {
                 prompts: HashMap::new(),
-                turn_calls: Vec::new(),
+                turn_calls: Arc::default(),
                 background: ClaudeBackground::default(),
                 ..read_light(path)?
             })
@@ -834,7 +834,7 @@ struct Parser {
     pending: HashSet<String>,
     questions: HashMap<String, crate::native_probe::NativeTurnEvent>,
     native_events: Vec<crate::native_probe::NativeTurnEvent>,
-    turn_calls: Vec<ClaudeToolCall>,
+    turn_calls: Arc<Vec<ClaudeToolCall>>,
     permission_calls: HashMap<String, String>,
     seen: HashMap<String, SeenUuid>,
     last_assistant_text: Option<String>,
@@ -1160,7 +1160,7 @@ impl Parser {
         self.parsed.last_turn_at = millis(field(record, "timestamp"));
         self.pending.clear();
         self.questions.clear();
-        self.turn_calls.clear();
+        self.turn_calls = Arc::default();
         self.permission_calls.clear();
         self.calls.clear();
         self.last_assistant_text = None;
@@ -1432,7 +1432,7 @@ impl Parser {
         self.last_assistant_events.clear();
         self.last_assistant_text = None;
         self.questions.clear();
-        self.turn_calls.clear();
+        self.turn_calls = Arc::default();
         if !self.summary_only {
             let events = Arc::make_mut(&mut self.parsed.events);
             for call in &self.pending {
@@ -1445,8 +1445,7 @@ impl Parser {
     }
     /// The call stopped waiting for the user at this record.
     fn settle_call(&mut self, call: &str, position: usize) {
-        if let Some(entry) = self
-            .turn_calls
+        if let Some(entry) = Arc::make_mut(&mut self.turn_calls)
             .iter_mut()
             .rev()
             .find(|entry| entry.call_id == call && entry.settled.is_none())

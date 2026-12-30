@@ -213,7 +213,7 @@ struct Parsed {
     native_events: Arc<Vec<crate::native_probe::NativeTurnEvent>>,
     prompts: HashMap<String, ClaudePrompt>,
     current_turn: Option<String>,
-    turn_calls: Vec<ClaudeToolCall>,
+    turn_calls: Arc<Vec<ClaudeToolCall>>,
     background: ClaudeBackground,
     record_count: u64,
 }
@@ -980,7 +980,7 @@ pub struct ClaudeNotificationContext {
     pub path: PathBuf,
     pub project: String,
     pub current_turn: Option<String>,
-    pub(crate) turn_calls: Vec<ClaudeToolCall>,
+    pub(crate) turn_calls: Arc<Vec<ClaudeToolCall>>,
     /// Until when the verified native owner counts as busy with the current
     /// turn: with delegated agents or workflows, or with its Stop hooks, one
     /// of which may still continue it. A registration left busy from before

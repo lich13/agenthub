@@ -459,7 +459,7 @@ impl Parser {
             }
         }
         if !call.is_empty() {
-            self.turn_calls.push(crate::claude::ClaudeToolCall {
+            Arc::make_mut(&mut self.turn_calls).push(crate::claude::ClaudeToolCall {
                 call_id: call.into(),
                 name: name.into(),
                 settled: None,
