@@ -1350,3 +1350,71 @@ fn a_hold_ends_with_its_channel_and_is_dropped_long_after_its_cap() {
     assert!(db.held_notification_deliveries().unwrap().is_empty());
     assert!(db.due_notification_deliveries(10).unwrap().is_empty());
 }
+
+fn history(fixture: &Fixture) -> Vec<(String, String, Value)> {
+    let conn = fixture.connection();
+    let mut stmt = conn
+        .prepare("SELECT dedupe_key,message,payload_json FROM probe_events ORDER BY rowid")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
+        })
+        .unwrap();
+    rows.map(|row| {
+        let (key, message, payload) = row.unwrap();
+        (key, message, serde_json::from_str(&payload).unwrap())
+    })
+    .collect()
+}
+
+#[test]
+fn reports_of_one_notification_share_one_event_with_the_latest_result_and_fuller_text() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
+        .unwrap();
+    stage(&db, &fixture, "one-notification");
+    let report = |dedupe: &'static str, message: &'static str, key: Value, bark: Value| {
+        db.record_probe_event(NewProbeEvent {
+            kind: "completion",
+            thread_id: Some("fixture-thread"),
+            title: Some("Fixture"),
+            message: Some(message),
+            dedupe_key: Some(dedupe),
+            source: "fixture",
+            payload: json!({
+                "notification_event_key":key,"body_summary":message,"body_source":dedupe,
+                "bark_status":bark["status"],"bark":bark
+            }),
+        })
+        .unwrap()
+    };
+    let key = json!("one-notification");
+    let hook = report("hook", "short", key.clone(), json!({"status":"queued"}));
+    let lease = claim(&db, "one-notification");
+    finish(&db, &lease, &accepted());
+    let skipped = json!({"status":"skipped","reason":"dedupe_key"});
+    let monitor = report("monitor", "a fuller body", key.clone(), skipped.clone());
+    assert_eq!(monitor.id, hook.id);
+    report("again", "brief", key, skipped);
+
+    let rows = history(&fixture);
+    assert_eq!(rows.len(), 1);
+    let (dedupe, message, payload) = &rows[0];
+    assert_eq!(
+        (dedupe.as_str(), message.as_str()),
+        ("hook", "a fuller body")
+    );
+    assert_eq!(payload["body_summary"], "a fuller body");
+    assert_eq!(payload["body_source"], "monitor");
+    assert_eq!(payload["bark_status"], "sent");
+    assert_eq!(payload["bark"]["status"], "sent");
+
+    // Events that name no notification stay separate.
+    for key in [Value::Null, json!("")] {
+        report("plain", "first", key.clone(), json!({"status":"skipped"}));
+        report("plain", "second", key, json!({"status":"skipped"}));
+    }
+    assert_eq!(history(&fixture).len(), 5);
+}

@@ -671,40 +671,7 @@ impl PanelDb {
     }
 
     pub fn record_probe_event(&self, event: NewProbeEvent<'_>) -> Result<ProbeEvent> {
-        let id = Uuid::new_v4().to_string();
-        let now = Self::now();
-        let payload_json = event.payload.to_string();
-        let conn = self.conn.lock().expect("db mutex");
-        let mut stmt = conn.prepare_cached(
-            r#"
-            INSERT INTO probe_events(
-              id, kind, thread_id, title, message, dedupe_key, source, payload_json, created_at
-            )
-            VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            "#,
-        )?;
-        stmt.execute(params![
-            id,
-            event.kind,
-            event.thread_id,
-            event.title,
-            event.message,
-            event.dedupe_key,
-            event.source,
-            payload_json,
-            now,
-        ])?;
-        Ok(ProbeEvent {
-            id,
-            kind: event.kind.to_string(),
-            thread_id: event.thread_id.map(str::to_string),
-            title: event.title.map(str::to_string),
-            message: event.message.map(str::to_string),
-            dedupe_key: event.dedupe_key.map(str::to_string),
-            source: event.source.to_string(),
-            payload: event.payload,
-            created_at: now,
-        })
+        self.with_transaction(|tx| record_probe_event_in(tx, event))
     }
 
     pub fn list_probe_events(&self, limit: u32) -> Result<Vec<ProbeEvent>> {
@@ -926,6 +893,118 @@ pub struct JobRecord {
     pub exit_code: Option<i32>,
     pub output: String,
     pub error: Option<String>,
+}
+
+/// Adds an event to the history. One notification keeps one event: a later
+/// report of the same `notification_event_key` only completes the first.
+fn record_probe_event_in(
+    tx: &rusqlite::Transaction<'_>,
+    event: NewProbeEvent<'_>,
+) -> Result<ProbeEvent> {
+    if let Some(key) = event.payload["notification_event_key"]
+        .as_str()
+        .filter(|key| !key.is_empty())
+    {
+        let recorded = tx
+            .prepare_cached(
+                "SELECT id, kind, thread_id, title, message, dedupe_key, source, payload_json, created_at
+                 FROM probe_events
+                 WHERE json_valid(payload_json) AND json_extract(payload_json,'$.notification_event_key')=?1
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            )?
+            .query_row([key], probe_event_from_row)
+            .optional()?;
+        if let Some(mut recorded) = recorded {
+            // The queue knows the result better than a repeated report does.
+            let outcome: Option<String> = tx
+                .prepare_cached("SELECT outcome_json FROM probe_notification_deliveries WHERE event_key=?1 AND channel='bark'")?
+                .query_row([key], |row| row.get(0))
+                .optional()?
+                .flatten();
+            complete_probe_event(
+                &mut recorded,
+                &event,
+                outcome.and_then(|raw| serde_json::from_str(&raw).ok()),
+            );
+            tx.prepare_cached(
+                "UPDATE probe_events SET title=?2, message=?3, payload_json=?4 WHERE id=?1",
+            )?
+            .execute(params![
+                recorded.id,
+                recorded.title,
+                recorded.message,
+                recorded.payload.to_string()
+            ])?;
+            return Ok(recorded);
+        }
+    }
+    let recorded = ProbeEvent {
+        id: Uuid::new_v4().to_string(),
+        kind: event.kind.to_string(),
+        thread_id: event.thread_id.map(str::to_string),
+        title: event.title.map(str::to_string),
+        message: event.message.map(str::to_string),
+        dedupe_key: event.dedupe_key.map(str::to_string),
+        source: event.source.to_string(),
+        payload: event.payload,
+        created_at: PanelDb::now(),
+    };
+    tx.prepare_cached(
+        r#"
+        INSERT INTO probe_events(
+          id, kind, thread_id, title, message, dedupe_key, source, payload_json, created_at
+        )
+        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "#,
+    )?
+    .execute(params![
+        recorded.id,
+        recorded.kind,
+        recorded.thread_id,
+        recorded.title,
+        recorded.message,
+        recorded.dedupe_key,
+        recorded.source,
+        recorded.payload.to_string(),
+        recorded.created_at,
+    ])?;
+    Ok(recorded)
+}
+
+/// Takes the latest delivery result, the text that says more, and every field
+/// the recorded event lacks from a later report of the same notification.
+fn complete_probe_event(
+    recorded: &mut ProbeEvent,
+    report: &NewProbeEvent<'_>,
+    outcome: Option<Value>,
+) {
+    let length = |text: Option<&str>| text.unwrap_or_default().chars().count();
+    if recorded.title.is_none() {
+        recorded.title = report.title.map(str::to_string);
+    }
+    if length(report.message) > length(recorded.message.as_deref()) {
+        recorded.message = report.message.map(str::to_string);
+    }
+    let mut report = report.payload.clone();
+    if let Some(outcome) = outcome {
+        report["bark_status"] = outcome["status"].clone();
+        report["bark"] = outcome;
+    }
+    let fuller =
+        length(report["body_summary"].as_str()) > length(recorded.payload["body_summary"].as_str());
+    let (Some(payload), Value::Object(report)) = (recorded.payload.as_object_mut(), report) else {
+        return;
+    };
+    for (field, value) in report {
+        let replaces = match field.as_str() {
+            "bark" | "bark_status" => true,
+            "body_summary" | "body_source" => fuller,
+            _ => payload.get(&field).is_none_or(Value::is_null),
+        };
+        if replaces {
+            payload.insert(field, value);
+        }
+    }
 }
 
 fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {

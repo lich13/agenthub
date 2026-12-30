@@ -453,20 +453,14 @@ mod tests {
             .await
             .unwrap();
         assert!(server.request().contains("Fixture plan"));
-        // Polling records the plan under the claim the hook already sent.
+        // Every report of the plan shares the event of the claim the hook sent.
         let events = db.list_probe_events(20).unwrap();
-        assert!(!events.is_empty());
-        for event in &events {
-            assert_eq!(event.kind, "reply_needed");
-            assert_eq!(
-                event.payload["notification_event_key"],
-                events[0].payload["notification_event_key"]
-            );
-            assert_eq!(
-                event.payload["bark_status"], "sent",
-                "a second claim would reach the closed Bark fixture and fail"
-            );
-        }
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "reply_needed");
+        assert_eq!(
+            events[0].payload["bark_status"], "sent",
+            "a second claim would reach the closed Bark fixture and fail"
+        );
         let _ = std::fs::remove_dir_all(sandbox_root);
     }
 
@@ -576,9 +570,9 @@ mod tests {
             })
             .collect();
         let events = db.list_probe_events(20).unwrap();
-        // The hook and polling each record the hooked prompt; polling alone
-        // records the other session.
-        assert_eq!(events.len(), 3);
+        // Polling joins the event the hook recorded for its prompt and adds
+        // one for the other session.
+        assert_eq!(events.len(), 2);
         let keys: std::collections::BTreeSet<_> = events
             .iter()
             .map(|event| {
