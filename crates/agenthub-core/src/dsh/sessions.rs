@@ -519,6 +519,12 @@ fn fold_log_metadata_uncached(session: &DiscoveredSession) -> Result<FoldedMetad
             }
             "user/message" => {
                 let src = data["source"]["kind"].as_str().unwrap_or("user");
+                if src == "user-question-reply" {
+                    // The answer to a question whose tool call returned early.
+                    if let Some(id) = data["source"]["callId"].as_str() {
+                        pending_questions.remove(id);
+                    }
+                }
                 if src == "user" {
                     if !is_inherited {
                         meta.last_turn_failed = false;
@@ -3440,6 +3446,33 @@ mod tests {
                 .remove(0)
                 .map(drop),
         ]
+    }
+
+    #[test]
+    fn an_answered_question_no_longer_needs_a_reply() {
+        let home = Home::new();
+        let id = "66666666-7777-4888-8999-000000000003";
+        let mut rows = vec![
+            (
+                "request/header",
+                json!({"header":{"tools":[{"name":"ask_user_question","parameters":{"properties":{"timeout":{}}}}]}}),
+            ),
+            ("turn/start", json!({"turn":1})),
+            (
+                "tool/call",
+                json!({"turn":1,"callId":"q-1","name":"ask_user_question","arguments":{}}),
+            ),
+            (
+                "tool/result",
+                json!({"callId":"q-1","message":{"toolCallId":"q-1","content":[{"type":"text","text":"pending"}]}}),
+            ),
+            ("turn/end", json!({"turn":1,"reason":{"kind":"completed"}})),
+        ];
+        home.session(id, json!({}), &rows);
+        assert_eq!(home.list()[0].status, "reply_needed");
+        rows.push(("user/message", json!({"source":{"kind":"user-question-reply","callId":"q-1","outcome":"answered"},"content":"yes"})));
+        home.session(id, json!({}), &rows);
+        assert_eq!(home.list()[0].status, "idle");
     }
 
     #[test]
