@@ -6,6 +6,8 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 const THREAD: &str = "11111111-1111-4111-8111-111111111111";
@@ -77,6 +79,7 @@ fn stop_hook_clears_the_finished_thread_tree_only_when_switched_on() {
         );
     }
     assert_eq!(fs::read_to_string(&rollouts[2]).unwrap(), rollout(OTHER));
+    wait_for_helpers(&config_path);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -122,6 +125,22 @@ fn run_hook(config_path: &Path, payload: &Value) -> Output {
         .write_all(payload.to_string().as_bytes())
         .unwrap();
     child.wait_with_output().unwrap()
+}
+
+/// The hook's detached helpers still use the fixture after it returned.
+fn wait_for_helpers(config_path: &Path) {
+    let started = Instant::now();
+    while Command::new("pgrep")
+        .arg("-f")
+        .arg(config_path)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+    {
+        assert!(started.elapsed() < Duration::from_secs(12), "timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn cargo_webd_binary() -> PathBuf {

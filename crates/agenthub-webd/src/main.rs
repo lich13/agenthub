@@ -123,29 +123,31 @@ async fn run(cli: Cli) -> Result<()> {
     if matches!(
         cli.command,
         Command::ClaudeHook
-            | Command::GrokHook
+            | Command::GrokHook { .. }
             | Command::PiHook { .. }
             | Command::AntigravityHook { .. }
-    ) {
-        let is_antigravity_foreground = matches!(
-            cli.command,
-            Command::AntigravityHook {
-                detached: false,
-                ..
+            | Command::Probe {
+                command: ProbeCommand::HookStop { .. }
             }
-        );
-        let allow_printed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-            !is_antigravity_foreground,
-        ));
-        let watchdog_allow_printed = std::sync::Arc::clone(&allow_printed);
+    ) {
+        let reply = std::sync::Arc::new(HookReply::new(match &cli.command {
+            Command::AntigravityHook {
+                detached: false, ..
+            } => Some(antigravity_stop_allow_output()),
+            Command::Probe {
+                command:
+                    ProbeCommand::HookStop {
+                        detached: false, ..
+                    },
+            } => Some(codex_stop_continue_output()),
+            _ => None,
+        }));
+        let watchdog_reply = std::sync::Arc::clone(&reply);
         // A hook never blocks the host Agent or leaks payloads to logs.
         // Force exit also bounds any filesystem/stdin work in blocking tasks.
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(5));
-            if is_antigravity_foreground {
-                let mut stdout = io::stdout().lock();
-                let _ = print_antigravity_stop_allow_once(&watchdog_allow_printed, &mut stdout);
-            }
+            watchdog_reply.print(&mut io::stdout().lock());
             std::process::exit(0);
         });
         match cli.command {
@@ -156,10 +158,63 @@ async fn run(cli: Cli) -> Result<()> {
                 )
                 .await;
             }
-            Command::GrokHook => {
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(4800), run_grok_hook(&config_path))
-                        .await;
+            Command::GrokHook {
+                detached: false, ..
+            } => {
+                // Grok shows its user anything the hook prints, so a helper that
+                // cannot start stays silent; the monitor finds the turn itself.
+                let payload = read_hook_stdin().await;
+                let session = grok_hook_session(payload.as_ref(), env::var("GROK_SESSION_ID").ok());
+                spawn_detached_provider_hook(
+                    &config_path,
+                    "grok-hook",
+                    "--session-id",
+                    session.as_deref(),
+                );
+            }
+            Command::GrokHook {
+                detached: true,
+                session_id,
+            } => {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(4800),
+                    provider_monitor::run_provider_hook(
+                        &config_path,
+                        agenthub_core::native_probe::NativeProvider::Grok,
+                        session_id.as_deref(),
+                    ),
+                )
+                .await;
+            }
+            Command::Probe {
+                command:
+                    ProbeCommand::HookStop {
+                        thread_id,
+                        turn_id,
+                        kind,
+                        detached,
+                    },
+            } => {
+                let (thread_id, turn_id) = (thread_id.as_deref(), turn_id.as_deref());
+                if detached {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(4800),
+                        deliver_hook_stop(&config_path, thread_id, turn_id, &kind),
+                    )
+                    .await;
+                } else {
+                    if let Err(err) =
+                        handle_hook_stop_command(&config_path, thread_id, turn_id, &kind)
+                    {
+                        eprintln!(
+                            "{}",
+                            json!({"ok": false, "error": "probe_hook_stop_failed"})
+                        );
+                        tracing::warn!("probe hook-stop failed before event recording");
+                        tracing::debug!("probe hook-stop diagnostic: {err:#}");
+                    }
+                    reply.print(&mut io::stdout().lock());
+                }
             }
             Command::PiHook { session_id } => {
                 let _ = tokio::time::timeout(
@@ -194,11 +249,13 @@ async fn run(cli: Cli) -> Result<()> {
                             )
                         })
                         .or(cascade_id);
-                    {
-                        let mut stdout = io::stdout().lock();
-                        let _ = print_antigravity_stop_allow_once(&allow_printed, &mut stdout);
-                    }
-                    if spawn_detached_antigravity_hook(&config_path, conversation_id.as_deref()) {
+                    reply.print(&mut io::stdout().lock());
+                    if spawn_detached_provider_hook(
+                        &config_path,
+                        "antigravity-hook",
+                        "--cascade-id",
+                        conversation_id.as_deref(),
+                    ) {
                         std::process::exit(0);
                     }
                     let _ = tokio::time::timeout(
@@ -230,7 +287,7 @@ async fn run(cli: Cli) -> Result<()> {
     }
     match cli.command {
         Command::ClaudeHook
-        | Command::GrokHook
+        | Command::GrokHook { .. }
         | Command::PiHook { .. }
         | Command::AntigravityHook { .. } => unreachable!(),
         Command::InitConfig => {
@@ -294,8 +351,6 @@ async fn run_probe_command(
     db: PanelDb,
     config_path: &Path,
 ) -> Result<()> {
-    let cache = monitor_start::DaemonMonitorCache::default();
-    let load_config = || cache.load_config(config_path);
     let mut platform = PlatformPaths::current()?;
     platform.config_file = config_path.to_path_buf();
     match command {
@@ -349,30 +404,8 @@ async fn run_probe_command(
                 )?
             );
         }
-        ProbeCommand::HookStop {
-            thread_id,
-            turn_id,
-            kind,
-        } => match handle_hook_stop_command(&load_config, &db, thread_id, turn_id, kind).await {
-            Ok(result) => {
-                let (stdout, stderr) = hook_stop_cli_output(&result)?;
-                eprint!("{stderr}");
-                print!("{stdout}");
-            }
-            Err(err) => {
-                eprintln!(
-                    "{}",
-                    serde_json::to_string(&json!({
-                        "ok": false,
-                        "error": "probe_hook_stop_failed",
-                    }))?
-                );
-                tracing::warn!("probe hook-stop failed before event recording");
-                tracing::debug!("probe hook-stop diagnostic: {err:#}");
-                println!("{}", serde_json::to_string(&codex_stop_continue_output())?);
-            }
-        },
-        ProbeCommand::HookRequestUserInput
+        ProbeCommand::HookStop { .. }
+        | ProbeCommand::HookRequestUserInput
         | ProbeCommand::HookRequestUserInputConfirm
         | ProbeCommand::MonitorErrors => {
             unreachable!("handled before config loading")
@@ -880,13 +913,6 @@ fn refresh_managed_provider_hooks(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct HookStopResult {
-    stdout: Value,
-    outcome: ProbeEventOutcome,
-    bark: ProbeBarkOutcome,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProbeBarkRequest {
     #[serde(default)]
@@ -1008,31 +1034,6 @@ impl ProbeBarkOutcome {
             ..Self::default()
         }
     }
-}
-
-async fn handle_built_probe_event(
-    load_config: &notification_delivery::ConfigLoader<'_>,
-    db: &PanelDb,
-    event: agenthub_core::probe::ProbeBuiltEvent,
-) -> Result<HookStopResult> {
-    let (outcome, bark) = record_probe_event_with_bark(load_config, db, event).await?;
-    Ok(HookStopResult {
-        stdout: codex_stop_continue_output(),
-        outcome,
-        bark,
-    })
-}
-
-fn hook_stop_cli_output(result: &HookStopResult) -> Result<(String, String)> {
-    let stdout = format!("{}\n", serde_json::to_string(&result.stdout)?);
-    let stderr = format!(
-        "{}\n",
-        serde_json::to_string(&json!({
-            "probe_event": result.outcome,
-            "bark": result.bark,
-        }))?
-    );
-    Ok((stdout, stderr))
 }
 
 async fn record_probe_event_with_bark(
@@ -1183,16 +1184,22 @@ fn antigravity_stop_allow_output() -> Value {
     })
 }
 
-fn print_antigravity_stop_allow_once(
-    printed: &std::sync::atomic::AtomicBool,
-    writer: &mut impl Write,
-) -> bool {
-    if printed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return false;
+/// The one line a foreground hook owes its host. The watchdog prints it when
+/// the hook itself did not get that far.
+struct HookReply(std::sync::Mutex<Option<Value>>);
+
+impl HookReply {
+    fn new(reply: Option<Value>) -> Self {
+        Self(std::sync::Mutex::new(reply))
     }
-    let _ = writeln!(writer, "{}", antigravity_stop_allow_output());
-    let _ = writer.flush();
-    true
+
+    fn print(&self, writer: &mut impl Write) {
+        let reply = self.0.lock().ok().and_then(|mut reply| reply.take());
+        if let Some(reply) = reply {
+            let _ = writeln!(writer, "{reply}");
+            let _ = writer.flush();
+        }
+    }
 }
 
 /// Most hook input a hook reads from stdin.
@@ -1230,33 +1237,20 @@ fn grok_hook_session(payload: Option<&Value>, environment: Option<String>) -> Op
         .or_else(|| environment.map(|id| id.trim().to_owned()).and_then(valid))
 }
 
-async fn run_grok_hook(config_path: &Path) -> Result<()> {
-    let payload = read_hook_stdin().await;
-    let session = grok_hook_session(payload.as_ref(), env::var("GROK_SESSION_ID").ok());
-    provider_monitor::run_provider_hook(
-        config_path,
-        agenthub_core::native_probe::NativeProvider::Grok,
-        session.as_deref(),
-    )
-    .await
-}
-
-fn spawn_detached_antigravity_hook(config_path: &Path, cascade_id: Option<&str>) -> bool {
-    let Ok(exe) = env::current_exe() else {
+fn spawn_detached_provider_hook(
+    config_path: &Path,
+    hook: &str,
+    session_flag: &str,
+    session: Option<&str>,
+) -> bool {
+    let Ok(mut helper) = detached_helper(config_path) else {
         return false;
     };
-    let mut cmd = ProcessCommand::new(exe);
-    cmd.arg("--config")
-        .arg(config_path)
-        .arg("antigravity-hook")
-        .arg("--detached")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(cascade_id) = cascade_id.map(str::trim).filter(|value| !value.is_empty()) {
-        cmd.arg("--cascade-id").arg(cascade_id);
+    helper.args([hook, "--detached"]);
+    if let Some(session) = session.map(str::trim).filter(|value| !value.is_empty()) {
+        helper.args([session_flag, session]);
     }
-    cmd.spawn().is_ok()
+    helper.spawn().is_ok()
 }
 
 async fn serve(config_path: PathBuf) -> Result<()> {

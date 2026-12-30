@@ -708,7 +708,7 @@ async fn probe_hook_changes_back_up_the_previous_files_and_keep_unrelated_config
 }
 
 #[tokio::test]
-async fn hook_stop_records_probe_event_but_returns_codex_stop_json_and_redacted_bark_state() {
+async fn hook_stop_records_probe_event_with_redacted_bark_state() {
     let (mut config, _identity) =
         notification_accuracy_tests::test_notification_config(&["thread-a"]);
     config.probe.notifications.enabled = true;
@@ -731,20 +731,16 @@ async fn hook_stop_records_probe_event_but_returns_codex_stop_json_and_redacted_
             "hook-stop",
         ),
     );
-    let result = handle_built_probe_event(&|| Ok(config.clone()), &db, event)
+    let (outcome, bark) = record_probe_event_with_bark(&|| Ok(config.clone()), &db, event)
         .await
         .unwrap();
 
-    assert_eq!(
-        result.stdout,
-        json!({"continue": true, "suppressOutput": false})
-    );
-    assert!(result.outcome.recorded);
-    assert!(!result.bark.sent);
-    assert!(result.bark.skipped);
-    assert_eq!(result.bark.reason.as_deref(), Some("device_key_missing"));
-    assert!(!result.bark.device_key_configured);
-    let output = serde_json::to_string(&result).unwrap();
+    assert!(outcome.recorded);
+    assert!(!bark.sent);
+    assert!(bark.skipped);
+    assert_eq!(bark.reason.as_deref(), Some("device_key_missing"));
+    assert!(!bark.device_key_configured);
+    let output = serde_json::to_string(&(&outcome, &bark)).unwrap();
     assert!(!output.contains("device-key"));
     assert!(!output.contains("secret"));
 
@@ -890,20 +886,16 @@ async fn hook_stop_suppresses_internal_memory_consolidation_before_body_dedupe_d
     assert!(event.payload["last_assistant_message"].is_null());
     assert!(!event.bark_body.contains(memory_body));
 
-    let result = handle_built_probe_event(&|| Ok(config.clone()), &db, event)
+    let (outcome, bark) = record_probe_event_with_bark(&|| Ok(config.clone()), &db, event)
         .await
         .unwrap();
+    assert!(!outcome.recorded);
+    assert!(!outcome.duplicate);
     assert_eq!(
-        result.stdout,
-        json!({"continue": true, "suppressOutput": false})
-    );
-    assert!(!result.outcome.recorded);
-    assert!(!result.outcome.duplicate);
-    assert_eq!(
-        result.bark.reason.as_deref(),
+        bark.reason.as_deref(),
         Some("internal_memory_consolidation")
     );
-    assert_eq!(result.bark.request_count, 0);
+    assert_eq!(bark.request_count, 0);
 
     let conn = Connection::open(db.path()).unwrap();
     assert_eq!(
@@ -1057,14 +1049,10 @@ async fn hook_stop_records_stdin_compatible_context_fields() {
         ),
     );
 
-    let result = handle_built_probe_event(&|| Ok(config.clone()), &db, event)
+    record_probe_event_with_bark(&|| Ok(config.clone()), &db, event)
         .await
         .unwrap();
 
-    assert_eq!(
-        result.stdout,
-        json!({"continue": true, "suppressOutput": false})
-    );
     let events = db.list_probe_events(10).unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].thread_id.as_deref(), Some("session-stdin"));
@@ -1135,7 +1123,7 @@ async fn hook_stop_uses_transcript_latest_assistant_when_stdin_omits_body() {
         .with_body_source(Some(&selection.source)),
     );
 
-    handle_built_probe_event(&|| Ok(config.clone()), &db, event)
+    record_probe_event_with_bark(&|| Ok(config.clone()), &db, event)
         .await
         .unwrap();
 
@@ -1220,7 +1208,7 @@ async fn hook_stop_uses_local_thread_title_for_bark_title_when_payload_omits_tit
     );
     let event = build_probe_event(&config, event_input);
 
-    handle_built_probe_event(&|| Ok(config.clone()), &db, event)
+    record_probe_event_with_bark(&|| Ok(config.clone()), &db, event)
         .await
         .unwrap();
 
@@ -1248,7 +1236,7 @@ async fn hook_stop_dedupe_skips_duplicate_bark_without_leaking_device_key() {
     db.set_secret_setting_bytes("probe_bark_device_key", b"super-secret-device")
         .unwrap();
 
-    let first = handle_built_probe_event(
+    let (_, first) = record_probe_event_with_bark(
         &|| Ok(config.clone()),
         &db,
         build_probe_event(
@@ -1265,7 +1253,7 @@ async fn hook_stop_dedupe_skips_duplicate_bark_without_leaking_device_key() {
     )
     .await
     .unwrap();
-    let duplicate = handle_built_probe_event(
+    let (outcome, duplicate) = record_probe_event_with_bark(
         &|| Ok(config.clone()),
         &db,
         build_probe_event(
@@ -1283,17 +1271,13 @@ async fn hook_stop_dedupe_skips_duplicate_bark_without_leaking_device_key() {
     .await
     .unwrap();
 
-    assert_eq!(first.bark.reason.as_deref(), Some("connection"));
-    assert_eq!(
-        duplicate.stdout,
-        json!({"continue": true, "suppressOutput": false})
-    );
-    assert!(!duplicate.outcome.recorded);
-    assert!(!duplicate.bark.sent);
-    assert!(duplicate.bark.skipped);
-    assert_eq!(duplicate.bark.reason.as_deref(), Some("dedupe"));
-    assert!(duplicate.bark.device_key_configured);
-    assert!(duplicate.bark.dedupe_hit);
+    assert_eq!(first.reason.as_deref(), Some("connection"));
+    assert!(!outcome.recorded);
+    assert!(!duplicate.sent);
+    assert!(duplicate.skipped);
+    assert_eq!(duplicate.reason.as_deref(), Some("dedupe"));
+    assert!(duplicate.device_key_configured);
+    assert!(duplicate.dedupe_hit);
     assert!(!serde_json::to_string(&duplicate)
         .unwrap()
         .contains("super-secret-device"));
@@ -2462,57 +2446,27 @@ async fn bark_test_uses_agenthub_title_and_machine_body() {
     assert_eq!(payload["body"], agenthub_core::probe::bark_test_body());
 }
 
-#[tokio::test]
-async fn hook_stop_cli_payload_keeps_stdout_codex_only_and_stderr_diagnostics() {
-    let (mut config, _identity) =
-        notification_accuracy_tests::test_notification_config(&["thread-a"]);
-    config.probe.notifications.enabled = false;
-    let db = PanelDb::open_with_secret_box(
-        ":memory:",
-        agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-    )
-    .unwrap();
-    let result = handle_built_probe_event(
-        &|| Ok(config.clone()),
-        &db,
-        build_probe_event(
-            &config,
-            ProbeEventInput::hook_stop_with_context(
-                Some("thread-a"),
-                Some("turn-a"),
-                None,
-                None,
-                None,
-                "hook-stop",
-            ),
-        ),
-    )
-    .await
-    .unwrap();
-
-    let (stdout, stderr) = hook_stop_cli_output(&result).unwrap();
-    assert_eq!(stdout.trim(), r#"{"continue":true,"suppressOutput":false}"#);
-    let diagnostics: Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_eq!(diagnostics["probe_event"]["recorded"], true);
-    assert_eq!(diagnostics["bark"]["skipped"], true);
-    assert_eq!(diagnostics["bark"]["reason"], "notifications_disabled");
-    assert!(!stdout.contains("bark"));
-    assert!(!stdout.contains("probe_event"));
-}
-
 #[test]
-fn antigravity_stop_allow_output_returns_decision_allow_json() {
-    let out = antigravity_stop_allow_output();
-    assert_eq!(out, json!({"decision": "allow"}));
-
-    let printed = std::sync::atomic::AtomicBool::new(false);
+fn a_hook_answers_its_host_exactly_once() {
+    for (reply, line) in [
+        (
+            antigravity_stop_allow_output(),
+            "{\"decision\":\"allow\"}\n",
+        ),
+        (
+            codex_stop_continue_output(),
+            "{\"continue\":true,\"suppressOutput\":false}\n",
+        ),
+    ] {
+        let mut buffer = Vec::new();
+        let reply = HookReply::new(Some(reply));
+        reply.print(&mut buffer);
+        reply.print(&mut buffer);
+        assert_eq!(String::from_utf8(buffer).unwrap(), line);
+    }
     let mut buffer = Vec::new();
-    assert!(print_antigravity_stop_allow_once(&printed, &mut buffer));
-    assert!(!print_antigravity_stop_allow_once(&printed, &mut buffer));
-    assert_eq!(
-        String::from_utf8(buffer).unwrap(),
-        "{\"decision\":\"allow\"}\n"
-    );
+    HookReply::new(None).print(&mut buffer);
+    assert!(buffer.is_empty());
 }
 
 pub(super) struct TestHttpServer {

@@ -21,7 +21,12 @@ pub(super) enum Command {
     ClaudeHook,
     /// Reads the session from Grok's hook input on stdin.
     #[command(hide = true)]
-    GrokHook,
+    GrokHook {
+        #[arg(long, hide = true)]
+        detached: bool,
+        #[arg(long, hide = true)]
+        session_id: Option<String>,
+    },
     /// Run by the managed Pi extension after a run settles or a dialog opens.
     /// Older extensions name no session; the whole provider is scanned then.
     #[command(hide = true)]
@@ -73,6 +78,8 @@ pub(super) enum ProbeCommand {
         turn_id: Option<String>,
         #[arg(long, default_value = "hook-stop")]
         kind: String,
+        #[arg(long, hide = true)]
+        detached: bool,
     },
     #[command(hide = true)]
     HookRequestUserInput,
