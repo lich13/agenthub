@@ -4,7 +4,7 @@
 
 AgentHub (bundle identifier `com.lich13.agenthub`, daemon binary `agenthub-webd`) is a native macOS Swift 6 (`SwiftUI` + `AppKit`) workspace for multi-platform AI Agent session reading, real-time notification probing (**Probe**), and defense-in-depth session cleanup. Built on a ChatGPT macOS Desktop three-tier neutral surface (`--bg-rail` / `--bg-list` / `--bg-stage`), it unifies local sessions across seven providers — **Codex**, **Claude Code**, **Grok Build**, **Grok Bot**, **Antigravity**, **DeepSeek Harness (DSH)**, and **Pi** — while managing multiple named remote Linux hosts over zero-port SSH `rpc-stdio` tunnels.
 
-v2.1.47 supports fresh installations and configurations already migrated by v2.1.0. Earlier installations must upgrade to v2.1.0 first. Databases older than schema 3 must pass through v2.0.10. The API protocol remains 2 and the database schema remains 3. After writing record-bound ciphertext, use v2.1.30 for binary rollback and keep the original keys.
+v2.1.48 supports fresh installations and configurations already migrated by v2.1.0. Earlier installations must upgrade to v2.1.0 first. Databases older than schema 3 must pass through v2.0.10. The API protocol remains 2 and the database schema remains 3. After writing record-bound ciphertext, use v2.1.30 for binary rollback and keep the original keys.
 
 v2.1.28 replaces the macOS desktop host with a 100% native Swift 6 (`SwiftUI` + `AppKit`) UI backed by the Rust `agenthub-ffi` static archive, retiring Tauri, `WKWebView`, the Node/pnpm frontend toolchain, and `objc2` Rust glue. The conversation reader uses a native `AppKit` table and explicit TextKit 1 text stack with carried-over row height caching, vertical scroll pass-through across code blocks and wide tables, `200pt` top reverse-pagination pixel anchor locking, and context menus while preserving existing data directories, Keychain items, and Minisign-verified updates.
 
@@ -66,8 +66,8 @@ Bark notifications follow a unified `Provider｜Status｜Thread Title` format (`
   - **Antigravity**: Manages the `"agenthub"` namespaced `Stop` hook in `~/.gemini/config/hooks.json` (returning `{"decision":"allow"}` immediately without blocking the IDE) for sub-second turn-end delivery deduplicated with every-round Language Server polling;
   - **Pi**: Manages the extension `~/.pi/agent/extensions/agenthub-status.ts` (fixed content and path; installable and removable from Probe on both local and remote Linux machines), which registers running state and unresolved question/authorization dialogs. Completion and failure bind to pi's final-idle event `agent_settled`, so an intermediate end before an automatic retry is not treated as terminal. On local and remote machines alike, the extension wakes one scan of that session on that event and when a dialog opens; pi processes running an outdated extension or not yet `/reload`ed are discovered by polling, so a dialog opened and closed between two polls is not notified; a dialog shown in a new session before its first message is sent is not notified either;
   - **DeepSeek Harness**: Monitors native `session.lock` and `.zstd`/v4 JSONL incremental streams plus `turn/end` settlement directly without external hook files.
-- **Completions Wait for Background Commands**: When a turn ends while the session still has background commands running, its completion notification is held. It is sent once after every command has finished; a new turn or a new user message replaces it with that turn's own notification; it is held for at most 4 hours after the turn ended. Failures, reply requests and authorization requests are sent as usual. Pi and Grok Bot are not covered.
-- **Transport Safety & Bounded Retries**: Bark accepts only HTTPS endpoints or HTTP loopback addresses; transient network failures retry with bounded backoff, preserving queued items and unconfirmed chunks across upgrades and restarts. Initial enablement or re-enablement establishes a fresh baseline without replaying historical events.
+- **Completions Wait for Background Commands**: When a turn ends while background commands it started are still running, its completion notification is held; long-running commands started before your latest message do not hold it. It is sent once after every command has finished; a new turn or a new user message replaces it with that turn's own notification; it is held for at most 4 hours after the turn ended. Failures, reply requests and authorization requests are sent as usual. Pi and Grok Bot are not covered.
+- **Transport Safety & Bounded Retries**: Bark accepts only HTTPS endpoints or HTTP loopback addresses; transient network failures retry after 15 seconds, 1, 2, and 5 minutes, then every 10 minutes for up to 2 hours, preserving queued items and unconfirmed chunks across upgrades and restarts. Initial enablement or re-enablement establishes a fresh baseline without replaying historical events.
 - **Encrypted Payloads & Deduplication Retention**: Pending notification bodies are encrypted at rest and scrubbed upon terminal delivery, while retention pruning preserves deduplication identities needed by active cursors.
 
 ## Running & Deployment
@@ -90,7 +90,7 @@ Always upgrade the remote Linux service before upgrading the macOS app. Full ins
 
 ## Release Assets
 
-Current source version is **2.1.47**; see [GitHub Releases](https://github.com/lich13/agenthub/releases). Every official release publishes eight assets:
+Current source version is **2.1.48**; see [GitHub Releases](https://github.com/lich13/agenthub/releases). Every official release publishes eight assets:
 
 - `AgentHub-<version>-darwin-arm64.dmg` and `.dmg.sha256`;
 - `agenthub-darwin-arm64.tar.gz` and `.tar.gz.sig` (macOS in-app updater archive and Minisign signature);

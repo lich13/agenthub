@@ -314,7 +314,7 @@ public enum LayoutMetrics {
     public static let timelineRailWidth: CGFloat = 22
     public static let timelinePreviewMaxWidth: CGFloat = 288
 
-    public static let fallbackAppVersion: String = "2.1.47"
+    public static let fallbackAppVersion: String = "2.1.48"
 
     public static func readingHorizontalInsets(
         availableWidth: CGFloat,
