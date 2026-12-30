@@ -1,5 +1,9 @@
 //! Durable Bark delivery claims and bounded retries; credentials stay outside the queue.
-use super::{async_question_monitor, bark, question_monitor, ProbeBarkOutcome, ProbeBarkRequest};
+use super::{
+    async_question_monitor, bark,
+    provider_monitor::{HOOK_READS, HOOK_REREAD_DELAY},
+    question_monitor, ProbeBarkOutcome, ProbeBarkRequest,
+};
 use agenthub_core::{
     claude::{
         ClaudeHandover, ClaudeNotificationContext, ClaudeNotificationState, ClaudePermissionTarget,
@@ -582,6 +586,7 @@ pub(super) async fn claude_hook(
     hook: super::claude_hook::HookEvent,
     timeout: Duration,
 ) -> Result<()> {
+    let started = Instant::now();
     let config = &db.sync_notification_channels_from_config(&|| latest_config(load_config))?;
     if !native_probe::NativeProvider::Claude.enabled(config)
         || !native_probe::NativeProvider::Claude.event_enabled(config, &hook.kind)
@@ -624,7 +629,8 @@ pub(super) async fn claude_hook(
     )?;
     // Even a transcript that has not caught up is stored encrypted before resolution.
     if db.stage_notification_delivery(&key, event_ms, &serde_json::to_value(&candidate)?)? {
-        process_claude_hook(load_config, db, &key, &candidate, timeout).await?;
+        let timeout = timeout.saturating_sub(started.elapsed());
+        process_claude_hook(load_config, db, &key, &candidate, timeout, HOOK_READS).await?;
     }
     Ok(())
 }
@@ -633,14 +639,98 @@ pub(super) async fn claude_hook(
 /// before it goes out as a plain permission request.
 const CLAUDE_PERMISSION_WAIT_MS: i64 = 60_000;
 
-/// Resolves a hook event to its transcript and sends it. Returns whether the
-/// push server was unreachable.
+struct ClaudeResolved {
+    hook: super::claude_hook::HookEvent,
+    context: ClaudeNotificationContext,
+    proof: SourceProof,
+}
+
+/// Reads the transcript behind a hook event once. The error is the state of
+/// an event that cannot be sent now.
+fn resolve_claude_hook(
+    mut hook: super::claude_hook::HookEvent,
+    proof: Option<SourceProof>,
+) -> Result<ClaudeResolved, SourceState> {
+    let unread = |_| SourceState::Pending("claude_identity_pending");
+    let terminal_pending = SourceState::claude(ClaudeNotificationState::Pending);
+    let now_ms = Timestamp::now().as_millisecond();
+    let observed_records = proof.as_ref().and_then(|p| p.record_count);
+    let context = super::claude_hook::context(&hook).map_err(unread)?;
+    // A plan or question notifies as a permission prompt as well as
+    // through its PermissionRequest; claiming the call under the
+    // transcript's own category keeps one claim and the question text
+    // instead of a duplicate generic reminder.
+    if hook.kind == "authorization" {
+        match context.permission_target(
+            hook.prompt_id.as_deref().unwrap_or(""),
+            hook.tool.as_deref(),
+            observed_records,
+        ) {
+            ClaudePermissionTarget::Question { tool, event } => {
+                hook.kind = "reply_needed".into();
+                hook.body = event.body.clone();
+                hook.tool = Some(tool.into());
+            }
+            ClaudePermissionTarget::Tool => {}
+            ClaudePermissionTarget::Unknown => {
+                if now_ms - hook.received_ms < CLAUDE_PERMISSION_WAIT_MS {
+                    return Err(SourceState::Pending("claude_identity_pending"));
+                }
+            }
+        }
+    }
+    match hook.state(&context, observed_records) {
+        ClaudeNotificationState::Current => {}
+        state => return Err(SourceState::claude(state)),
+    }
+    // A Stop is no proof that its turn ended: another hook may send Claude
+    // back to work. The session's own records decide, as for polling, along
+    // with the background tasks the Stop listed.
+    if hook.kind == "completion" {
+        let prompt = &context.prompts[hook.prompt_id.as_deref().unwrap_or("")];
+        let tasks = hook.tasks.as_deref();
+        let handover =
+            context.completion_handover(&prompt.turn_id, hook.received_ms, now_ms, tasks);
+        match handover {
+            ClaudeHandover::Send | ClaudeHandover::Hold => {
+                hook.background = Some(handover == ClaudeHandover::Hold);
+            }
+            ClaudeHandover::Wait => return Err(terminal_pending),
+            ClaudeHandover::Superseded => return Err(SourceState::Obsolete),
+        }
+    }
+    if hook.idle {
+        hook.body = context
+            .stream
+            .events
+            .iter()
+            .find(|event| event.kind == "completion" && event.prompt_id == hook.prompt_id)
+            .map(|e| e.body.clone())
+            .ok_or(terminal_pending)?;
+    }
+    let proof = match proof {
+        Some(proof) if same_source(&hook.path, &proof).map_err(unread)? => proof,
+        Some(_) => return Err(SourceState::Pending("claude_identity_pending")),
+        None => claude_proof(&hook, &context).map_err(unread)?,
+    };
+    Ok(ClaudeResolved {
+        hook,
+        context,
+        proof,
+    })
+}
+
+/// Resolves a hook event to its transcript and sends it. A hook runs before
+/// Claude finished writing the turn, so it may read up to `reads` times, but
+/// leaves half of its time for sending; whatever is still open then waits in
+/// the queue. Returns whether the push server was unreachable.
 async fn process_claude_hook(
     load_config: &ConfigLoader<'_>,
     db: &PanelDb,
     key: &str,
     candidate: &Candidate,
     timeout: Duration,
+    reads: usize,
 ) -> Result<bool> {
     let Source::ClaudeHook { hook, proof, .. } = &candidate.source else {
         return Ok(false);
@@ -649,103 +739,42 @@ async fn process_claude_hook(
         return Ok(false);
     };
     let started = Instant::now();
-    let hook = hook.clone();
-    let original_proof = proof.clone();
-    let waited_ms = Timestamp::now().as_millisecond() - hook.received_ms;
-    let resolved = agenthub_core::read_tasks::spawn_blocking(move || -> Result<_> {
-        let mut hook = hook;
-        let context = super::claude_hook::context(&hook)?;
-        // A plan or question notifies as a permission prompt as well as
-        // through its PermissionRequest; claiming the call under the
-        // transcript's own category keeps one claim and the question text
-        // instead of a duplicate generic reminder.
-        if hook.kind == "authorization" {
-            match context.permission_target(
-                hook.prompt_id.as_deref().unwrap_or(""),
-                hook.tool.as_deref(),
-                original_proof.as_ref().and_then(|p| p.record_count),
-            ) {
-                ClaudePermissionTarget::Question { tool, event } => {
-                    hook.kind = "reply_needed".into();
-                    hook.body = event.body.clone();
-                    hook.tool = Some(tool.into());
-                }
-                ClaudePermissionTarget::Tool => {}
-                // The queue reads the transcript again until it shows the call.
-                ClaudePermissionTarget::Unknown => {
-                    anyhow::ensure!(
-                        waited_ms >= CLAUDE_PERMISSION_WAIT_MS,
-                        "permission call pending"
-                    );
-                }
+    let mut read = 1;
+    let resolved = loop {
+        let (hook, proof) = (hook.clone(), proof.clone());
+        let resolved = agenthub_core::read_tasks::spawn_blocking(move || {
+            // The state the owner reported moments ago is what this waits for.
+            if read > 1 {
+                agenthub_core::claude::refresh_notification_owner();
             }
-        }
-        let state = hook.state(
-            &context,
-            original_proof.as_ref().and_then(|p| p.record_count),
-        );
-        // Without a list of the work behind it, the session's own records
-        // tell whether this completion ends the thread.
-        let unlisted = hook.kind == "completion"
-            && hook.background.is_none()
-            && state == ClaudeNotificationState::Current;
-        let state = match hook
-            .prompt_id
-            .as_ref()
-            .and_then(|id| context.prompts.get(id))
+            resolve_claude_hook(hook, proof)
+        })
+        .await
+        .unwrap_or(Err(SourceState::Pending("claude_identity_pending")));
+        if !matches!(resolved, Err(SourceState::Pending(_)))
+            || read >= reads
+            || started.elapsed() + HOOK_REREAD_DELAY > timeout / 2
         {
-            Some(prompt) if unlisted => {
-                let now_ms = Timestamp::now().as_millisecond();
-                match context.completion_handover(&prompt.turn_id, hook.received_ms, now_ms) {
-                    ClaudeHandover::Send => state,
-                    ClaudeHandover::Hold => {
-                        hook.background = Some(true);
-                        state
-                    }
-                    // An idle prompt can appear while delegated agents still
-                    // run; a Stop is the owner's own word that the turn ended.
-                    ClaudeHandover::Wait if hook.idle => ClaudeNotificationState::Pending,
-                    ClaudeHandover::Wait => state,
-                    ClaudeHandover::Superseded => ClaudeNotificationState::Obsolete,
-                }
-            }
-            _ => state,
-        };
-        if hook.idle && state == ClaudeNotificationState::Current {
-            hook.body = context
-                .stream
-                .events
-                .iter()
-                .find(|event| event.kind == "completion" && event.prompt_id == hook.prompt_id)
-                .map(|e| e.body.clone())
-                .ok_or_else(|| anyhow::anyhow!("terminal evidence pending"))?;
+            break resolved;
         }
-        let proof = match original_proof {
-            Some(proof) => {
-                anyhow::ensure!(same_source(&hook.path, &proof)?, "source changed");
-                proof
-            }
-            None => claude_proof(&hook, &context)?,
-        };
-        Ok((hook, context, proof, state))
-    })
-    .await;
-    let (hook, context, proof, state) = match resolved {
-        Ok(Ok(value)) => value,
-        _ => {
-            settle(db, &lease, &pending_outcome("claude_identity_pending"))?;
+        read += 1;
+        tokio::time::sleep(HOOK_REREAD_DELAY).await;
+    };
+    let ClaudeResolved {
+        hook,
+        context,
+        proof,
+    } = match resolved {
+        Ok(resolved) => resolved,
+        Err(state) => {
+            let outcome = match state {
+                SourceState::Pending(reason) => pending_outcome(reason),
+                _ => ProbeBarkOutcome::skipped("claude_event_obsolete", true, true, true),
+            };
+            settle(db, &lease, &outcome)?;
             return Ok(false);
         }
     };
-    if state != ClaudeNotificationState::Current {
-        let outcome = if state == ClaudeNotificationState::Pending {
-            pending_outcome("claude_terminal_pending")
-        } else {
-            ProbeBarkOutcome::skipped("claude_event_obsolete", true, true, true)
-        };
-        settle(db, &lease, &outcome)?;
-        return Ok(false);
-    }
     let prompt = hook.prompt_id.as_deref().unwrap_or("");
     let event_ms = if hook.idle {
         let terminal = context
@@ -1253,7 +1282,10 @@ async fn claude_native_state(
             None => Obsolete,
             Some(context)
                 if delivery.event.kind == "completion"
-                    && context.completion_deferred(&delivery.event.turn_id) =>
+                    && context.completion_deferred(
+                        &delivery.event.turn_id,
+                        Timestamp::now().as_millisecond(),
+                    ) =>
             {
                 Pending
             }
@@ -1277,6 +1309,7 @@ pub(super) async fn claude_handover(
                 &delivery.event.turn_id,
                 delivery.event.timestamp_ms,
                 Timestamp::now().as_millisecond(),
+                None,
             )
         }))
     })
@@ -1631,6 +1664,7 @@ async fn retry_one(
             &job.event_key,
             &candidate,
             Duration::from_secs(5),
+            1,
         )
         .await;
     }

@@ -2727,12 +2727,11 @@ fn native_owner_status_drives_the_list_and_defers_polled_completion() {
             "{native:?}"
         );
         let context = notification_context(&f.paths, &f.file).unwrap();
-        assert_eq!(context.native_busy, native == Some("busy"));
         assert_eq!(
-            context.completion_deferred("request"),
+            context.completion_deferred("request", 0),
             native == Some("busy")
         );
-        assert!(!context.completion_deferred("earlier-turn"));
+        assert!(!context.completion_deferred("earlier-turn", 0));
     }
     // An open turn still reads as running from ownership alone.
     f.write(&wake_fixture(&f, None)[..1]);
@@ -2790,8 +2789,8 @@ fn a_completion_waits_for_its_own_shells_and_monitors() {
         for (index, now) in [end + 1_000, end + 60_000].into_iter().enumerate() {
             assert_eq!(
                 (
-                    context.background_work("request", end, now),
-                    context.completion_handover("request", end, now)
+                    context.background_work("request", end, now, None),
+                    context.completion_handover("request", end, now, None)
                 ),
                 (work[index], handover[index]),
                 "{:?} after {} ms",
@@ -2816,10 +2815,11 @@ fn a_completion_waits_for_its_own_shells_and_monitors() {
     activity::test_no_process();
     check([Exited; 2], [Send; 2]);
     // Without a state reported since the turn ended, the transcript answers.
-    for (status, at) in [(None, None), (Some("busy"), Some(end - 9_000))] {
-        owner(status, at);
-        check([Running; 2], [Hold; 2]);
-    }
+    // An owner still busy with the turn may run a Stop hook that continues it.
+    owner(Some("busy"), Some(end - 9_000));
+    check([Running; 2], [Wait; 2]);
+    owner(None, None);
+    check([Running; 2], [Hold; 2]);
     f.append(&task_ended("2026-09-29T00:00:20Z"));
     check(
         [Finished {
@@ -2871,7 +2871,7 @@ fn a_completion_waits_for_its_own_shells_and_monitors() {
 
     // Ordinary completions are sent at once, except while the owner has not
     // reported its state since the turn ended. Its state from before the turn
-    // ended says nothing for long.
+    // ended says nothing for long, unless it is still busy with the turn.
     f.write(&[rows[0].clone(), {
         let mut answer = rows[3].clone();
         answer["parentUuid"] = json!("request");
@@ -2879,13 +2879,187 @@ fn a_completion_waits_for_its_own_shells_and_monitors() {
     }]);
     owner(Some("idle"), Some(end + 500));
     check([Finished { at_ms: end + 500 }; 2], [Send; 2]);
-    owner(Some("busy"), Some(end - 9_000));
+    owner(Some("waiting"), Some(end - 9_000));
     check([Unknown; 2], [Wait, Send]);
+    owner(Some("busy"), Some(end - 9_000));
+    check([Unknown; 2], [Wait; 2]);
+    let context = notification_context(&f.paths, &f.file).unwrap();
+    let given_up = end + crate::db::NOTIFICATION_SOURCE_WAIT_MS;
+    assert_eq!(
+        context.completion_handover("request", end, given_up, None),
+        Send
+    );
     owner(Some("shell"), Some(end + 500));
     check([Running; 2], [Hold; 2]);
     activity::test_no_process();
     check([Exited; 2], [Send; 2]);
     activity::test_owner(None, &cwd);
+}
+
+/// The records of a background shell the turn after `parent` starts.
+fn shell_start(f: &Fixture, parent: &str, task: &str) -> [Value; 2] {
+    let call = format!("call-{task}");
+    let mut start = f.row(
+        &call,
+        Some(parent),
+        "assistant",
+        json!([{"type":"tool_use","id":call,"name":"Bash","input":{"command":"sleep 600","run_in_background":true}}]),
+    );
+    start["message"]["stop_reason"] = json!("tool_use");
+    let mut started = f.row(
+        &format!("started-{task}"),
+        Some(&call),
+        "user",
+        json!([{"type":"tool_result","tool_use_id":call,"content":"Started"}]),
+    );
+    started["toolUseResult"] = json!({"stdout":"","stderr":"","backgroundTaskId":task});
+    [start, started]
+}
+
+#[test]
+fn a_completion_only_waits_for_tasks_started_since_a_person_last_wrote() {
+    use ClaudeHandover::{Hold, Send, Superseded as Over};
+    let f = Fixture::new();
+    let cwd = f.root.join("workspace");
+    let end = reader::millis("2026-09-29T00:00:00Z").unwrap();
+    let owner = |status: Option<&str>| {
+        activity::test_owner_reporting(Some("native-fixture"), &cwd, status, Some(end + 500))
+    };
+    let handover = |turn: &str, after_ms: i64, listed: Option<&[&str]>| {
+        let listed: Option<Vec<String>> =
+            listed.map(|ids| ids.iter().map(|id| (*id).to_owned()).collect());
+        notification_context(&f.paths, &f.file)
+            .unwrap()
+            .completion_handover(turn, end, end + after_ms, listed.as_deref())
+    };
+    let ended = |task: &str, at: &str| {
+        let mut ended = task_ended(at);
+        ended["content"] = json!(ended["content"].as_str().unwrap().replace("task-one", task));
+        ended
+    };
+    let wake = |parent: &str, task: &str| {
+        let mut wake = f.row(
+            "wake",
+            Some(parent),
+            "user",
+            json!(format!("<task-notification><task-id>{task}</task-id><status>completed</status></task-notification>")),
+        );
+        wake["promptId"] = json!("prompt-wake");
+        wake["origin"] = json!({"kind":"task-notification"});
+        wake
+    };
+
+    // The first turn left a server running; the second one leaves nothing.
+    let mut served = shell_turn(&f);
+    let mut next = f.row("next", Some("answer"), "user", json!("Fix the test"));
+    next["promptId"] = json!("prompt-next");
+    next["origin"] = json!({"kind":"human"});
+    served.push(next);
+    let answer = |id: &str, parent: &str| {
+        f.row(
+            id,
+            Some(parent),
+            "assistant",
+            json!([{"type":"text","text":"Fixed"}]),
+        )
+    };
+    let mut rows = served.clone();
+    rows.push(answer("fixed", "next"));
+    f.write(&rows);
+    let events = reader::read(&f.file).unwrap().native_events.clone();
+    let background: Vec<_> = events.iter().map(|event| event.background).collect();
+    assert_eq!(background, [true, false]);
+    for status in [None, Some("idle"), Some("shell")] {
+        owner(status);
+        for listed in [None, Some(&["task-one"][..])] {
+            assert_eq!(
+                handover("next", 1_000, listed),
+                Send,
+                "{status:?} {listed:?}"
+            );
+        }
+        // A listed task the transcript does not know counts as this turn's.
+        for listed in [&["other"][..], &["task-one", "other"], &[""]] {
+            assert_eq!(
+                handover("next", 1_000, Some(listed)),
+                Hold,
+                "{status:?} {listed:?}"
+            );
+        }
+    }
+    // The end of the server wakes a turn of its own and leaves this one alone.
+    owner(Some("shell"));
+    f.append(&ended("task-one", "2026-09-29T00:00:20Z"));
+    assert_eq!(handover("next", 21_000, None), Hold, "an unexplained shell");
+    owner(Some("idle"));
+    assert_eq!(handover("next", 21_000, None), Send);
+    f.append(&wake("fixed", "task-one"));
+    assert_eq!(handover("next", 21_000, None), Send);
+
+    // A shell this turn started is waited for next to the server, also by the
+    // turns that wake-ups start: only a person moves the line.
+    let mut rows = served.clone();
+    rows.extend(shell_start(&f, "next", "task-two"));
+    rows.extend(shell_start(&f, "started-task-two", "task-three"));
+    let working = rows.clone();
+    rows.push(answer("fixed", "started-task-three"));
+    f.write(&rows);
+    owner(Some("shell"));
+    let all = &["task-one", "task-two", "task-three"][..];
+    assert_eq!(handover("next", 60_000, None), Hold);
+    assert_eq!(handover("next", 60_000, Some(all)), Hold);
+    // A Stop knows of a shell that ended without a record.
+    assert_eq!(handover("next", 60_000, Some(&all[..1])), Send);
+    f.append(&ended("task-two", "2026-09-29T00:00:20Z"));
+    f.append(&wake("fixed", "task-two"));
+    f.append(&answer("woken", "wake"));
+    assert_eq!(handover("next", 60_000, None), Over);
+    assert_eq!(handover("wake", 60_000, None), Hold);
+    // Its end starts the quiet period, while the server runs on.
+    f.append(&ended("task-three", "2026-09-29T00:00:30Z"));
+    f.append(&ended("task-three", "2026-09-29T00:00:59Z"));
+    assert_eq!(handover("wake", 44_000, None), Hold);
+    assert_eq!(handover("wake", 45_000, None), Send);
+
+    // A message sent while the turn runs counts, a notification does not.
+    for (mode, kind, expected) in [
+        ("prompt", "human", Send),
+        ("task-notification", "task-notification", Hold),
+    ] {
+        let mut rows = working.clone();
+        rows.push(json!({"type":"attachment","uuid":"queued","sessionId":"native-fixture","timestamp":"2026-09-29T00:00:00Z","attachment":{"type":"queued_command","commandMode":mode,"origin":{"kind":kind},"prompt":"Fixture"}}));
+        rows.push(answer("fixed", "started-task-three"));
+        f.write(&rows);
+        assert_eq!(handover("next", 60_000, None), expected, "{mode}");
+    }
+    activity::test_owner(None, &cwd);
+}
+
+#[test]
+fn a_new_major_version_still_notifies_but_cannot_be_renamed() {
+    let f = Fixture::new();
+    f.complete();
+    let mut rows: Vec<Value> = fs::read_to_string(&f.file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for row in &mut rows {
+        row["version"] = json!("3.0.1");
+    }
+    f.write(&rows);
+    let scan = notification_snapshots(&f.paths).unwrap();
+    assert_eq!(scan.errors, 0);
+    assert_eq!(scan.streams[0].events.len(), 1);
+    assert!(notification_context(&f.paths, &f.file).is_ok());
+    let summary = claude_session_summary(&f.paths, &f.key()).unwrap();
+    assert!(!summary.can_rename && summary.read_error.is_some());
+    assert!(rename_claude_session(&f.paths, &f.key(), "Blocked").is_err());
+    // Any other issue still ends the read.
+    f.append(&json!({"type":"system","subtype":"init","sessionId":"other-fixture"}));
+    let scan = notification_snapshots(&f.paths).unwrap();
+    assert!(scan.streams.is_empty() && scan.errors == 1);
+    assert!(notification_context(&f.paths, &f.file).is_err());
 }
 
 #[test]

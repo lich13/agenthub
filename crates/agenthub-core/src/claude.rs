@@ -512,7 +512,7 @@ fn summary_with_root(
         // agents/workflows active, a prompt waiting for the user, or idle.
         match native {
             "busy" => {
-                if is_native_busy_causally_stale(parsed, &assessment) {
+                if busy_settled_ms(parsed, &assessment).is_some() {
                     if parsed.has_open_questions {
                         "waiting"
                     } else {
@@ -837,38 +837,88 @@ impl ClaudeToolCall {
                 .map_or(0, |q| 160 + q.turn_id.capacity() + q.body.capacity())
     }
 }
-/// Shells and monitors the session left running, as far as its transcript
-/// tells. Every start is recorded, but a task stopped from the UI, a monitor
-/// that timed out, and a process that exited leave no end behind.
+/// The shells and monitors of the session, as far as its transcript tells.
+/// Every start is recorded, but a task stopped from the UI, a monitor that
+/// timed out, and a process that exited leave no end behind.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ClaudeBackground {
-    running: HashMap<String, ClaudeTask>,
+    tasks: HashMap<String, ClaudeTask>,
+    /// Records up to and including the last message a person sent. A
+    /// completion only waits for tasks started since: an older one, such as a
+    /// server, was already running when they asked.
+    asked: u64,
+    /// When the last of those tasks ended.
     last_end_ms: Option<i64>,
 }
 #[derive(Debug, Clone, Copy)]
-enum ClaudeTask {
+struct ClaudeTask {
+    /// Records up to and including its start; `None` when only its end is in
+    /// the transcript.
+    started: Option<u64>,
+    state: ClaudeTaskState,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeTaskState {
     Shell,
     /// `until_ms` is when it gives up by itself.
     Monitor {
         until_ms: Option<i64>,
     },
+    Ended,
+}
+impl ClaudeTask {
+    fn running(&self, now_ms: i64) -> bool {
+        match self.state {
+            ClaudeTaskState::Shell => true,
+            ClaudeTaskState::Monitor { until_ms } => until_ms.is_none_or(|until| until > now_ms),
+            ClaudeTaskState::Ended => false,
+        }
+    }
 }
 impl ClaudeBackground {
-    fn any(&self, now_ms: i64) -> bool {
-        self.monitoring(now_ms)
-            || self
-                .running
-                .values()
-                .any(|task| matches!(task, ClaudeTask::Shell))
+    /// Whether the task is known to have started before the person last wrote.
+    fn older(&self, task: &str) -> bool {
+        self.tasks
+            .get(task)
+            .and_then(|task| task.started)
+            .is_some_and(|started| started <= self.asked)
     }
-    fn monitoring(&self, now_ms: i64) -> bool {
-        self.running.values().any(|task| {
-            matches!(task, ClaudeTask::Monitor { until_ms }
-                if until_ms.is_none_or(|until| until > now_ms))
+    /// The tasks a completion waits for that still run. Those a Stop hook did
+    /// not list had already ended without a record.
+    fn awaited<'a>(
+        &'a self,
+        now_ms: i64,
+        listed: Option<&'a [String]>,
+    ) -> impl Iterator<Item = &'a ClaudeTask> {
+        self.tasks.iter().filter_map(move |(id, task)| {
+            (task.running(now_ms)
+                && !self.older(id)
+                && listed.is_none_or(|listed| listed.contains(id)))
+            .then_some(task)
         })
     }
-    fn end(&mut self, task: &str, at_ms: Option<i64>) {
-        if self.running.remove(task).is_some() {
+    fn older_running(&self, now_ms: i64) -> bool {
+        self.tasks
+            .iter()
+            .any(|(id, task)| task.running(now_ms) && self.older(id))
+    }
+    fn start(&mut self, task: &str, position: usize, state: ClaudeTaskState) {
+        let started = Some(position as u64 + 1);
+        self.tasks
+            .insert(task.into(), ClaudeTask { started, state });
+    }
+    fn end(&mut self, id: &str, at_ms: Option<i64>) {
+        if id.is_empty() {
+            return;
+        }
+        let ended = ClaudeTask {
+            started: self.tasks.get(id).and_then(|task| task.started),
+            state: ClaudeTaskState::Ended,
+        };
+        let before = self.tasks.insert(id.into(), ended);
+        // The transcript may repeat a notification when it is delivered.
+        let repeated = before.is_some_and(|task| task.state == ClaudeTaskState::Ended);
+        if !repeated && !self.older(id) {
             self.last_end_ms = self.last_end_ms.max(at_ms);
         }
     }
@@ -878,7 +928,10 @@ impl ClaudeBackground {
 enum ClaudeOwnerWork {
     /// No process owns the session any more.
     Exited,
+    /// The session itself is active, or waits for the user.
     Running,
+    /// Only shells of the session run, without telling which.
+    Shell,
     /// Idle since this time, with no shell of its own left.
     Idle(Option<i64>),
     /// Not registered, not verified, or not updated since the turn ended.
@@ -890,14 +943,14 @@ pub enum ClaudeHandover {
     Send,
     /// Background work of the session itself still runs.
     Hold,
-    /// The owner still runs delegated work, or has not yet reported its state
-    /// since the turn ended a moment ago.
+    /// The owner still runs delegated work or the Stop hooks of the turn, or
+    /// has not yet reported its state since the turn ended a moment ago.
     Wait,
     /// The turn waited for background work and another turn took over.
     Superseded,
 }
-/// Longest time the owner takes to report its state after a turn: under a
-/// second in practice, plus the age of a cached registration.
+/// Longest time an owner that was not busy takes to report its state after a
+/// turn: under a second in practice, plus the age of a cached registration.
 const OWNER_SETTLE_MS: i64 = 3_000;
 
 /// The call a permission notification is about.
@@ -928,23 +981,30 @@ pub struct ClaudeNotificationContext {
     pub project: String,
     pub current_turn: Option<String>,
     pub(crate) turn_calls: Vec<ClaudeToolCall>,
-    /// Verified native owner still reports delegated agents or workflows.
-    pub native_busy: bool,
+    /// Until when the verified native owner counts as busy with the current
+    /// turn: with delegated agents or workflows, or with its Stop hooks, one
+    /// of which may still continue it. A registration left busy from before
+    /// the turn's answer is trusted for as long as a delivery waits for its
+    /// source.
+    busy_until_ms: Option<i64>,
     owner_work: ClaudeOwnerWork,
     /// End of the current turn, while the owner's state predates it.
     unreported_end_ms: Option<i64>,
     background: ClaudeBackground,
 }
 impl ClaudeNotificationContext {
-    /// What the session's own shells and monitors did since `event` ended
-    /// its turn. The verified registration decides; the transcript answers
-    /// for a monitor, which the registration may not report, and for a
-    /// session without a current registration.
+    /// What the shells and monitors a finished turn waits for did since: those
+    /// started after the last message a person sent. `listed` are the tasks
+    /// the turn's Stop hook saw running, if one reported it. The verified
+    /// registration decides whether any shell runs, but not which; the
+    /// transcript answers that, and for a monitor, which the registration may
+    /// not report, and for a session without a current registration.
     pub fn background_work(
         &self,
         turn_id: &str,
         ended_ms: i64,
         now_ms: i64,
+        listed: Option<&[String]>,
     ) -> crate::native_probe::BackgroundWork {
         use crate::native_probe::BackgroundWork::*;
         if self.current_turn.as_deref() != Some(turn_id) {
@@ -953,18 +1013,34 @@ impl ClaudeNotificationContext {
         let ended = |at_ms: Option<i64>| Finished {
             at_ms: at_ms.max(self.background.last_end_ms).unwrap_or(ended_ms),
         };
+        let mut awaited = self.background.awaited(now_ms, listed);
+        // A listed task the transcript does not know belongs to this turn.
+        let unknown = listed.is_some_and(|listed| {
+            listed
+                .iter()
+                .any(|id| !self.background.tasks.contains_key(id))
+        });
         match self.owner_work {
             ClaudeOwnerWork::Exited => Exited,
             ClaudeOwnerWork::Running => Running,
-            ClaudeOwnerWork::Idle(_) if self.background.monitoring(now_ms) => Running,
-            ClaudeOwnerWork::Idle(at_ms) => ended(at_ms),
-            ClaudeOwnerWork::Unknown if self.background.any(now_ms) => Running,
-            ClaudeOwnerWork::Unknown if self.waited(turn_id) => ended(None),
-            ClaudeOwnerWork::Unknown => Unknown,
+            ClaudeOwnerWork::Idle(at_ms) => {
+                if awaited.any(|task| matches!(task.state, ClaudeTaskState::Monitor { .. })) {
+                    Running
+                } else {
+                    ended(at_ms)
+                }
+            }
+            _ if unknown || awaited.next().is_some() => Running,
+            // Some shell runs; only an older one the transcript shows running
+            // accounts for it.
+            ClaudeOwnerWork::Shell if !self.background.older_running(now_ms) => Running,
+            ClaudeOwnerWork::Unknown if listed.is_none() && !self.waited(turn_id) => Unknown,
+            ClaudeOwnerWork::Shell | ClaudeOwnerWork::Unknown => ended(None),
         }
     }
 
-    /// Whether the transcript shows background work running when the turn ended.
+    /// Whether the transcript shows background work this turn waits for
+    /// running when it ended.
     fn waited(&self, turn_id: &str) -> bool {
         self.stream
             .events
@@ -972,26 +1048,35 @@ impl ClaudeNotificationContext {
             .any(|event| event.background && event.turn_id == turn_id)
     }
 
-    /// How a finished turn found by polling, or reported by a hook without a
-    /// list of its background work, may be handed over.
-    pub fn completion_handover(&self, turn_id: &str, ended_ms: i64, now_ms: i64) -> ClaudeHandover {
-        let waited = self.waited(turn_id);
-        if self.current_turn.as_deref() != Some(turn_id) {
+    /// How a finished turn found by polling or reported by a hook may be
+    /// handed over. `listed` is as for [`Self::background_work`].
+    pub fn completion_handover(
+        &self,
+        turn_id: &str,
+        ended_ms: i64,
+        now_ms: i64,
+        listed: Option<&[String]>,
+    ) -> ClaudeHandover {
+        use crate::native_probe::{BackgroundWork, HoldDecision};
+        let current = self.current_turn.as_deref() == Some(turn_id);
+        let waited = match listed {
+            Some([]) => false,
+            Some(listed) if current => listed.iter().any(|id| !self.background.older(id)),
+            _ => self.waited(turn_id),
+        };
+        if !current {
             return if waited {
                 ClaudeHandover::Superseded
             } else {
                 ClaudeHandover::Send
             };
         }
-        if self.completion_deferred(turn_id) {
+        if self.completion_deferred(turn_id, now_ms) {
             return ClaudeHandover::Wait;
         }
-        if waited || self.owner_work == ClaudeOwnerWork::Running {
-            use crate::native_probe::HoldDecision;
-            return match self
-                .background_work(turn_id, ended_ms, now_ms)
-                .decide(ended_ms, now_ms)
-            {
+        let work = self.background_work(turn_id, ended_ms, now_ms, listed);
+        if waited || work == BackgroundWork::Running {
+            return match work.decide(ended_ms, now_ms) {
                 HoldDecision::Release => ClaudeHandover::Send,
                 HoldDecision::Keep | HoldDecision::Drop => ClaudeHandover::Hold,
             };
@@ -1006,10 +1091,11 @@ impl ClaudeNotificationContext {
     }
 
     /// A terminal turn is not the thread's end while the verified native owner
-    /// still reports delegated work that will wake the session. Polling uses
-    /// this; a Stop hook carries its own in-flight background list instead.
-    pub fn completion_deferred(&self, turn_id: &str) -> bool {
-        self.native_busy && self.current_turn.as_deref() == Some(turn_id)
+    /// is still busy: delegated work will wake the session, or a Stop hook may
+    /// send Claude back to work.
+    pub fn completion_deferred(&self, turn_id: &str, now_ms: i64) -> bool {
+        self.busy_until_ms.is_some_and(|until| now_ms < until)
+            && self.current_turn.as_deref() == Some(turn_id)
     }
     /// Calls that waited for the user when a notice arrived, answered since or
     /// not. `observed_records` is the transcript's length then; a call
@@ -1177,6 +1263,7 @@ pub fn background_work(
         &event.turn_id,
         event.timestamp_ms,
         jiff::Timestamp::now().as_millisecond(),
+        None,
     ))
 }
 
@@ -1190,6 +1277,12 @@ pub fn notification_context_for_key(
         _ => Ok(None),
     }
 }
+/// Drops the cached registrations, so that the next [`notification_context`]
+/// sees a state the owner reported a moment ago.
+pub fn refresh_notification_owner() {
+    activity::evict_idle_cache(std::time::Duration::ZERO);
+}
+
 /// Targeted read for hook correlation and delivery verification; no full-provider scan.
 pub fn notification_context(paths: &ClaudePaths, path: &Path) -> Result<ClaudeNotificationContext> {
     let root = paths.projects.canonicalize()?;
@@ -1219,10 +1312,11 @@ pub fn notification_context(paths: &ClaudePaths, path: &Path) -> Result<ClaudeNo
         "Claude notification source changed during read"
     );
     let assessment = activity::Snapshot::capture_readonly(paths).assess(&parsed, path);
-    let native_busy = assessment
-        .native_status()
-        .is_some_and(|status| status == "busy")
-        && !is_native_busy_causally_stale(&parsed, &assessment);
+    let busy_until_ms = (assessment.native_status() == Some("busy")).then(|| {
+        busy_settled_ms(&parsed, &assessment).map_or(i64::MAX, |settled_ms| {
+            settled_ms.saturating_add(crate::db::NOTIFICATION_SOURCE_WAIT_MS)
+        })
+    });
     let status_ms = assessment.native_status_updated_at();
     // A shell outlives turns without a new status, so its time says nothing.
     let unreported_end_ms = parsed.last_terminal_at.filter(|end_ms| {
@@ -1230,7 +1324,7 @@ pub fn notification_context(paths: &ClaudePaths, path: &Path) -> Result<ClaudeNo
     });
     let owner_work = match assessment.native_status() {
         _ if assessment.ownership == activity::Ownership::Inactive => ClaudeOwnerWork::Exited,
-        Some("shell") => ClaudeOwnerWork::Running,
+        Some("shell") => ClaudeOwnerWork::Shell,
         _ if unreported_end_ms.is_some() => ClaudeOwnerWork::Unknown,
         Some("busy" | "waiting") => ClaudeOwnerWork::Running,
         Some("idle") => ClaudeOwnerWork::Idle(status_ms),
@@ -1241,7 +1335,7 @@ pub fn notification_context(paths: &ClaudePaths, path: &Path) -> Result<ClaudeNo
         prompts: parsed.prompts.clone(),
         current_turn: parsed.current_turn.clone(),
         turn_calls: parsed.turn_calls.clone(),
-        native_busy,
+        busy_until_ms,
         owner_work,
         unreported_end_ms,
         background: parsed.background.clone(),
@@ -1260,9 +1354,10 @@ fn is_agent_filename(path: &Path) -> bool {
         .is_some_and(|name| name.starts_with("agent-"))
 }
 
-fn is_native_busy_causally_stale(parsed: &Parsed, assessment: &activity::Assessment) -> bool {
+/// When the transcript settled, if that is later than the owner's busy report.
+fn busy_settled_ms(parsed: &Parsed, assessment: &activity::Assessment) -> Option<i64> {
     if parsed.turn_open {
-        return false;
+        return None;
     }
     let settled_ms = parsed
         .last_terminal_at
@@ -1271,7 +1366,8 @@ fn is_native_busy_causally_stale(parsed: &Parsed, assessment: &activity::Assessm
     assessment
         .native_status_updated_at()
         .zip(settled_ms)
-        .is_some_and(|(status_ms, terminal_ms)| terminal_ms > status_ms)
+        .filter(|(status_ms, settled_ms)| settled_ms > status_ms)
+        .map(|(_, settled_ms)| settled_ms)
 }
 fn prompt_for_turn(parsed: &Parsed, turn: &str) -> Option<String> {
     parsed

@@ -7,6 +7,7 @@ use std::{
 };
 
 const MAX_BYTES: u64 = crate::resource_limits::CLAUDE_FILE_BYTES;
+const UNVERIFIED_VERSION: &str = "此 Claude 版本尚未验证，改名已禁用";
 
 #[cfg(test)]
 thread_local! { pub(super) static BODY_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -353,7 +354,13 @@ fn light_weight(parsed: &Parsed) -> u64 {
             .iter()
             .map(|(id, prompt)| 112 + id.capacity() + prompt.turn_id.capacity())
             .sum::<usize>()
-        + calls.map(ClaudeToolCall::weight).sum::<usize>()) as u64
+        + calls.map(ClaudeToolCall::weight).sum::<usize>()
+        + parsed
+            .background
+            .tasks
+            .keys()
+            .map(|id| 72 + id.capacity())
+            .sum::<usize>()) as u64
 }
 
 fn check_size(size: u64) -> Result<u64> {
@@ -378,8 +385,13 @@ pub(super) fn probe_snapshot(
     projects_root: &Path,
     parsed: &Parsed,
 ) -> Result<crate::native_probe::NativeStreamSnapshot> {
+    // A new major version only keeps the transcript from being edited; what a
+    // notification reads is checked record by record.
     ensure!(
-        parsed.issues.is_empty(),
+        parsed
+            .issues
+            .iter()
+            .all(|issue| issue == UNVERIFIED_VERSION),
         "Claude notification transcript contains corrupt records"
     );
     Ok(crate::native_probe::NativeStreamSnapshot {
@@ -988,7 +1000,7 @@ impl Parser {
         self.read_kind(record, position, key, kind, uuid);
     }
     fn read_kind(&mut self, record: &Value, position: usize, key: String, kind: &str, uuid: &str) {
-        self.read_background(record, kind);
+        self.read_background(record, kind, position);
         match kind {
             "custom-title" => {
                 self.custom_title = record
@@ -1079,17 +1091,28 @@ impl Parser {
             }
         }
     }
-    /// Follows the shells and monitors this session starts. Delegated agents
-    /// and workflows are counted by `turn_duration` instead.
-    fn read_background(&mut self, record: &Value, kind: &str) {
+    /// Follows the shells and monitors this session starts, and what a person
+    /// writes while a turn runs. Delegated agents and workflows are counted by
+    /// `turn_duration` instead.
+    fn read_background(&mut self, record: &Value, kind: &str, position: usize) {
         if self.context.accepts_sidechain() {
             return;
         }
         let at_ms = millis(field(record, "timestamp"));
         let tasks = &mut self.parsed.background;
         if kind == "queue-operation" {
-            if let Some(task) = record["content"].as_str().and_then(ended_task) {
+            if let Some((task, true)) = record["content"].as_str().and_then(notified_task) {
                 tasks.end(task, at_ms);
+            }
+            return;
+        }
+        if kind == "attachment" {
+            let queued = &record["attachment"];
+            if field(queued, "type") == "queued_command"
+                && field(queued, "commandMode") == "prompt"
+                && queued.pointer("/origin/kind").and_then(Value::as_str) == Some("human")
+            {
+                tasks.asked = position as u64 + 1;
             }
             return;
         }
@@ -1099,16 +1122,14 @@ impl Parser {
         }
         let shell = field(result, "backgroundTaskId");
         if !shell.is_empty() {
-            tasks.running.insert(shell.into(), ClaudeTask::Shell);
+            tasks.start(shell, position, ClaudeTaskState::Shell);
         }
         let monitor = field(result, "taskId");
         if let (false, Some(timeout_ms)) = (monitor.is_empty(), result["timeoutMs"].as_i64()) {
             let until_ms = (result["persistent"] != true)
                 .then(|| at_ms.map(|ms| ms.saturating_add(timeout_ms)))
                 .flatten();
-            tasks
-                .running
-                .insert(monitor.into(), ClaudeTask::Monitor { until_ms });
+            tasks.start(monitor, position, ClaudeTaskState::Monitor { until_ms });
         }
         // The result of stopping a task.
         tasks.end(field(result, "task_id"), at_ms);
@@ -1617,11 +1638,9 @@ impl Parser {
         };
         if version != "unknown"
             && !version.starts_with("2.")
-            && !issues
-                .iter()
-                .any(|i| i == "此 Claude 版本尚未验证，改名已禁用")
+            && !issues.iter().any(|i| i == UNVERIFIED_VERSION)
         {
-            issues.push("此 Claude 版本尚未验证，改名已禁用".into());
+            issues.push(UNVERIFIED_VERSION.into());
         }
         let has_fatal_issues = !issues.is_empty();
         if partial_tail && !issues.iter().any(|i| i == "会话尾行尚未写完，请稍后刷新")
@@ -1685,7 +1704,13 @@ impl Parser {
             kind: kind.into(),
             body: crate::security::redact_output(&body),
             timestamp_ms,
-            background: kind == "completion" && self.parsed.background.any(timestamp_ms),
+            background: kind == "completion"
+                && self
+                    .parsed
+                    .background
+                    .awaited(timestamp_ms, None)
+                    .next()
+                    .is_some(),
         };
         self.native_events.retain(|e| e.turn_id != *turn);
         self.native_events.push(event);
@@ -1721,16 +1746,16 @@ fn native_pending_background(record: &Value) -> bool {
         })
 }
 
-/// The task a notification reports as ended. A monitor's own events carry no
-/// status; its output and summary may quote anything, so only the tags before
-/// them count.
-fn ended_task(notification: &str) -> Option<&str> {
+/// The task a notification is about, and whether it reports its end. A
+/// monitor's own events carry no status; its output and summary may quote
+/// anything, so only the tags before them count.
+fn notified_task(notification: &str) -> Option<(&str, bool)> {
     let head = notification
         .trim_start()
         .strip_prefix("<task-notification>")?
         .split("<summary>")
         .next()?;
-    head.contains("<status>").then_some(())?;
     let (_, rest) = head.split_once("<task-id>")?;
-    rest.split_once("</task-id>").map(|(id, _)| id.trim())
+    let (id, _) = rest.split_once("</task-id>")?;
+    Some((id.trim(), head.contains("<status>")))
 }

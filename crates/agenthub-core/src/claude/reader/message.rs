@@ -137,6 +137,8 @@ impl Parser {
     ) {
         let (user, compact) =
             crate::claude::presentation::user_content(key, record, parts, !self.summary_only);
+        let origin = record.pointer("/origin/kind").and_then(Value::as_str);
+        let by_person = origin.is_none_or(|kind| kind == "human");
         let automatic = record["isMeta"] == true
             || compact
             || (user.text.trim().is_empty() && user.attachments.is_empty());
@@ -144,15 +146,14 @@ impl Parser {
             // A wake-up carries its own native prompt identity, so its
             // continuation turn is a fresh completion instead of a
             // duplicate of the prompt it continues.
-            let origin = record.pointer("/origin/kind").and_then(Value::as_str);
             if !compact
                 && record["isMeta"] != true
                 && !uuid.is_empty()
                 && !field(record, "promptId").is_empty()
-                && origin.is_some_and(|kind| kind != "human")
+                && !by_person
             {
                 if origin == Some("task-notification") {
-                    self.mark_waited();
+                    self.mark_waited(parts);
                 }
                 self.begin_turn(key, record, position, field(record, "promptId"));
             }
@@ -205,6 +206,9 @@ impl Parser {
             // Keep earlier terminal events so an incremental polling cursor
             // can catch up after several turns between scans.
             self.begin_turn(key, record, position, field(record, "promptId"));
+            if by_person {
+                self.parsed.background.asked = position as u64 + 1;
+            }
             if uuid.is_empty() {
                 issue(&mut self.parsed, "原生消息身份缺失，通知和改名已禁用");
             }
@@ -226,9 +230,16 @@ impl Parser {
         }
     }
 
-    /// A finished task woke the session, so the turn before had left it running
-    /// even when its start or end is not in the transcript.
-    fn mark_waited(&mut self) {
+    /// A task woke the session, so the turn before had left it running even
+    /// when its start or end is not in the transcript. One that ran before the
+    /// person last wrote was not what that turn waited for.
+    fn mark_waited(&mut self, parts: &[Value]) {
+        let task = parts
+            .iter()
+            .find_map(|part| notified_task(field(part, "text")));
+        if task.is_some_and(|(id, _)| self.parsed.background.older(id)) {
+            return;
+        }
         for event in &mut self.native_events {
             event.background |=
                 event.kind == "completion" && Some(&event.turn_id) == self.turn.as_ref();
