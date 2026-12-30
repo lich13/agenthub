@@ -1,6 +1,8 @@
 //! Background commands, and the turn that left them running, as a
 //! conversation's own files record them.
-use super::annotations::{wire_field, wire_text, wire_timestamp, wire_varint};
+use super::annotations::{
+    extract_db_user_input_text, wire_field, wire_text, wire_timestamp, wire_varint,
+};
 use super::cli_meta::inspect_offline_transcript_cached;
 use super::*;
 use crate::antigravity::{TaskWork, TurnPendingWork};
@@ -19,8 +21,9 @@ fn conversation_db(store: &AntigravityPaths, id: &str) -> PathBuf {
     store.conversations_dir().join(format!("{id}.db"))
 }
 
-/// Steps of commands that were given a task, in the app's own JSON form. The
-/// database updates them in place, so it also knows of ends nobody was told.
+/// Steps of commands that were given a task, and where the user spoke between
+/// them, in the app's own JSON form. The database updates them in place, so it
+/// also knows of ends nobody was told.
 fn command_steps(store: &AntigravityPaths, id: &str) -> Result<Arc<Vec<Value>>> {
     let db_path = conversation_db(store, id);
     let stamp = FileStamp::sqlite_read_pair(&db_path);
@@ -45,19 +48,34 @@ fn read_command_steps(db_path: &Path) -> Result<Vec<Value>> {
         return Ok(Vec::new());
     };
     let columns = crate::db::table_columns(&conn, "steps")?;
-    if !["idx", "status", "metadata", "task_details"]
-        .iter()
-        .all(|name| columns.contains(*name))
+    if ![
+        "idx",
+        "step_type",
+        "status",
+        "metadata",
+        "step_payload",
+        "task_details",
+    ]
+    .iter()
+    .all(|name| columns.contains(*name))
     {
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare(
-        "SELECT status, metadata, task_details FROM steps
-         WHERE task_details IS NOT NULL AND metadata IS NOT NULL ORDER BY idx",
+        "SELECT status, metadata, task_details, CASE WHEN step_type = 14 THEN COALESCE(step_payload, X'') END
+         FROM steps
+         WHERE step_type = 14 OR (task_details IS NOT NULL AND metadata IS NOT NULL)
+         ORDER BY idx",
     )?;
     let mut rows = stmt.query([])?;
     let mut steps = Vec::new();
     while let Some(row) = rows.next()? {
+        if let Some(input) = row.get::<_, Option<Vec<u8>>>(3)? {
+            if extract_db_user_input_text(&input).is_some() {
+                steps.push(json!({"type": "CORTEX_STEP_TYPE_USER_INPUT"}));
+            }
+            continue;
+        }
         let status: Option<i64> = row.get(0)?;
         let metadata: Vec<u8> = row.get(1)?;
         let details: Vec<u8> = row.get(2)?;
@@ -96,8 +114,8 @@ pub fn running_command_steps(store: &AntigravityPaths, id: &str) -> Result<Vec<V
         .collect())
 }
 
-/// The commands a conversation left running, from its whole transcript and the
-/// states its database keeps for them. See [`TurnPendingWork::task_work`] for
+/// The commands left running since the user last spoke, from the whole transcript
+/// and the states the database keeps for them. See [`TurnPendingWork::task_work`] for
 /// `as_of_ms`.
 fn offline_task_work(
     store: &AntigravityPaths,
@@ -107,13 +125,15 @@ fn offline_task_work(
 ) -> Result<TaskWork> {
     let mut work = match inspect_offline_transcript_cached(store, id)? {
         // Every start is in the transcript; most conversations have none open.
-        Some(turn) if !turn.tasks.has_tasks() => return Ok(TaskWork::Settled),
+        Some(turn) if !turn.tasks.awaits_tasks() => return Ok(TaskWork::Settled),
         Some(turn) => turn.tasks,
         None => TurnPendingWork::default(),
     };
-    let from_transcript = work.has_tasks();
+    let from_transcript = work.awaits_tasks();
     for step in command_steps(store, id)?.iter() {
-        if !from_transcript || work.has_task(step["taskDetails"]["id"].as_str().unwrap_or("")) {
+        if from_transcript {
+            work.update_task(step);
+        } else {
             work.note_task_step(step);
         }
     }

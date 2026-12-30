@@ -609,7 +609,7 @@ fn quitting_the_agent_releases_a_completion_although_the_lock_file_stays() {
 }
 
 #[test]
-fn commands_of_earlier_turns_count_until_they_are_reported_stopped_or_killed() {
+fn commands_count_across_wake_ups_until_they_are_reported_stopped_or_killed() {
     let mut turn = Commanded::running();
     let _lock = turn.store.lock(PARENT);
     // Leaves the transcript as the only witness.
@@ -623,7 +623,7 @@ fn commands_of_earlier_turns_count_until_they_are_reported_stopped_or_killed() {
     .unwrap();
     turn.store.pb(PARENT);
     turn.rows.extend([
-        json!({"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":turn.stamp(20),"content":"<USER_REQUEST>\nnext\n</USER_REQUEST>"}),
+        json!({"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":turn.stamp(20),"content":"[Message] sender=system content=Reminder"}),
         json!({"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":turn.stamp(21),"content":"second reply"}),
     ]);
     turn.write();
@@ -657,6 +657,70 @@ fn commands_of_earlier_turns_count_until_they_are_reported_stopped_or_killed() {
         turn.write();
         assert_eq!(turn.completion().background, background);
     }
+}
+
+#[test]
+fn an_offline_completion_waits_only_for_commands_started_since_the_user_last_spoke() {
+    let mut turn = Commanded::running();
+    let _lock = turn.store.lock(PARENT);
+    let next = "b0000000-0000-4000-8000-000000000002";
+    let user = json!({"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":turn.stamp(20),"content":"<USER_REQUEST>\nnext\n</USER_REQUEST>"});
+    let reply = json!({"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":turn.stamp(21),"content":"second reply"});
+    turn.rows.extend([user, reply.clone()]);
+    turn.write();
+    turn.step(4, 14, 3, next, None);
+    turn.step(5, 15, 3, next, None);
+    turn.execution(1, next, 5);
+    let transcript = turn.store.paths.brain_dir().join(PARENT);
+    let aside = turn.store.paths.home.join("aside");
+    let without_transcript = |read: &dyn Fn()| {
+        fs::rename(&transcript, &aside).unwrap();
+        read();
+        fs::rename(&aside, &transcript).unwrap();
+    };
+    let released = || {
+        let event = turn.completion();
+        assert_eq!((event.position, event.background), (6, false));
+    };
+    released();
+    without_transcript(&released);
+
+    // One of this turn holds it, and only that one releases it.
+    turn.rows.truncate(5);
+    let mut started = turn.rows[2].clone();
+    started["content"] = json!(started["content"]
+        .as_str()
+        .unwrap()
+        .replace("/task-2", "/task-6"));
+    turn.rows
+        .extend([turn.rows[1].clone(), started, reply.clone()]);
+    turn.write();
+    turn.step(5, 15, 3, next, None);
+    turn.step(6, 132, 2, next, None);
+    turn.conn
+        .execute(
+            "UPDATE steps SET task_details = ?1 WHERE idx = 6",
+            [[
+                field(1, format!("{PARENT}/task-6").as_bytes()),
+                time(8, turn.started),
+            ]
+            .concat()],
+        )
+        .unwrap();
+    turn.step(7, 15, 3, next, None);
+    turn.execution(2, next, 7);
+    let held = turn.completion();
+    assert_eq!((held.position, held.background), (8, true));
+    without_transcript(&|| assert!(turn.completion().background));
+    assert_eq!(turn.work(&held), BackgroundWork::Running);
+    turn.step(6, 132, 3, next, Some(turn.at(30)));
+    let finished = BackgroundWork::Finished {
+        at_ms: turn.at(30).as_millisecond(),
+    };
+    assert_eq!(turn.work(&held), finished);
+    turn.step(2, 132, 3, EXECUTION, Some(turn.at(50)));
+    assert_eq!(turn.work(&held), finished);
+    without_transcript(&|| assert!(!turn.completion().background));
 }
 
 #[test]

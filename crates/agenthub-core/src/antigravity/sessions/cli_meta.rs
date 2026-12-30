@@ -1364,10 +1364,12 @@ fn inspect_offline_transcript_uncached(chosen: &Path) -> Result<Option<OfflineTu
         }
         let st = row["type"].as_str().unwrap_or("");
         let src = row["source"].as_str().unwrap_or("");
-        let is_turn_boundary = (super::prompt::is_transcript_user_row(&row)
-            && super::prompt::transcript_row_has_user_payload(&row))
-            || (st == "SYSTEM_MESSAGE" && src == "SYSTEM");
-        if is_turn_boundary {
+        let asked = super::prompt::is_transcript_user_row(&row)
+            && super::prompt::transcript_row_has_user_payload(&row);
+        if asked {
+            tasks.note_user_input();
+        }
+        if asked || (st == "SYSTEM_MESSAGE" && src == "SYSTEM") {
             turn_start = record_count;
             turn_rows.clear();
         }
