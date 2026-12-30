@@ -19,7 +19,8 @@ mod notifications;
 mod tests;
 
 pub(crate) use notifications::{
-    background_work, notification_for_event, notification_for_session, notification_snapshots,
+    background_work, notification_changes, notification_for_event, notification_for_session,
+    notification_snapshots, notification_watch,
 };
 
 #[derive(Debug, Clone)]

@@ -92,14 +92,19 @@ impl Fixture {
         writeln!(file, "{row}").unwrap();
     }
 
-    async fn run(&self) -> bool {
+    async fn run(&self) -> Option<i64> {
         self.run_with(&self.config, &self.db).await
     }
 
-    async fn run_with(&self, config: &Config, db: &PanelDb) -> bool {
+    /// A round, and what the delivery loop then sends.
+    async fn run_with(&self, config: &Config, db: &PanelDb) -> Option<i64> {
         let threads = question_monitor::load_threads(config).await.unwrap();
         let load = || Ok(config.clone());
-        run_with_threads(&load, &load, db, &threads).await.unwrap()
+        let again_ms = run_with_threads(&load, &load, db, &threads).await.unwrap();
+        crate::notification_delivery::retry_pending_with_config(db, &load)
+            .await
+            .unwrap();
+        again_ms
     }
 
     /// What the Stop hook reports for `turn`.
@@ -199,7 +204,7 @@ fn turn(id: &str, reply: &str, completed_at: i64) -> [Value; 3] {
 async fn a_turn_whose_hook_never_ran_is_reported_once() {
     let fixture = Fixture::new();
     fixture.write(&turn("turn", "Fixture finished", finished()));
-    assert!(!fixture.run().await);
+    assert_eq!(fixture.run().await, None);
     let pushed = fixture.pushed();
     assert_eq!(pushed.len(), 1);
     assert!(pushed[0].contains("Fixture finished"));
@@ -218,6 +223,32 @@ async fn a_turn_whose_hook_never_ran_is_reported_once() {
     fixture.hook("turn", "Fixture finished differently").await;
     assert_eq!(fixture.pushed().len(), 1);
     assert_eq!(fixture.db.list_probe_events(10).unwrap().len(), 1);
+}
+
+/// The delivery loop may be waiting for the push server meanwhile.
+#[tokio::test]
+async fn a_round_only_queues_what_it_reports() {
+    let fixture = Fixture::new();
+    fixture.write(&turn("turn", "Fixture finished", finished()));
+    let threads = question_monitor::load_threads(&fixture.config)
+        .await
+        .unwrap();
+    let load = || Ok(fixture.config.clone());
+    run_with_threads(&load, &load, &fixture.db, &threads)
+        .await
+        .unwrap();
+    let status = || {
+        let events = fixture.db.list_probe_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        events[0].payload["bark_status"].clone()
+    };
+    assert_eq!(status(), "queued");
+    assert!(fixture.pushed().is_empty());
+    crate::notification_delivery::retry_pending_with_config(&fixture.db, &load)
+        .await
+        .unwrap();
+    assert_eq!(status(), "sent");
+    assert_eq!(fixture.pushed().len(), 1);
 }
 
 #[tokio::test]
@@ -255,7 +286,11 @@ async fn the_hook_and_the_monitor_never_both_report_a_turn() {
 async fn a_just_finished_turn_is_left_to_its_hook() {
     let fixture = Fixture::new();
     fixture.write(&turn("turn", "Fixture finished", now_ms() / 1_000));
-    assert!(fixture.run().await, "another round has to look again");
+    let again_ms = fixture
+        .run()
+        .await
+        .expect("another round has to look again");
+    assert!((1..=HOOK_GRACE_MS).contains(&again_ms), "{again_ms}");
     assert!(fixture.pushed().is_empty());
     assert_eq!(fixture.claims(), 0);
 }

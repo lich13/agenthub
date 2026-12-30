@@ -4574,3 +4574,44 @@ fn non_retained_snapshots_stay_exempt_in_summary_but_enforce_200k_cap_in_detail_
         .iter()
         .any(|s| s.id == "native-fixture" && !s.events.is_empty()));
 }
+
+#[test]
+fn a_change_reads_only_the_transcripts_it_names() {
+    let f = Fixture::new();
+    f.complete();
+    let other = f.file.with_file_name("other-fixture.jsonl");
+    let text = fs::read_to_string(&f.file).unwrap();
+    fs::write(&other, text.replace("native-fixture", "other-fixture")).unwrap();
+    let agent = f
+        .file
+        .with_file_name("native-fixture/subagents/agent-1.jsonl");
+    fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    fs::write(&agent, &text).unwrap();
+    let registration = f.paths.config.join("sessions/4242.json");
+    fs::create_dir_all(registration.parent().unwrap()).unwrap();
+    fs::write(&registration, "{}").unwrap();
+
+    let watched = notification_watch(&f.paths);
+    let root = f.paths.projects.canonicalize().unwrap().join("project");
+    let main = root.join("native-fixture.jsonl");
+    assert_eq!(
+        watched.files(),
+        [
+            registration.clone(),
+            main.clone(),
+            root.join("other-fixture.jsonl"),
+        ]
+        .into()
+    );
+
+    let ids = |changed: &[PathBuf]| -> Vec<String> {
+        let scan = notification_changes(&f.paths, changed).unwrap();
+        assert_eq!(scan.errors, 0);
+        scan.streams.into_iter().map(|stream| stream.id).collect()
+    };
+    assert_eq!(ids(std::slice::from_ref(&main)), ["native-fixture"]);
+    assert!(ids(&[registration]).is_empty());
+    // A deleted session has nothing left to report.
+    fs::remove_file(&main).unwrap();
+    assert!(ids(&[main]).is_empty());
+}

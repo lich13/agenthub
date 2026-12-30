@@ -744,6 +744,11 @@ async fn scan_offline_one_with_retry(
     Ok(last_scan)
 }
 
+/// The command line's store alone, without asking the running app.
+pub(crate) async fn scan_cli() -> Result<NativeScan> {
+    scan_offline_stores(None, false).await
+}
+
 pub(crate) async fn scan() -> Result<NativeScan> {
     match connect_all().await {
         Ok((client, instances)) => {

@@ -16,6 +16,7 @@ use std::{
 };
 
 const PREFIX: &str = "sand.client.slice.";
+const ROSTER: &str = "roster.last-roster";
 
 #[derive(Debug, Clone)]
 pub struct GrokBotPaths {
@@ -100,19 +101,18 @@ fn account(paths: &GrokBotPaths) -> Result<Option<String>> {
     if !paths.persistence.is_dir() {
         return Ok(None);
     }
-    read_slice(
-        &paths.persistence,
-        &format!("{PREFIX}client-meta.account-slot"),
-        1,
-    )?
-    .map(|value| {
-        value
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(encode_scope)
-            .context("Grok Bot 账户不可读取")
-    })
-    .transpose()
+    read_slice(&paths.persistence, &account_slot(), 1)?
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(encode_scope)
+                .context("Grok Bot 账户不可读取")
+        })
+        .transpose()
+}
+fn account_slot() -> String {
+    format!("{PREFIX}client-meta.account-slot")
 }
 fn key(scope: &str, slice: &str) -> String {
     format!("{PREFIX}account.{scope}.{slice}")
@@ -121,7 +121,7 @@ fn roster(paths: &GrokBotPaths) -> Result<Option<(String, Value)>> {
     let Some(scope) = account(paths)? else {
         return Ok(None);
     };
-    let value = read_slice(&paths.persistence, &key(&scope, "roster.last-roster"), 4)?
+    let value = read_slice(&paths.persistence, &key(&scope, ROSTER), 4)?
         .unwrap_or_else(|| serde_json::json!({"rows":[]}));
     Ok(Some((scope, value)))
 }
@@ -639,7 +639,7 @@ fn account_slot_stamp(paths: &GrokBotPaths) -> Option<crate::file_stamp::FileSta
 }
 
 fn account_and_roster_stamps(paths: &GrokBotPaths, scope: &str) -> GrokBotStampPair {
-    let roster_path = slice_path(&paths.persistence, &key(scope, "roster.last-roster"));
+    let roster_path = slice_path(&paths.persistence, &key(scope, ROSTER));
     (
         account_slot_stamp(paths),
         crate::file_stamp::FileStamp::of_nofollow(&roster_path),
@@ -659,9 +659,9 @@ fn read_verified_roster(paths: &GrokBotPaths) -> Result<VerifiedGrokBotRoster> {
             }
             continue;
         };
-        let roster_path = slice_path(&paths.persistence, &key(&scope, "roster.last-roster"));
+        let roster_path = slice_path(&paths.persistence, &key(&scope, ROSTER));
         let ros_before = crate::file_stamp::FileStamp::of_nofollow(&roster_path);
-        let roster_val = read_slice(&paths.persistence, &key(&scope, "roster.last-roster"), 4)?
+        let roster_val = read_slice(&paths.persistence, &key(&scope, ROSTER), 4)?
             .unwrap_or_else(|| serde_json::json!({"rows":[]}));
         #[cfg(test)]
         run_test_hook(&TEST_MID_ROSTER_READ_HOOK);
@@ -978,6 +978,27 @@ fn latest_completion_event(
         .chain(replica.and_then(|replica| replica.interaction_ms))
         .any(|at| at >= latest.timestamp_ms);
     (latest.position, (!replaced).then_some(latest))
+}
+
+/// The slices of the signed-in account: which account it is, its roster, and
+/// each thread's replica.
+pub(crate) fn watch(paths: &GrokBotPaths) -> crate::watch::WatchList {
+    let mut list = crate::watch::WatchList::default();
+    let root = &paths.persistence;
+    list.index(slice_path(root, &account_slot()));
+    let Ok(Some(scope)) = account(paths) else {
+        return list;
+    };
+    list.index(slice_path(root, &key(&scope, ROSTER)));
+    let Ok(Some((_, roster))) = roster(paths) else {
+        return list;
+    };
+    let ids = roster_rows(&roster)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["id"].as_str());
+    list.sessions(ids.map(|id| vec![slice_path(root, &replica_key(&scope, id))]));
+    list
 }
 
 pub fn scan(paths: &GrokBotPaths) -> Result<NativeScan> {

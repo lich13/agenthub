@@ -1,10 +1,12 @@
 //! Ordinary feedback requests share the existing Codex sender and persistent records.
-use super::{build_probe_event, record_probe_event_with_bark};
+use super::{build_probe_event, provider_monitor::poll_ms, queue_probe_event_with_bark};
 use agenthub_core::{
     codex::{self, AssistantFeedback, CodexTaskIdentity},
     config::Config,
     db::PanelDb,
+    file_stamp::FileStamp,
     probe::{ProbeBuiltEvent, ProbeEventInput},
+    watch::{with_wal, WatchList},
 };
 use anyhow::Result;
 use serde_json::json;
@@ -29,6 +31,24 @@ pub(super) async fn load_threads(config: &Config) -> Result<Vec<CodexThread>> {
         Ok(threads)
     })
     .await?
+}
+
+/// The recent threads and their rollouts, listed again whenever the state
+/// database changes.
+pub(super) async fn watch_threads(config: &Config) -> (WatchList, Result<Vec<CodexThread>>) {
+    let mut list = WatchList::default();
+    for path in with_wal(&codex::resolve_codex_paths(&config.codex.home).state_db) {
+        list.depends_on(path);
+    }
+    let threads = load_threads(config).await;
+    list.sessions(
+        threads
+            .iter()
+            .flatten()
+            .take(config.probe.recent_limit.clamp(1, 200))
+            .filter_map(|(thread, _)| Some(vec![thread.rollout_path.clone()?])),
+    );
+    (list, threads)
 }
 
 fn event_for(
@@ -143,15 +163,17 @@ async fn run_with_loader(
     db: &PanelDb,
 ) -> Result<()> {
     let threads = load_threads(&load_config()?).await?;
-    run_with_threads(load_config, load_config, db, &threads).await
+    run_with_threads(load_config, load_config, db, &threads).await?;
+    super::notification_delivery::retry_pending_with_config(db, load_config).await
 }
 
+/// Returns when to read again even if no rollout changes: one was unreadable.
 pub(crate) async fn run_with_threads(
     tick_config: &super::notification_delivery::ConfigLoader<'_>,
     fresh_config: &super::notification_delivery::ConfigLoader<'_>,
     db: &PanelDb,
     threads: &[CodexThread],
-) -> Result<()> {
+) -> Result<Option<i64>> {
     let synced_config = db.sync_notification_channels_from_config(fresh_config)?;
     let config = &tick_config()?;
     let Some(since) = db
@@ -160,9 +182,12 @@ pub(crate) async fn run_with_threads(
             config.probe.codex_questions_enabled() && synced_config.probe.codex_questions_enabled()
         })
     else {
-        return Ok(());
+        return Ok(None);
     };
-    let previous: HashMap<String, (u64, u128)> = db
+    // An unreadable value, such as the stamps of an earlier version, only
+    // means reading every rollout once more: what was already sent keeps its
+    // own key.
+    let previous: HashMap<String, FileStamp> = db
         .get_setting("probe_feedback_files")?
         .and_then(|value| serde_json::from_str(&value).ok())
         .unwrap_or_default();
@@ -181,7 +206,7 @@ pub(crate) async fn run_with_threads(
     struct FeedbackScanCandidate {
         idx: usize,
         path: std::path::PathBuf,
-        prev_fp: Option<(u64, u128)>,
+        prev_fp: Option<FileStamp>,
         suppressed: bool,
     }
     let candidates: Vec<FeedbackScanCandidate> = threads
@@ -219,7 +244,8 @@ pub(crate) async fn run_with_threads(
                         continue;
                     }
                 };
-                let Ok(modified) = meta.modified() else {
+                let fingerprint = FileStamp::from_metadata(&meta);
+                let Some(modified) = fingerprint.modified else {
                     out.push((
                         cand.idx,
                         cand.path,
@@ -229,7 +255,6 @@ pub(crate) async fn run_with_threads(
                     continue;
                 };
                 let modified = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
-                let fingerprint = (meta.len(), modified.as_nanos());
                 let (recorded_fp, action) = if cand.prev_fp == Some(fingerprint) {
                     (Some(fingerprint), FeedbackScanAction::Unchanged)
                 } else if modified.as_millis() < since as u128 || cand.suppressed {
@@ -247,7 +272,9 @@ pub(crate) async fn run_with_threads(
         .await
         .map_err(|err| anyhow::anyhow!("feedback rollout scan join failed: {err}"))?
     };
+    let mut unreadable = false;
     for (idx, path, recorded_fp, action) in scanned {
+        unreadable |= matches!(action, FeedbackScanAction::TransientError);
         let (thread, _) = &threads[idx];
         if let Some(fp) = recorded_fp {
             next.insert(thread.id.clone(), fp);
@@ -277,7 +304,7 @@ pub(crate) async fn run_with_threads(
         if feedback.completed_at_ms <= since || !is_fresh(feedback.completed_at_ms) {
             continue;
         }
-        record_probe_event_with_bark(fresh_config, db, event).await?;
+        queue_probe_event_with_bark(fresh_config, db, event).await?;
     }
     if next != previous {
         db.set_setting("probe_feedback_files", &serde_json::to_string(&next)?)?;
@@ -295,7 +322,7 @@ pub(crate) async fn run_with_threads(
             agenthub_core::security::redact_output(&err.to_string())
         );
     }
-    Ok(())
+    Ok(unreadable.then(|| poll_ms(config)))
 }
 
 #[cfg(test)]
@@ -465,6 +492,35 @@ mod tests {
         assert_eq!(payload["title"], "Codex｜需要回复｜Feedback fixture");
         run(&fixture.config, &fixture.db).await.unwrap();
         assert!(requests.recv_timeout(Duration::from_millis(150)).is_err());
+    }
+
+    #[tokio::test]
+    async fn stamps_of_an_earlier_version_are_replaced_without_sending_again() {
+        let (url, requests) = mock_bark_server(1);
+        let fixture = Fixture::new(url);
+        run(&fixture.config, &fixture.db).await.unwrap();
+        requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stamps = || {
+            fixture
+                .db
+                .get_setting("probe_feedback_files")
+                .unwrap()
+                .unwrap()
+        };
+        let current = stamps();
+        let rollout = fixture.config.codex.home.join("sessions/rollout.jsonl");
+        let meta = fs::metadata(rollout).unwrap();
+        let written = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap();
+        fixture
+            .db
+            .set_setting(
+                "probe_feedback_files",
+                &json!({"main":[meta.len(), written.as_nanos() as u64]}).to_string(),
+            )
+            .unwrap();
+        run(&fixture.config, &fixture.db).await.unwrap();
+        assert!(requests.recv_timeout(Duration::from_millis(150)).is_err());
+        assert_eq!(stamps(), current);
     }
 
     #[tokio::test]
@@ -659,7 +715,7 @@ mod tests {
         }
         run(&fixture.config, &fixture.db).await.unwrap();
         assert!(requests.recv_timeout(Duration::from_millis(100)).is_err());
-        let recorded_after_err: HashMap<String, (u64, u128)> = fixture
+        let recorded_after_err: HashMap<String, FileStamp> = fixture
             .db
             .get_setting("probe_feedback_files")
             .unwrap()

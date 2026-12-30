@@ -2,8 +2,8 @@
 //! two journals Grok keeps per session: `events.jsonl` has the turn
 //! boundaries, `updates.jsonl` what each turn said and which tasks it started.
 use super::{
-    activity, locate_sessions, read_summary_metadata, session_directories, GrokPaths,
-    SessionDirectories,
+    activity, locate_sessions, read_summary_metadata, session_directories, session_workspaces,
+    GrokPaths, SessionDirectories,
 };
 use crate::{
     file_stamp::FileStamp,
@@ -717,6 +717,47 @@ pub(crate) fn notification_snapshots(paths: &GrokPaths) -> Result<NativeScan> {
         return Ok(NativeScan::default());
     };
     Ok(scan_directories(&root, session_directories(&root)?, None).0)
+}
+
+/// Both journals and the summary of each session, and the registry of the
+/// running processes.
+pub(crate) fn notification_watch(paths: &GrokPaths) -> crate::watch::WatchList {
+    let mut list = crate::watch::WatchList::default();
+    let root = list.root(&paths.sessions());
+    list.index(paths.home.join("active_sessions.json"));
+    for workspace in session_workspaces(paths).into_iter().flatten() {
+        list.depends_on(workspace);
+    }
+    let by_id = session_directories(&root).unwrap_or_default();
+    list.sessions(by_id.into_values().flatten().map(|dir| {
+        ["summary.json", "events.jsonl", "updates.jsonl"]
+            .map(|name| dir.join(name))
+            .into()
+    }));
+    list
+}
+
+/// [`notification_snapshots`] of the sessions with changed files alone.
+pub(crate) fn notification_changes(
+    paths: &GrokPaths,
+    changed: &[std::path::PathBuf],
+) -> Result<NativeScan> {
+    let ids: HashSet<&str> = changed
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name != "active_sessions.json")
+        })
+        .filter_map(|path| path.parent()?.file_name()?.to_str())
+        .collect();
+    let Some(root) = sessions_root(paths)?.filter(|_| !ids.is_empty()) else {
+        return Ok(NativeScan::default());
+    };
+    let mut by_id = SessionDirectories::new();
+    for id in ids {
+        by_id.insert(id.to_owned(), locate_sessions(paths, id)?);
+    }
+    Ok(scan_directories(&root, by_id, None).0)
 }
 
 pub(crate) fn notification_for_event(

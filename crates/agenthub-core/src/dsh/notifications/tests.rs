@@ -793,3 +793,36 @@ fn cumulative_decoded_frames_match_incremental_and_cold_reads() {
 fn cumulative_128_mib_decoded_frames_match_incremental_and_cold_reads() {
     assert_cumulative_decoded_frames_match_incremental_and_cold_reads(1024 * 1024, FILE_LIMIT);
 }
+
+#[test]
+fn a_change_reads_only_the_sessions_it_names_unless_the_index_changed() {
+    let _cache_guard = lock_test_cache();
+    let home = std::env::temp_dir().join(format!("agenthub-dsh-watch-{}", uuid::Uuid::new_v4()));
+    let paths = DshPaths { home: home.clone() };
+    let mut expected = vec![archive_index(&paths)];
+    let logs = ["first", "second"].map(|id| {
+        let directory = home.join("sessions/project").join(id);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("session.v4.jsonl"),
+            json!({"type":"session","version":4,"id":id}).to_string() + "\n",
+        )
+        .unwrap();
+        LOG_NAMES.map(|name| directory.join(name))
+    });
+    expected.extend(logs.iter().flatten().cloned());
+    assert_eq!(watch(&paths).files(), expected.into_iter().collect());
+
+    let ids = |changed: &[PathBuf]| {
+        let scan = scan_changes(&paths, changed).unwrap();
+        assert_eq!(scan.errors, 0);
+        let mut ids: Vec<_> = scan.streams.into_iter().map(|stream| stream.id).collect();
+        ids.sort();
+        ids
+    };
+    for log in &logs[1] {
+        assert_eq!(ids(std::slice::from_ref(log)), ["second"]);
+    }
+    assert_eq!(ids(&[archive_index(&paths)]), ["first", "second"]);
+    fs::remove_dir_all(home).unwrap();
+}

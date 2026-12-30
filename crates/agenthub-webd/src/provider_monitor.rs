@@ -4,13 +4,15 @@ use agenthub_core::{
     config::Config,
     db::PanelDb,
     native_probe::{self, NativeProvider, NativeScan},
+    watch::{Changes, Watch, WatchList},
 };
 use anyhow::Result;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use tokio::sync::Notify;
 
 const PROVIDERS: [NativeProvider; 6] = [
     NativeProvider::Grok,
@@ -20,176 +22,251 @@ const PROVIDERS: [NativeProvider; 6] = [
     NativeProvider::Dsh,
     NativeProvider::Pi,
 ];
-/// Shortest interval between the reconciliation scans of a provider whose
-/// managed hook reports its turns.
-const RECONCILE_FLOOR: Duration = Duration::from_secs(300);
-/// An event at least this old, queued by a scan of a hooked provider, is one
-/// its hook missed.
-const HOOK_MISS_AGE_MS: i64 = 60_000;
+/// Shortest interval between two complete reads of a source whose files did
+/// not change.
+const RECONCILE_FLOOR_MS: i64 = 300_000;
 /// An event whose source stays unreadable for this long is old news.
 const UNREADABLE_LIFETIME_MS: i64 = 3_600_000;
+/// A turn whose session has not settled this long after its end will not do
+/// so on its own; until then its event is looked at on every wake-up.
+const SETTLING_MS: i64 = 10_000;
 /// How often a hook reads its session while the session's terminal records
 /// are still being written, and how long it waits in between: the bound
 /// Antigravity's `scan_one` uses.
 pub(crate) const HOOK_READS: usize = 8;
 pub(crate) const HOOK_REREAD_DELAY: Duration = Duration::from_millis(250);
 
-/// When the monitor scans each native provider. A provider whose managed hook
-/// is effective (installed for this instance's binary and configuration, and
-/// not disabled; for Pi, also woken by every running `pi` process) is scanned
-/// to reconcile: on the first tick, after the configuration, database, or
-/// data root changed, once the reconciliation interval has passed, and after
-/// a scan with read errors or one that asked for a follow-up. Every other
-/// provider, and one whose hook missed an event, is scanned on every tick.
-/// Kept in memory only: a new monitor process starts with a complete round.
-pub(crate) struct ScanSchedule {
+/// The configured interval, for whatever has no file to watch.
+pub(crate) fn poll_ms(config: &Config) -> i64 {
+    config.probe.poll_seconds.clamp(5, 3_600) as i64 * 1000
+}
+
+/// A wall-clock deadline. The monotonic clock stops while macOS sleeps, and
+/// a deadline that passed meanwhile has to be due on waking.
+#[derive(Default)]
+pub(crate) struct Timer {
+    set_ms: i64,
+    due_ms: i64,
+}
+
+impl Timer {
+    /// A clock set back also ends the wait.
+    pub(crate) fn due(&self, now_ms: i64) -> bool {
+        now_ms >= self.due_ms || now_ms < self.set_ms
+    }
+
+    pub(crate) fn set(&mut self, now_ms: i64, wait_ms: i64) {
+        self.set_ms = now_ms;
+        self.due_ms = now_ms.saturating_add(wait_ms);
+    }
+
+    /// Whether the wait is over. If so, the next one of `wait_ms` starts.
+    pub(crate) fn lapsed(&mut self, now_ms: i64, wait_ms: i64) -> bool {
+        let due = self.due(now_ms);
+        if due {
+            self.set(now_ms, wait_ms);
+        }
+        due
+    }
+
+    /// Ends the wait after `wait_ms` at the latest.
+    pub(crate) fn shorten(&mut self, now_ms: i64, wait_ms: i64) {
+        self.due_ms = self.due_ms.min(now_ms.saturating_add(wait_ms));
+    }
+}
+
+/// When one source is read: once a watched file differs from what the last
+/// read started from, and completely when the timer is due. A new source is
+/// due at once.
+#[derive(Default)]
+pub(crate) struct Source {
+    watch: Watch,
+    timer: Timer,
+}
+
+/// What a source has to read now.
+pub(crate) struct Due {
+    now_ms: i64,
+    /// The timer is due: read everything, not only what changed.
+    pub(crate) complete: bool,
+    /// State of the changed files from before the read. A write during the
+    /// read is another change.
+    changes: Changes,
+}
+
+impl Due {
+    pub(crate) fn paths(&self) -> Vec<PathBuf> {
+        self.changes.iter().map(|(path, _)| path.clone()).collect()
+    }
+}
+
+impl Source {
+    /// Whether the watched files have to be listed again first.
+    pub(crate) fn needs_list(&self, now_ms: i64) -> bool {
+        self.timer.due(now_ms) || self.watch.outdated()
+    }
+
+    pub(crate) fn list(&mut self, list: WatchList) {
+        self.watch.replace(list);
+    }
+
+    pub(crate) fn due(&self, now_ms: i64) -> Option<Due> {
+        let complete = self.timer.due(now_ms);
+        let changes = self.watch.changes();
+        (complete || !changes.is_empty()).then_some(Due {
+            now_ms,
+            complete,
+            changes,
+        })
+    }
+
+    /// The read is over and its result stored. When it failed, or left
+    /// something open that no file will announce, everything is read again
+    /// after `again_ms`, or earlier if a file changes.
+    pub(crate) fn done(&mut self, due: Due, again_ms: Option<i64>, poll_ms: i64) {
+        self.watch.record(due.changes);
+        if due.complete {
+            self.timer.set(due.now_ms, poll_ms.max(RECONCILE_FLOOR_MS));
+        }
+        if let Some(wait_ms) = again_ms {
+            self.retry(due.now_ms, wait_ms);
+        }
+    }
+
+    /// Reads everything again after `wait_ms` at the latest.
+    pub(crate) fn retry(&mut self, now_ms: i64, wait_ms: i64) {
+        self.timer.shorten(now_ms, wait_ms);
+    }
+}
+
+/// The native providers as the monitor's scan loop reads them. Kept in
+/// memory only: a new process, or a changed configuration or database,
+/// starts with a complete read of each.
+pub(crate) struct NativeSources {
     config_path: PathBuf,
-    /// Configuration fingerprint and database the scans below belong to.
-    epoch: Option<(u64, PathBuf)>,
-    scans: HashMap<NativeProvider, LastScan>,
-    /// Providers whose hook missed an event in this process.
-    every_tick: HashSet<NativeProvider>,
+    sources: HashMap<NativeProvider, (Option<PathBuf>, Source)>,
 }
 
-/// The last complete scan of one provider.
-struct LastScan {
-    /// The data root it read.
-    root: PathBuf,
-    at: Instant,
-    errors: bool,
-    needs_followup: bool,
-}
-
-impl ScanSchedule {
+impl NativeSources {
     pub(crate) fn new(config_path: &Path) -> Self {
         Self {
             config_path: config_path.to_path_buf(),
-            epoch: None,
-            scans: HashMap::new(),
-            every_tick: HashSet::new(),
+            sources: HashMap::new(),
         }
     }
 
-    /// Starts over when the configuration or the database changed.
-    fn begin_tick(&mut self, config: &Config, db: &Path) {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        serde_json::to_vec(config)
-            .unwrap_or_default()
-            .hash(&mut hasher);
-        let epoch = (hasher.finish(), db.to_path_buf());
-        if self.epoch.as_ref() != Some(&epoch) {
-            self.scans.clear();
-            self.epoch = Some(epoch);
-        }
-    }
-
-    /// Whether the provider's managed hook reports its turns to this
-    /// instance: the hook runs the same binary, which the monitor itself is,
-    /// with this configuration file.
-    fn hooked(&self, provider: NativeProvider) -> bool {
-        use agenthub_core::claude::hooks::{
-            manage_provider, ClaudeHooksAction, ClaudeHooksRequest, HookProvider,
-        };
-        let Ok(binary) = std::env::current_exe() else {
-            return false;
-        };
-        let hook = |hook| {
-            manage_provider(
-                hook,
-                &binary,
-                &self.config_path,
-                ClaudeHooksRequest {
-                    action: ClaudeHooksAction::Status,
-                    confirmed: false,
-                },
-            )
-            .is_ok_and(|status| status.installed)
-        };
-        match provider {
-            NativeProvider::Claude => hook(HookProvider::Claude),
-            NativeProvider::Grok => hook(HookProvider::Grok),
-            // Every running `pi` process also has to hold a live registration
-            // from an extension that wakes the monitor. Processes start and
-            // stop between scans, so this is checked on every tick, from the
-            // process table and the registration files alone.
-            NativeProvider::Pi => {
-                agenthub_core::pi::PiPaths::default_for_user().is_ok_and(|paths| {
-                    agenthub_core::pi::extension::status(
-                        &paths,
-                        Some(&agenthub_core::pi::extension::Wake {
-                            daemon_binary: binary.clone(),
-                            config_file: self.config_path.clone(),
-                        }),
-                    )
-                    .is_ok_and(|status| status.installed)
-                        && !agenthub_core::pi::notifications::wake_gaps(&paths)
-                })
+    /// Reads and stages what is due, announcing each result to the delivery
+    /// loop. One provider's failure does not hold up the others.
+    pub(crate) async fn scan(
+        &mut self,
+        config: &Config,
+        fresh_config: &ConfigLoader<'_>,
+        db: &PanelDb,
+        now_ms: i64,
+        found: &Notify,
+    ) {
+        for provider in PROVIDERS {
+            if provider.local_only() && !cfg!(target_os = "macos") {
+                continue;
             }
-            _ => false,
-        }
-    }
-
-    /// Whether to scan the provider on the tick that started at `now`.
-    fn due(
-        &self,
-        provider: NativeProvider,
-        hooked: bool,
-        root: Option<&Path>,
-        now: Instant,
-        interval: Duration,
-    ) -> bool {
-        if !hooked || self.every_tick.contains(&provider) {
-            return true;
-        }
-        match self.scans.get(&provider) {
-            Some(last) if Some(last.root.as_path()) == root => {
-                last.errors
-                    || last.needs_followup
-                    || now.saturating_duration_since(last.at) >= interval
+            match self
+                .scan_provider(provider, config, fresh_config, db, now_ms)
+                .await
+            {
+                Ok(true) => found.notify_one(),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    provider = provider.as_str(),
+                    "native provider notification scan failed: {}",
+                    super::safe_probe_monitor_error(&error.to_string())
+                ),
             }
-            _ => true,
         }
     }
 
-    fn record(
+    /// Returns whether anything was read.
+    async fn scan_provider(
         &mut self,
         provider: NativeProvider,
-        root: Option<PathBuf>,
-        now: Instant,
-        scan: &NativeScan,
-    ) {
-        match root {
-            Some(root) => {
-                self.scans.insert(
-                    provider,
-                    LastScan {
-                        root,
-                        at: now,
-                        errors: scan.errors > 0,
-                        needs_followup: scan.needs_followup,
-                    },
-                );
-            }
-            None => {
-                self.scans.remove(&provider);
-            }
+        config: &Config,
+        fresh_config: &ConfigLoader<'_>,
+        db: &PanelDb,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let poll_ms = poll_ms(config);
+        let root = provider_root(provider);
+        let (known_root, source) = self.sources.entry(provider).or_default();
+        if *known_root != root {
+            (*known_root, *source) = (root, Source::default());
         }
-    }
-
-    /// A scan of a hooked provider queued an event its hook should have
-    /// reported: the provider is scanned on every tick from now on.
-    fn missed(&mut self, provider: NativeProvider) {
-        if self.every_tick.insert(provider) {
-            tracing::warn!(
-                provider = provider.as_str(),
-                "native provider hook missed an event; scanning it on every tick"
+        if !provider.enabled(config) {
+            // Nothing is watched, so this runs for a new configuration and
+            // at each reconciliation.
+            let Some(due) = source.due(now_ms) else {
+                return Ok(false);
+            };
+            let stored = db.stage_native_notifications_with_precheck(
+                provider,
+                &NativeScan::default(),
+                Some(config),
+                fresh_config,
+                false,
+                false,
             );
+            source.done(due, stored.is_err().then_some(poll_ms), poll_ms);
+            return stored.map(|_| false);
         }
+        if source.needs_list(now_ms) {
+            // Without a list the timer alone decides; the scan it starts
+            // meets and counts the same failure.
+            let list = agenthub_core::read_tasks::spawn_blocking(move || {
+                native_probe::watch_list(provider)
+            });
+            source.list(list.await.ok().and_then(Result::ok).unwrap_or_default());
+        }
+        let Some(due) = source.due(now_ms) else {
+            return Ok(false);
+        };
+        let (scan, complete) = if due.complete {
+            (scan(provider).await, true)
+        } else {
+            scan_changes(provider, due.paths()).await
+        };
+        let scan = scan.unwrap_or(NativeScan {
+            errors: 1,
+            ..NativeScan::default()
+        });
+        // A partial scan leaves the provider's scan statistics alone: they
+        // keep describing its last complete one.
+        let news = if complete {
+            Ok(true)
+        } else {
+            db.native_scan_has_news(provider, &scan)
+        };
+        let stored = news.and_then(|news| {
+            if !news {
+                return Ok(0);
+            }
+            db.stage_native_notifications_with_precheck(
+                provider,
+                &scan,
+                Some(config),
+                fresh_config,
+                provider == NativeProvider::Claude && claude_hooked(&self.config_path),
+                complete,
+            )
+        });
+        // The Antigravity app tells nothing through files.
+        let again = stored.is_err()
+            || scan.errors > 0
+            || scan.needs_followup
+            || (due.complete && provider == NativeProvider::Antigravity);
+        source.done(due, again.then_some(poll_ms), poll_ms);
+        stored.map(|_| true)
     }
 }
 
-/// The data root a provider's scan reads, for providers that have hooks.
+/// The data root a provider's scan reads.
 fn provider_root(provider: NativeProvider) -> Option<PathBuf> {
     match provider {
         NativeProvider::Claude => agenthub_core::claude::ClaudePaths::default_for_user()
@@ -198,77 +275,42 @@ fn provider_root(provider: NativeProvider) -> Option<PathBuf> {
         NativeProvider::Grok => agenthub_core::grok::GrokPaths::default_for_user()
             .ok()
             .map(|paths| paths.home),
+        NativeProvider::GrokBot => agenthub_core::grokbot::GrokBotPaths::default_for_user()
+            .ok()
+            .map(|paths| paths.persistence),
+        NativeProvider::Antigravity => {
+            agenthub_core::antigravity::sessions::AntigravityPaths::default_for_user()
+                .ok()
+                .and_then(|paths| paths.cli_home)
+        }
+        NativeProvider::Dsh => agenthub_core::dsh::DshPaths::default_for_user()
+            .ok()
+            .map(|paths| paths.home),
         NativeProvider::Pi => agenthub_core::pi::PiPaths::default_for_user()
             .ok()
             .map(|paths| paths.sessions),
-        _ => None,
     }
 }
 
-pub(crate) async fn run_with_fresh_loader(
-    tick_config: &ConfigLoader<'_>,
-    fresh_config: &ConfigLoader<'_>,
-    db: &PanelDb,
-    schedule: &mut ScanSchedule,
-) -> Result<()> {
-    let config = &tick_config()?;
-    let retired = db.recover_interrupted_native_deliveries(None)?;
-    if retired > 0 {
-        tracing::warn!(retired, "retired unreadable interrupted native deliveries");
-    }
-
-    let now = Instant::now();
-    schedule.begin_tick(config, db.path());
-    let interval =
-        Duration::from_secs(config.probe.poll_seconds.clamp(5, 3_600)).max(RECONCILE_FLOOR);
-    for provider in PROVIDERS {
-        if provider.local_only() && !cfg!(target_os = "macos") {
-            continue;
-        }
-        if !provider.enabled(config) {
-            // Re-enabling starts with a complete scan.
-            schedule.scans.remove(&provider);
-            db.stage_native_notifications_with_precheck(
-                provider,
-                &NativeScan::default(),
-                Some(config),
-                fresh_config,
-                false,
-                false,
-            )?;
-            continue;
-        }
-        let hooked = schedule.hooked(provider);
-        let root = provider_root(provider);
-        // A skipped tick stages nothing, so the provider's scan statistics
-        // keep describing its last complete scan.
-        if !schedule.due(provider, hooked, root.as_deref(), now, interval) {
-            continue;
-        }
-        let scan = scan(provider).await.unwrap_or(NativeScan {
-            errors: 1,
-            ..NativeScan::default()
-        });
-        let staged = db.stage_native_notifications_with_precheck(
-            provider,
-            &scan,
-            Some(config),
-            fresh_config,
-            provider == NativeProvider::Claude && hooked,
-            true,
-        )?;
-        let miss_before = jiff::Timestamp::now().as_millisecond() - HOOK_MISS_AGE_MS;
-        if hooked
-            && staged
-                .oldest_unhooked_ms
-                .is_some_and(|event_ms| event_ms <= miss_before)
-        {
-            schedule.missed(provider);
-        }
-        schedule.record(provider, root, now, &scan);
-    }
-    db.maintain_notification_history_if_due(config.probe.observability.event_retention_days)?;
-    deliver_pending(fresh_config, db, None, None).await
+/// Whether the managed Claude hook reports to this instance: it runs the
+/// same binary, which the monitor itself is, with this configuration file.
+/// A scan then stages its events under the keys the hook claims.
+fn claude_hooked(config_path: &Path) -> bool {
+    use agenthub_core::claude::hooks::{
+        manage_provider, ClaudeHooksAction, ClaudeHooksRequest, HookProvider,
+    };
+    std::env::current_exe().is_ok_and(|binary| {
+        manage_provider(
+            HookProvider::Claude,
+            &binary,
+            config_path,
+            ClaudeHooksRequest {
+                action: ClaudeHooksAction::Status,
+                confirmed: false,
+            },
+        )
+        .is_ok_and(|status| status.installed)
+    })
 }
 
 /// Runs a Grok, Pi, or Antigravity hook. A hook that names its session reads
@@ -309,7 +351,8 @@ pub(crate) async fn run_provider_hook(
         false,
         selected.is_none(),
     )?;
-    deliver_pending(&load_config, &db, Some(provider), selected).await
+    deliver_pending(&load_config, &db, Some(provider), selected).await?;
+    Ok(())
 }
 
 /// Reads the session a hook names. Grok and Pi read it again while its
@@ -334,25 +377,30 @@ async fn scan_session(provider: NativeProvider, id: &str) -> Result<NativeScan> 
     }
 }
 
+/// Returns whether an event was left whose session only needs a moment more.
 pub(crate) async fn deliver_pending(
     load_config: &ConfigLoader<'_>,
     db: &PanelDb,
     provider: Option<NativeProvider>,
     thread_id: Option<&str>,
-) -> Result<()> {
+) -> Result<bool> {
     let (deliveries, retired) =
         db.pending_native_thread_deliveries_with_retired(100, provider, thread_id)?;
     if retired > 0 {
         tracing::warn!(retired, "retired unreadable pending native deliveries");
     }
+    let mut settling = false;
     for delivery in deliveries {
         let config = &load_config()?;
         // One unreadable source must not hold back the other notifications.
         let provider = delivery.provider.as_str();
         let (key, event_ms) = (delivery.event_key.clone(), delivery.event.timestamp_ms);
         match deliver_one(load_config, config, db, delivery).await {
-            Ok(true) => break,
-            Ok(false) => {}
+            Ok(Delivered::Done) => {}
+            Ok(Delivered::Waiting) => {
+                settling |= jiff::Timestamp::now().as_millisecond() - event_ms < SETTLING_MS;
+            }
+            Ok(Delivered::Unreachable) => break,
             Err(error) => {
                 tracing::warn!(
                     provider,
@@ -365,19 +413,28 @@ pub(crate) async fn deliver_pending(
             }
         }
     }
-    Ok(())
+    Ok(settling)
+}
+
+enum Delivered {
+    /// Handed to the delivery queue, or no longer wanted.
+    Done,
+    /// The session may still be ending the turn; the event stays pending.
+    Waiting,
+    /// The push server was unreachable, so the remaining events stay pending
+    /// as well.
+    Unreachable,
 }
 
 /// Everything that reads the source comes before the claim: until then an
-/// error leaves the event pending for the next tick. After it the delivery
-/// queue owns the retries. Returns whether the push server was unreachable,
-/// which leaves the remaining events pending as well.
+/// error leaves the event pending. After it the delivery queue owns the
+/// retries.
 async fn deliver_one(
     load_config: &ConfigLoader<'_>,
     config: &Config,
     db: &PanelDb,
     mut delivery: agenthub_core::db::NativeDelivery,
-) -> Result<bool> {
+) -> Result<Delivered> {
     let enabled = delivery.provider.enabled(config)
         && delivery
             .provider
@@ -386,10 +443,10 @@ async fn deliver_one(
     {
         use agenthub_core::claude::ClaudeHandover;
         match notification_delivery::claude_handover(db, &delivery).await {
-            Ok(ClaudeHandover::Wait) => return Ok(false),
+            Ok(ClaudeHandover::Wait) => return Ok(Delivered::Waiting),
             Ok(ClaudeHandover::Superseded) => {
                 if db.skip_unclaimed_native_delivery(&delivery.event_key)? {
-                    return Ok(false);
+                    return Ok(Delivered::Done);
                 }
             }
             Ok(state) => delivery.event.background = state == ClaudeHandover::Hold,
@@ -399,13 +456,17 @@ async fn deliver_one(
     }
     let prepared = notification_delivery::prepare_native(load_config, db, &delivery).await?;
     if !db.claim_native_delivery(&delivery.event_key)? {
-        return Ok(false);
+        return Ok(Delivered::Done);
     }
     let outcome =
         notification_delivery::native(load_config, db, &prepared, Duration::from_secs(8)).await?;
-    let unreachable = outcome.unreachable();
+    let delivered = if outcome.unreachable() {
+        Delivered::Unreachable
+    } else {
+        Delivered::Done
+    };
     db.finish_native_delivery(&delivery, serde_json::to_value(outcome)?)?;
-    Ok(unreachable)
+    Ok(delivered)
 }
 
 pub(super) async fn scan(provider: NativeProvider) -> Result<NativeScan> {
@@ -413,6 +474,37 @@ pub(super) async fn scan(provider: NativeProvider) -> Result<NativeScan> {
         super::antigravity::scan().await
     } else {
         agenthub_core::read_tasks::spawn_blocking(move || native_probe::scan(provider)).await?
+    }
+}
+
+/// The sessions behind changed files, and whether that was a complete scan:
+/// some providers can only be read as a whole.
+async fn scan_changes(
+    provider: NativeProvider,
+    changed: Vec<PathBuf>,
+) -> (Result<NativeScan>, bool) {
+    if provider == NativeProvider::Antigravity {
+        // The changed files belong to the command line; the app is asked on
+        // the timer alone.
+        return (super::antigravity::scan_cli().await, false);
+    }
+    if provider == NativeProvider::Claude
+        && changed
+            .iter()
+            .any(|path| path.extension().is_some_and(|x| x == "json"))
+    {
+        // An event may wait for just this state of its session's process.
+        agenthub_core::claude::refresh_notification_owner();
+    }
+    let changes = agenthub_core::read_tasks::spawn_blocking(move || {
+        native_probe::scan_changes(provider, &changed)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .flatten();
+    match changes.transpose() {
+        Some(scan) => (scan, false),
+        None => (scan(provider).await, true),
     }
 }
 
@@ -923,6 +1015,47 @@ mod tests {
             assert_eq!(claude.claims(), [(expected.0.into(), expected.1)], "{case}");
             assert_eq!(claude.pending(), 0, "{case}");
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_waiting_claude_completion_goes_out_once_its_session_reports_idle() {
+        let mut claude = LiveClaude::start().await;
+        claude.report("busy", None);
+        claude.finish_turn(
+            jiff::Timestamp::now().as_millisecond() + 1000,
+            "prompt-fixture",
+        );
+        let load = claude.load();
+        let mut sources = NativeSources::new(&claude.root.join("config.toml"));
+        let mut now_ms = jiff::Timestamp::now().as_millisecond();
+        for (status, read, sent) in [
+            ("busy", true, false),
+            ("busy", false, false),
+            ("idle", true, true),
+        ] {
+            // The transcript stays as it is, and only the scan may drop the
+            // cached registration.
+            if claude.registered["status"] != status {
+                claude.registered["status"] = status.into();
+                std::fs::write(&claude.registration, claude.registered.to_string()).unwrap();
+            }
+            let scanned = sources
+                .scan_provider(
+                    NativeProvider::Claude,
+                    &claude.config,
+                    &load,
+                    &claude.db,
+                    now_ms,
+                )
+                .await
+                .unwrap();
+            assert_eq!(scanned, read, "{status}");
+            claude.deliver().await;
+            assert_eq!(claude.pending(), usize::from(!sent), "{status}");
+            now_ms += 2_000;
+        }
+        assert_eq!(claude.claims(), [("sent".into(), 1)]);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1926,6 +2059,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(sandbox_root);
     }
 
+    use crate::api::test_support::{grok_id, grok_turn};
+
     fn only_grok(config: &mut Config, root: &Path) {
         config.probe.enabled = true;
         let n = &mut config.probe.notifications;
@@ -1940,36 +2075,6 @@ mod tests {
         config.security.secret_key = "11".repeat(32);
         std::fs::create_dir_all(root.join("grok/sessions")).unwrap();
         std::fs::create_dir_all(config.paths.db_path.parent().unwrap()).unwrap();
-    }
-
-    fn grok_id(n: u64) -> String {
-        format!("00000000-0000-4000-8000-{n:012x}")
-    }
-
-    /// One Grok turn that ended at `timestamp_ms`, with or without the
-    /// update that completes it.
-    fn grok_turn(root: &Path, id: &str, timestamp_ms: i64, completed: bool) {
-        use serde_json::json;
-        let dir = root.join("sessions/workspace").join(id);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("summary.json"), json!({"info":{"id":id,"cwd":"/workspace/fixture"},"generated_title":"Fixture","num_messages":2}).to_string()).unwrap();
-        let events = [
-            json!({"type":"turn_started","session_id":id,"session_relationship":"primary","ts":timestamp_ms-500}),
-            json!({"type":"turn_ended","outcome":"completed","ts":timestamp_ms}),
-        ];
-        let mut updates = vec![
-            json!({"timestamp":timestamp_ms-250,"params":{"sessionId":id,"_meta":{"promptId":"fixture-prompt"},"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fixture reply"}}}}),
-        ];
-        if completed {
-            updates.push(json!({"timestamp":timestamp_ms,"params":{"sessionId":id,"update":{"sessionUpdate":"turn_completed","prompt_id":"fixture-prompt","stop_reason":"end_turn"}}}));
-        }
-        let lines = |rows: &[Value]| {
-            rows.iter()
-                .map(|row| format!("{row}\n"))
-                .collect::<String>()
-        };
-        std::fs::write(dir.join("events.jsonl"), lines(&events)).unwrap();
-        std::fs::write(dir.join("updates.jsonl"), lines(&updates)).unwrap();
     }
 
     /// The thread and status of every Grok event a hook or scan queued.
@@ -2205,248 +2310,273 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    async fn tick(config: &Config, db: &PanelDb, schedule: &mut ScanSchedule) {
-        let load = || Ok(config.clone());
-        run_with_fresh_loader(&load, &load, db, schedule)
-            .await
-            .unwrap();
+    /// The scan loop's view of a sandbox where only `config`'s providers are
+    /// on, with a clock of its own.
+    struct Watched {
+        config: Config,
+        root: PathBuf,
+        grok: PathBuf,
+        db: PanelDb,
+        sources: NativeSources,
+        now_ms: i64,
+        /// Later than every baseline of the test.
+        ended_ms: i64,
+        _env: crate::api::test_support::AsyncEnvGuard,
     }
 
-    fn grok_hook(
-        binary: &Path,
-        config_path: &Path,
-        action: agenthub_core::claude::hooks::ClaudeHooksAction,
-    ) {
-        use agenthub_core::claude::hooks::{manage_provider, ClaudeHooksRequest, HookProvider};
-        manage_provider(
-            HookProvider::Grok,
-            binary,
-            config_path,
-            ClaudeHooksRequest {
-                action,
-                confirmed: true,
-            },
-        )
-        .unwrap();
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
     }
 
-    /// Moves the provider's last scan back past the reconciliation interval.
-    fn age(schedule: &mut ScanSchedule) {
-        let last = schedule.scans.get_mut(&NativeProvider::Grok).unwrap();
-        last.at = last.at.checked_sub(Duration::from_secs(3_600)).unwrap();
-    }
-
-    #[tokio::test]
-    async fn hooked_provider_is_scanned_only_to_reconcile() {
-        use agenthub_core::claude::hooks::ClaudeHooksAction;
-        let (mut config, root) = sandboxed_test_config();
-        only_grok(&mut config, &root);
-        let grok_root = root.join("grok");
-        let _env =
-            crate::api::test_support::AsyncEnvGuard::set_many(&[("GROK_HOME", &grok_root)]).await;
-        let config_path = root.join("config.toml");
-        let db = crate::open_panel_db(&config).unwrap();
-        grok_hook(
-            &std::env::current_exe().unwrap(),
-            &config_path,
-            ClaudeHooksAction::Install,
-        );
-        let mut schedule = ScanSchedule::new(&config_path);
-        assert!(schedule.hooked(NativeProvider::Grok));
-        db.stage_native_notifications_from_config(
-            NativeProvider::Grok,
-            &NativeScan::default(),
-            &|| Ok(config.clone()),
-            false,
-            true,
-        )
-        .unwrap();
-        let now = jiff::Timestamp::now().as_millisecond() + 1000;
-        let staged = |db: &PanelDb| grok_rows(db).len();
-
-        // The first tick of the process scans.
-        grok_turn(&grok_root, &grok_id(1), now, true);
-        tick(&config, &db, &mut schedule).await;
-        assert_eq!(staged(&db), 1);
-        assert_eq!(grok_stream_count(&db), 1);
-        // Later ticks leave the hooked provider and its statistics alone.
-        grok_turn(&grok_root, &grok_id(2), now, true);
-        tick(&config, &db, &mut schedule).await;
-        assert_eq!(staged(&db), 1);
-        assert_eq!(grok_stream_count(&db), 1);
-
-        // A changed configuration starts over.
-        config.probe.poll_seconds += 1;
-        tick(&config, &db, &mut schedule).await;
-        assert_eq!(staged(&db), 2);
-        assert_eq!(grok_stream_count(&db), 2);
-        grok_turn(&grok_root, &grok_id(3), now, true);
-        tick(&config, &db, &mut schedule).await;
-        assert_eq!(staged(&db), 2);
-
-        // The reconciliation interval passed.
-        age(&mut schedule);
-        tick(&config, &db, &mut schedule).await;
-        assert_eq!(staged(&db), 3);
-
-        // The last scan could not read everything.
-        grok_turn(&grok_root, &grok_id(4), now, true);
-        schedule
-            .scans
-            .get_mut(&NativeProvider::Grok)
-            .unwrap()
-            .errors = true;
-        tick(&config, &db, &mut schedule).await;
-        assert_eq!(staged(&db), 4);
-        assert!(!schedule.scans[&NativeProvider::Grok].errors);
-
-        // The last scan saw a turn end whose records were still being written.
-        grok_turn(&grok_root, &grok_id(5), now, false);
-        age(&mut schedule);
-        tick(&config, &db, &mut schedule).await;
-        assert_eq!(staged(&db), 4);
-        assert!(schedule.scans[&NativeProvider::Grok].needs_followup);
-        grok_turn(&grok_root, &grok_id(5), now, true);
-        tick(&config, &db, &mut schedule).await;
-        assert_eq!(staged(&db), 5);
-        assert!(!schedule.scans[&NativeProvider::Grok].needs_followup);
-        grok_turn(&grok_root, &grok_id(6), now, true);
-        tick(&config, &db, &mut schedule).await;
-        assert_eq!(staged(&db), 5);
-        assert!(schedule.every_tick.is_empty());
-
-        // A reconciliation that finds an event the hook missed scans the
-        // provider on every tick from then on.
-        rusqlite::Connection::open(db.path())
-            .unwrap()
-            .execute("UPDATE native_probe_providers SET activated_ms=1", [])
-            .unwrap();
-        grok_turn(
-            &grok_root,
-            &grok_id(7),
-            now - 1000 - HOOK_MISS_AGE_MS * 2,
-            true,
-        );
-        age(&mut schedule);
-        tick(&config, &db, &mut schedule).await;
-        assert_eq!(staged(&db), 7);
-        assert!(schedule.every_tick.contains(&NativeProvider::Grok));
-        grok_turn(&grok_root, &grok_id(8), now, true);
-        tick(&config, &db, &mut schedule).await;
-        assert_eq!(staged(&db), 8);
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn provider_without_an_effective_hook_is_scanned_on_every_tick() {
-        use agenthub_core::claude::hooks::ClaudeHooksAction;
-        let (mut config, root) = sandboxed_test_config();
-        only_grok(&mut config, &root);
-        let grok_root = root.join("grok");
-        let _env =
-            crate::api::test_support::AsyncEnvGuard::set_many(&[("GROK_HOME", &grok_root)]).await;
-        let config_path = root.join("config.toml");
-        let db = crate::open_panel_db(&config).unwrap();
-        let mut schedule = ScanSchedule::new(&config_path);
-        let binary = std::env::current_exe().unwrap();
-        let now = jiff::Timestamp::now().as_millisecond() + 1000;
-        tick(&config, &db, &mut schedule).await;
-        // Not installed, then installed for another instance's configuration.
-        for (n, hook_config) in [(1, None), (2, Some(root.join("other.toml")))] {
-            if let Some(hook_config) = &hook_config {
-                grok_hook(&binary, hook_config, ClaudeHooksAction::Install);
+    impl Watched {
+        async fn grok() -> Self {
+            let (mut config, root) = sandboxed_test_config();
+            only_grok(&mut config, &root);
+            config.probe.poll_seconds = 15;
+            // macOS hands out its temporary directory through a link.
+            let root = root.canonicalize().unwrap();
+            let (grok, claude) = (root.join("grok"), root.join("claude"));
+            std::fs::create_dir_all(claude.join("projects/fixture")).unwrap();
+            let env = crate::api::test_support::AsyncEnvGuard::set_many(&[
+                ("GROK_HOME", &grok),
+                ("CLAUDE_CONFIG_DIR", &claude),
+                ("ANTIGRAVITY_HOME", &root.join("agy")),
+                ("ANTIGRAVITY_CLI_HOME", &root.join("agycli")),
+            ])
+            .await;
+            let now_ms = jiff::Timestamp::now().as_millisecond();
+            Self {
+                db: crate::open_panel_db(&config).unwrap(),
+                sources: NativeSources::new(&root.join("config.toml")),
+                config,
+                root,
+                grok,
+                now_ms,
+                ended_ms: now_ms + 60_000,
+                _env: env,
             }
-            assert!(!schedule.hooked(NativeProvider::Grok));
-            grok_turn(&grok_root, &grok_id(n), now, true);
-            tick(&config, &db, &mut schedule).await;
-            assert_eq!(grok_rows(&db).len(), n as usize);
         }
-        // Providers without a managed hook are never treated as hooked.
-        for provider in [
-            NativeProvider::GrokBot,
-            NativeProvider::Antigravity,
-            NativeProvider::Dsh,
-        ] {
-            assert!(!schedule.hooked(provider));
-            assert!(schedule.due(provider, false, None, Instant::now(), RECONCILE_FLOOR));
+
+        /// What saving the configuration does: every source starts over.
+        fn reconfigure(&mut self, change: impl FnOnce(&mut Config)) {
+            change(&mut self.config);
+            self.sources = NativeSources::new(&self.root.join("config.toml"));
         }
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
+
+        fn turn(&self, n: u64, completed: bool) {
+            grok_turn(&self.grok, &grok_id(n), self.ended_ms, completed);
+        }
+
+        /// Whether `provider` was read by a wake-up `later_ms` after the last.
+        async fn wake(&mut self, provider: NativeProvider, later_ms: i64) -> bool {
+            let config = self.config.clone();
+            self.wake_with(provider, later_ms, &|| Ok(config.clone()))
+                .await
+                .unwrap()
+        }
+
+        /// `fresh_config` is what the store asks for once the files are read.
+        async fn wake_with(
+            &mut self,
+            provider: NativeProvider,
+            later_ms: i64,
+            fresh_config: &ConfigLoader<'_>,
+        ) -> Result<bool> {
+            self.now_ms += later_ms;
+            self.sources
+                .scan_provider(provider, &self.config, fresh_config, &self.db, self.now_ms)
+                .await
+        }
+
+        fn pending(&self) -> Vec<String> {
+            grok_rows(&self.db)
+                .into_iter()
+                .filter_map(|(thread, status)| (status == "pending").then_some(thread))
+                .collect()
+        }
     }
 
-    /// The process table is the host's here, so only a gap this test creates
-    /// is certain: a live process whose registration does not wake the
-    /// monitor.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn pi_with_a_run_that_cannot_wake_the_monitor_is_scanned_on_every_tick() {
-        use agenthub_core::{
-            claude::hooks::{ClaudeHooksAction, ClaudeHooksRequest},
-            pi::{extension, PiPaths},
-        };
-        let (_config, root) = sandboxed_test_config();
-        let agent = root.join("pi-agent");
-        let sessions = agent.join("sessions");
-        std::fs::create_dir_all(&sessions).unwrap();
-        let _env = crate::api::test_support::AsyncEnvGuard::set_many(&[
-            ("PI_CODING_AGENT_DIR", &agent),
-            ("PI_CODING_AGENT_SESSION_DIR", &sessions),
-        ])
-        .await;
-        let config_path = root.join("config.toml");
-        let paths = PiPaths::default_for_user().unwrap();
-        let wake = extension::Wake {
-            daemon_binary: std::env::current_exe().unwrap(),
-            config_file: config_path.clone(),
-        };
-        extension::manage(
-            &paths,
-            Some(&wake),
-            ClaudeHooksRequest {
-                action: ClaudeHooksAction::Install,
-                confirmed: true,
-            },
-        )
-        .unwrap();
-        assert!(extension::status(&paths, Some(&wake)).unwrap().installed);
+    const GROK: NativeProvider = NativeProvider::Grok;
 
-        std::fs::write(
-            sessions.join("fixture.jsonl"),
-            format!(
-                "{}\n",
-                serde_json::json!({"type": "session", "version": 3, "id": "fixture",
-                    "timestamp": "2026-01-01T00:00:00Z", "cwd": "/Users/example/project"})
-            ),
-        )
-        .unwrap();
-        let started_ms = jiff::Timestamp::now().as_millisecond();
-        let mut process = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        std::fs::create_dir_all(&paths.status_dir).unwrap();
-        std::fs::write(
-            paths.status_dir.join(format!("{}.json", process.id())),
-            serde_json::json!({
-                "v": 1, "pid": process.id(), "startedAtMs": started_ms,
-                "sessionId": "fixture", "sessionFile": sessions.join("fixture.jsonl"),
-                "state": "idle", "wake": false,
-            })
-            .to_string(),
-        )
-        .unwrap();
-        // The registration is live: it holds its session.
-        let held = agenthub_core::pi::sessions::session_summary(&paths, "fixture.jsonl")
-            .map(|summary| summary.delete_block_reason);
-        let hooked = ScanSchedule::new(&config_path).hooked(NativeProvider::Pi);
-        let _ = process.kill();
-        let _ = process.wait();
-        assert_eq!(
-            held.unwrap().as_deref(),
-            Some("该会话正在 Pi 中打开，请先退出对应的 Pi 进程后再删除")
+    #[tokio::test]
+    async fn a_provider_is_read_when_its_files_change_and_completely_every_five_minutes() {
+        let mut watched = Watched::grok().await;
+        // The first wake-up reads everything.
+        watched.turn(1, true);
+        assert!(watched.wake(GROK, 0).await);
+        assert_eq!(grok_stream_count(&watched.db), 1);
+        watched.turn(2, true);
+        assert!(watched.wake(GROK, 2_000).await);
+        // The statistics keep describing the last complete read.
+        assert_eq!(watched.pending(), [grok_id(2)]);
+        assert_eq!(grok_stream_count(&watched.db), 1);
+        assert!(!watched.wake(GROK, 2_000).await);
+
+        // Nothing else changes for the rest of the five minutes.
+        assert!(!watched.wake(GROK, 295_999).await);
+        assert!(watched.wake(GROK, 1).await);
+        assert_eq!(grok_stream_count(&watched.db), 2);
+
+        // The machine slept, then its clock was set back.
+        assert!(watched.wake(GROK, 8 * 3_600_000).await);
+        assert!(!watched.wake(GROK, 2_000).await);
+        assert!(watched.wake(GROK, -3_600_000).await);
+        assert!(!watched.wake(GROK, 2_000).await);
+
+        // Another database or data root starts over as well.
+        watched.reconfigure(|config| config.probe.poll_seconds += 1);
+        assert!(watched.wake(GROK, 2_000).await);
+        let moved = watched.root.join("moved");
+        std::fs::rename(&watched.grok, &moved).unwrap();
+        std::env::set_var("GROK_HOME", &moved);
+        assert!(watched.wake(GROK, 2_000).await);
+        assert!(!watched.wake(GROK, 2_000).await);
+    }
+
+    #[tokio::test]
+    async fn only_the_provider_whose_files_changed_is_read() {
+        let mut watched = Watched::grok().await;
+        watched.reconfigure(|config| {
+            config.probe.notifications.notify_claude = true;
+            config.probe.notifications.notify_claude_completion = true;
+        });
+        for provider in [GROK, NativeProvider::Claude] {
+            assert!(watched.wake(provider, 0).await);
+        }
+        watched.turn(1, true);
+        assert!(!watched.wake(NativeProvider::Claude, 2_000).await);
+        assert!(watched.wake(GROK, 0).await);
+        assert_eq!(watched.pending(), [grok_id(1)]);
+
+        let transcript = watched.root.join("claude/projects/fixture/fixture.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+        assert!(!watched.wake(GROK, 2_000).await);
+        assert!(watched.wake(NativeProvider::Claude, 0).await);
+        // So does the registration of a process, down to its removal.
+        let registration = watched.root.join("claude/sessions/1.json");
+        std::fs::create_dir_all(registration.parent().unwrap()).unwrap();
+        for text in ["{\"status\":\"busy\"}", "{\"status\":\"idle\"}"] {
+            std::fs::write(&registration, text).unwrap();
+            assert!(watched.wake(NativeProvider::Claude, 2_000).await);
+        }
+        std::fs::remove_file(&registration).unwrap();
+        assert!(watched.wake(NativeProvider::Claude, 2_000).await);
+        assert!(!watched.wake(NativeProvider::Claude, 2_000).await);
+    }
+
+    #[tokio::test]
+    async fn what_is_written_during_a_read_is_read_next_time() {
+        let mut watched = Watched::grok().await;
+        assert!(watched.wake(GROK, 0).await);
+        watched.turn(1, false);
+        let (config, grok, ended_ms) = (
+            watched.config.clone(),
+            watched.grok.clone(),
+            watched.ended_ms,
         );
-        assert!(!hooked);
-        std::fs::remove_dir_all(root).unwrap();
+        // The configuration is read again after the files were.
+        let write_then_load = || {
+            grok_turn(&grok, &grok_id(1), ended_ms, true);
+            grok_turn(&grok, &grok_id(2), ended_ms, true);
+            Ok(config.clone())
+        };
+        assert!(watched
+            .wake_with(GROK, 2_000, &write_then_load)
+            .await
+            .unwrap());
+        assert!(watched.pending().is_empty());
+        assert!(watched.wake(GROK, 2_000).await);
+        assert_eq!(watched.pending(), [grok_id(1), grok_id(2)]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_store_is_repeated_after_the_poll_interval_or_with_the_next_change() {
+        for changed in [false, true] {
+            let mut watched = Watched::grok().await;
+            assert!(watched.wake(GROK, 0).await);
+            watched.turn(1, true);
+            let failing = || Err(anyhow::anyhow!("fixture"));
+            assert!(watched.wake_with(GROK, 2_000, &failing).await.is_err());
+            assert!(watched.pending().is_empty());
+            // Not on every wake-up.
+            assert!(!watched.wake(GROK, 2_000).await);
+            if changed {
+                watched.turn(1, true);
+                assert!(watched.wake(GROK, 2_000).await);
+            } else {
+                assert!(!watched.wake(GROK, 12_999).await);
+                assert!(watched.wake(GROK, 1).await);
+            }
+            assert_eq!(watched.pending(), [grok_id(1)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_ending_is_read_again_although_no_file_changes() {
+        let mut watched = Watched::grok().await;
+        assert!(watched.wake(GROK, 0).await);
+        watched.turn(1, false);
+        assert!(watched.wake(GROK, 2_000).await);
+        for _ in 0..2 {
+            assert!(!watched.wake(GROK, 14_999).await);
+            assert!(watched.wake(GROK, 1).await);
+            assert!(watched.pending().is_empty());
+        }
+        watched.turn(1, true);
+        assert!(watched.wake(GROK, 2_000).await);
+        assert_eq!(watched.pending(), [grok_id(1)]);
+    }
+
+    /// The desktop app announces nothing through files.
+    #[tokio::test]
+    async fn antigravity_is_asked_on_every_poll_interval() {
+        const ANTIGRAVITY: NativeProvider = NativeProvider::Antigravity;
+        let mut watched = Watched::grok().await;
+        watched.reconfigure(|config| {
+            config.probe.notifications.notify_grok = false;
+            config.probe.notifications.notify_antigravity = true;
+        });
+        for later_ms in [0, 1, 1] {
+            // Keeps the test away from an app that runs on this machine.
+            agenthub_core::antigravity::sessions::record_endpoint_failure(false);
+            assert!(watched.wake(ANTIGRAVITY, later_ms).await);
+            assert!(!watched.wake(ANTIGRAVITY, 2_000).await);
+            assert!(!watched.wake(ANTIGRAVITY, 12_999).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_turned_on_again_does_not_replay_what_it_missed() {
+        let mut watched = Watched::grok().await;
+        watched.turn(1, true);
+        assert!(watched.wake(GROK, 0).await);
+        watched.reconfigure(|config| config.probe.notifications.notify_grok = false);
+        assert!(!watched.wake(GROK, 2_000).await);
+        assert!(watched.pending().is_empty());
+        // Turning it off is stored once, not on every wake-up.
+        let untouched = || Err(anyhow::anyhow!("fixture"));
+        assert!(!watched.wake_with(GROK, 2_000, &untouched).await.unwrap());
+        watched.turn(2, true);
+        assert!(!watched.wake(GROK, 2_000).await);
+
+        watched.reconfigure(|config| config.probe.notifications.notify_grok = true);
+        assert!(watched.wake(GROK, 2_000).await);
+        assert!(watched.pending().is_empty());
+        watched.turn(3, true);
+        assert!(watched.wake(GROK, 2_000).await);
+        assert_eq!(watched.pending(), [grok_id(3)]);
+    }
+
+    #[test]
+    fn a_timer_repeats_whatever_the_steps_between_two_looks() {
+        for step_ms in [2_000, 7_000] {
+            let mut timer = Timer::default();
+            let lapsed = (0..3_600_000 / step_ms)
+                .filter(|n| timer.lapsed(1_000_000 + n * step_ms, 60_000))
+                .count();
+            assert!((55..=60).contains(&lapsed), "{lapsed}");
+        }
     }
 }

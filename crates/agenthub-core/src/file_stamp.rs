@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileStamp {
     pub len: u64,
     pub modified: Option<SystemTime>,
@@ -101,12 +101,6 @@ impl FileStamp {
         let wal = WalReadStamp::of_nofollow(&wal_sidecar_path(db_path));
         Some((main, wal))
     }
-
-    pub fn sqlite_read_pair_followed(db_path: &Path) -> Option<SqliteReadStampPair> {
-        let main = Self::of_followed(db_path)?;
-        let wal = WalReadStamp::of_followed(&wal_sidecar_path(db_path));
-        Some((main, wal))
-    }
 }
 
 /// Read-cache WAL stamp omitting `ctime` so root read-only SQLite opens (`fchown` on `-wal`)
@@ -139,14 +133,6 @@ impl WalReadStamp {
     pub fn of_nofollow(path: &Path) -> Option<Self> {
         let meta = fs::symlink_metadata(path).ok()?;
         if !meta.is_file() || meta.file_type().is_symlink() {
-            return None;
-        }
-        Some(Self::from_metadata(&meta))
-    }
-
-    pub fn of_followed(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
-        if !meta.is_file() {
             return None;
         }
         Some(Self::from_metadata(&meta))
@@ -312,17 +298,14 @@ mod tests {
 
         let full_initial = FileStamp::sqlite_pair(&db).unwrap();
         let read_initial = FileStamp::sqlite_read_pair(&db).unwrap();
-        let read_followed_initial = FileStamp::sqlite_read_pair_followed(&db).unwrap();
 
         // Metadata-only touch on `-wal` advances `ctime` without changing `len` or `mtime`.
         std::thread::sleep(Duration::from_millis(5));
         fs::set_permissions(&wal, fs::Permissions::from_mode(0o600)).unwrap();
         let full_after_chmod = FileStamp::sqlite_pair(&db).unwrap();
         let read_after_chmod = FileStamp::sqlite_read_pair(&db).unwrap();
-        let read_followed_after_chmod = FileStamp::sqlite_read_pair_followed(&db).unwrap();
         assert_ne!(full_initial, full_after_chmod);
         assert_eq!(read_initial, read_after_chmod);
-        assert_eq!(read_followed_initial, read_followed_after_chmod);
 
         // Appending to `-wal` changes `len` and invalidates `sqlite_read_pair`.
         {

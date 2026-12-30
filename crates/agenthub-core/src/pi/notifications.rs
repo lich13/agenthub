@@ -10,7 +10,7 @@
 //! Dialogs come only from registrations: Pi writes nothing to the session
 //! file while an extension waits for the user.
 use super::{
-    activity::{self, Occupancy, RegisteredPrompt, Registration, SessionActivity},
+    activity::{Occupancy, RegisteredPrompt, Registration, SessionActivity},
     sessions::{self, BranchEntry, BranchState, NotificationSource, Role, StopReason},
     PiPaths,
 };
@@ -73,15 +73,6 @@ pub(crate) fn scan_key(paths: &PiPaths, key: &str, session_id: &str) -> NativeSc
     scan
 }
 
-/// Whether a Pi run could end, or a dialog open, without waking the monitor:
-/// a `pi` process runs without a live registration, a live registration comes
-/// from an extension that does not wake it, or the process list is
-/// unavailable. Reads only the process table and the registration files, no
-/// session, so the monitor asks before every reconciliation scan it skips.
-pub fn wake_gaps(paths: &PiPaths) -> bool {
-    activity::Snapshot::capture(paths).wake_gaps()
-}
-
 /// The session the extension's wake-up names. A live registration locates
 /// it, and only that file is read; without one the catalog is read for it.
 /// The flag is false while the registration reports a settled run whose
@@ -127,10 +118,9 @@ fn scan_matching(
     selected: impl Fn(&NotificationSource) -> bool,
 ) -> Result<NativeScan> {
     let now_ms = jiff::Timestamp::now().as_millisecond();
-    let (sources, unreadable, wake_gaps) = sessions::notification_sources(paths, fresh)?;
+    let (sources, unreadable) = sessions::notification_sources(paths, fresh)?;
     let mut scan = NativeScan {
         errors: unreadable,
-        needs_followup: wake_gaps,
         ..NativeScan::default()
     };
     for source in sources {
@@ -139,7 +129,11 @@ fn scan_matching(
         }
         match stream(paths, &source, now_ms) {
             Ok((stream, unwritten)) => {
-                scan.needs_followup |= unwritten;
+                // An unregistered reply becomes final by going quiet or
+                // with the end of its process; neither writes a file.
+                scan.needs_followup |= unwritten
+                    || (source.activity.registration.is_none()
+                        && stream.settled_count < stream.record_count);
                 scan.streams.push(stream);
             }
             Err(_) => scan.errors += 1,

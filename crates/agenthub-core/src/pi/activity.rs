@@ -72,11 +72,6 @@ pub(crate) struct Registration {
     pub prompt: Option<RegisteredPrompt>,
     #[serde(default, deserialize_with = "millis")]
     pub updated_at_ms: i64,
-    /// The extension runs `pi-hook` when a run settles or a dialog opens.
-    /// Registrations of older extensions lack it, and their turns are only
-    /// found by scanning.
-    #[serde(default)]
-    pub wake: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -542,27 +537,6 @@ impl Snapshot {
             ));
         }
         snapshot
-    }
-
-    /// Whether a Pi run could end without waking the monitor: the process
-    /// list is unavailable, a `pi` process has no live registration, or a
-    /// live registration comes from an extension that does not wake it.
-    pub(crate) fn wake_gaps(&self) -> bool {
-        let Some(processes) = &self.processes else {
-            return true;
-        };
-        let live: Vec<&Registration> = self
-            .registrations
-            .iter()
-            .filter(|registration| registration.is_live(processes))
-            .collect();
-        live.iter().any(|registration| !registration.wake)
-            || processes.iter().any(|process| {
-                process.named
-                    && !live
-                        .iter()
-                        .any(|registration| registration.pid == process.pid)
-            })
     }
 
     /// The session file that a live registration inside `sessions_root`

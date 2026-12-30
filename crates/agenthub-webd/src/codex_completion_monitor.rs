@@ -1,5 +1,8 @@
 //! Reports a finished Codex turn whose Stop hook did not.
-use super::{build_probe_event, question_monitor::CodexThread, record_probe_event_with_bark};
+use super::{
+    build_probe_event, provider_monitor::poll_ms, question_monitor::CodexThread,
+    queue_probe_event_with_bark,
+};
 use agenthub_core::{
     codex::{self, CompletedTurn, RolloutMessageSelection, ThreadSummary},
     config::Config,
@@ -80,15 +83,15 @@ fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
-/// Reads the rollouts that changed since the last round. Returns whether a
-/// finished turn is still left to its Stop hook: only another round reports
-/// it, as its rollout may not change again.
+/// Reads the rollouts that changed since the last round. Returns when to read
+/// them again even if none changes: once the Stop hook of a turn that just
+/// finished had its time, or sooner than usual for an unreadable rollout.
 pub(crate) async fn run_with_threads(
     tick_config: &super::notification_delivery::ConfigLoader<'_>,
     fresh_config: &super::notification_delivery::ConfigLoader<'_>,
     db: &PanelDb,
     threads: &[CodexThread],
-) -> Result<bool> {
+) -> Result<Option<i64>> {
     let synced_config = db.sync_notification_channels_from_config(fresh_config)?;
     let config = &tick_config()?;
     let Some(since) = db
@@ -98,7 +101,7 @@ pub(crate) async fn run_with_threads(
                 && synced_config.probe.codex_completions_enabled()
         })
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let oldest = since.max(now_ms() - MAX_AGE_MS);
     let settled = SETTLED
@@ -126,10 +129,9 @@ pub(crate) async fn run_with_threads(
                     .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                     .map_or(i64::MAX, |time| time.as_millis() as i64);
                 let turn = if settled.get(&path) == Some(&stamp) || modified_ms < oldest {
-                    None
+                    Ok(None)
                 } else {
-                    // An unreadable rollout is read again on the next round.
-                    codex::rollout_completed_turn(&path, &id).ok()?
+                    codex::rollout_completed_turn(&path, &id)
                 };
                 Some((index, path, stamp, turn))
             })
@@ -137,12 +139,20 @@ pub(crate) async fn run_with_threads(
     })
     .await?;
     let mut settled = HashMap::new();
-    let mut waiting = false;
+    let mut again_ms = None;
+    let mut read_again = |wait_ms: i64| {
+        again_ms = Some(again_ms.map_or(wait_ms, |again: i64| again.min(wait_ms)));
+    };
     for (index, path, stamp, turn) in scanned {
         let (thread, _) = &threads[index];
+        let Ok(turn) = turn else {
+            read_again(poll_ms(config));
+            continue;
+        };
         if let Some(turn) = turn.filter(|turn| turn.completed_at_ms > oldest) {
-            if now_ms() - turn.completed_at_ms < HOOK_GRACE_MS {
-                waiting = true;
+            let grace_ms = turn.completed_at_ms + HOOK_GRACE_MS - now_ms();
+            if grace_ms > 0 {
+                read_again(grace_ms);
                 continue;
             }
             if db
@@ -155,12 +165,13 @@ pub(crate) async fn run_with_threads(
                 })
                 .await?;
                 let Ok(reply) = reply else {
+                    read_again(poll_ms(config));
                     continue;
                 };
                 if let Some(event) =
                     reply.and_then(|reply| event_for(config, thread, &path, &turn, &reply))
                 {
-                    record_probe_event_with_bark(fresh_config, db, event).await?;
+                    queue_probe_event_with_bark(fresh_config, db, event).await?;
                 }
             }
         }
@@ -169,7 +180,7 @@ pub(crate) async fn run_with_threads(
     if let Ok(mut last) = SETTLED.lock() {
         *last = Some(settled);
     }
-    Ok(waiting)
+    Ok(again_ms)
 }
 
 #[cfg(test)]

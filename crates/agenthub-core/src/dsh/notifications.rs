@@ -548,6 +548,41 @@ pub(super) fn session_directories(paths: &DshPaths) -> Result<(Vec<SessionDirect
     Ok((dirs, count))
 }
 
+/// Every session's log, plain or compressed, and the index with the archive
+/// list.
+pub(crate) fn watch(paths: &DshPaths) -> crate::watch::WatchList {
+    let mut list = crate::watch::WatchList::default();
+    let root = list.root(&paths.home.join("sessions"));
+    list.file(archive_index(paths));
+    for project in fs::read_dir(&root).into_iter().flatten().flatten() {
+        if project.file_type().is_ok_and(|kind| kind.is_dir()) {
+            list.depends_on(project.path());
+        }
+    }
+    let (dirs, _) = session_directories(paths).unwrap_or_default();
+    list.sessions(
+        dirs.into_iter()
+            .map(|dir| LOG_NAMES.map(|name| dir.path.join(name)).into()),
+    );
+    list
+}
+
+/// [`scan`] of the sessions with changed logs alone; a changed index can
+/// concern any session.
+pub(crate) fn scan_changes(paths: &DshPaths, changed: &[PathBuf]) -> Result<NativeScan> {
+    if changed.contains(&archive_index(paths)) {
+        return scan(paths);
+    }
+    let ids: BTreeSet<_> = changed
+        .iter()
+        .filter_map(|path| path.parent()?.file_name()?.to_str())
+        .collect();
+    let (dirs, _) = session_directories(paths)?;
+    Ok(scan_directories(&dirs, &archived(paths).ids, |id| {
+        ids.contains(id)
+    }))
+}
+
 pub fn scan(paths: &DshPaths) -> Result<NativeScan> {
     scan_selected(paths, None)
 }
@@ -597,8 +632,10 @@ pub(super) fn scan_directories(
     scan
 }
 
+const LOG_NAMES: [&str; 2] = ["session.v4.jsonl", "session.v4.jsonl.zstd"];
+
 fn session_log(directory: &Path) -> Result<PathBuf> {
-    let mut logs = ["session.v4.jsonl", "session.v4.jsonl.zstd"]
+    let mut logs = LOG_NAMES
         .map(|name| directory.join(name))
         .into_iter()
         .filter(|path| path.exists());

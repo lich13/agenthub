@@ -327,6 +327,7 @@ fn queued_outcome(db: &PanelDb, key: &str) -> Result<ProbeBarkOutcome> {
         .unwrap_or_else(|| ProbeBarkOutcome::skipped("dedupe", true, true, true)))
 }
 
+/// Claims the event and sends it before returning, unless it has to wait.
 pub(crate) async fn codex_with_claims(
     load_config: &ConfigLoader<'_>,
     db: &PanelDb,
@@ -335,6 +336,57 @@ pub(crate) async fn codex_with_claims(
     passive_sent: bool,
     timeout: Duration,
 ) -> Result<(bool, bool, ProbeBarkOutcome)> {
+    let (feedback_claimed, dedupe_claimed, claimed) =
+        claim_codex(load_config, db, event, feedback_key, passive_sent).await?;
+    let bark = match claimed {
+        ClaimedCodex::Settled(outcome) => outcome,
+        ClaimedCodex::Queued { key, candidate } => {
+            process(load_config, db, &key, &candidate, timeout, false).await?
+        }
+    };
+    Ok((feedback_claimed, dedupe_claimed, bark))
+}
+
+/// Claims the event and leaves sending it to [`retry_pending_with_config`],
+/// which replaces the outcome returned here.
+pub(crate) async fn queue_codex_with_claims(
+    load_config: &ConfigLoader<'_>,
+    db: &PanelDb,
+    event: &ProbeBuiltEvent,
+    feedback_key: Option<&str>,
+    passive_sent: bool,
+) -> Result<(bool, bool, ProbeBarkOutcome)> {
+    let (feedback_claimed, dedupe_claimed, claimed) =
+        claim_codex(load_config, db, event, feedback_key, passive_sent).await?;
+    let bark = match claimed {
+        ClaimedCodex::Settled(outcome) => outcome,
+        ClaimedCodex::Queued { .. } => ProbeBarkOutcome {
+            status: Some("queued".into()),
+            notifications_enabled: true,
+            relevant_switch_enabled: true,
+            dedupe_key: Some(event.dedupe_key.clone()),
+            ..ProbeBarkOutcome::default()
+        },
+    };
+    Ok((feedback_claimed, dedupe_claimed, bark))
+}
+
+enum ClaimedCodex {
+    /// Not to be sent now, or not at all.
+    Settled(ProbeBarkOutcome),
+    Queued {
+        key: String,
+        candidate: Box<Candidate>,
+    },
+}
+
+async fn claim_codex(
+    load_config: &ConfigLoader<'_>,
+    db: &PanelDb,
+    event: &ProbeBuiltEvent,
+    feedback_key: Option<&str>,
+    passive_sent: bool,
+) -> Result<(bool, bool, ClaimedCodex)> {
     let config = &db.sync_notification_channels_from_config(&|| latest_config(load_config))?;
     let (key, mut candidate) = build_codex_candidate(config, db, event)?;
     let enabled = config.probe.notifications.enabled;
@@ -363,14 +415,16 @@ pub(crate) async fn codex_with_claims(
         } else {
             ProbeBarkOutcome::skipped("dedupe", enabled, true, true)
         };
-        return Ok((feedback_claimed, dedupe_claimed, outcome));
-    }
-    if feedback_key.is_none() && db.has_probe_dedupe(&event.dedupe_namespace, &event.dedupe_key)? {
         return Ok((
-            true,
-            false,
-            ProbeBarkOutcome::skipped("dedupe", enabled, true, true),
+            feedback_claimed,
+            dedupe_claimed,
+            ClaimedCodex::Settled(outcome),
         ));
+    }
+    let duplicate =
+        || ClaimedCodex::Settled(ProbeBarkOutcome::skipped("dedupe", enabled, true, true));
+    if feedback_key.is_none() && db.has_probe_dedupe(&event.dedupe_namespace, &event.dedupe_key)? {
+        return Ok((true, false, duplicate()));
     }
     if feedback_key.is_some_and(|fk| db.get_setting(fk).ok().flatten().is_some()) {
         let (feedback_claimed, dedupe_claimed, _) = db.claim_and_stage_codex_delivery(
@@ -382,11 +436,7 @@ pub(crate) async fn codex_with_claims(
             None,
         )?;
         if !(feedback_claimed && dedupe_claimed) {
-            return Ok((
-                feedback_claimed,
-                dedupe_claimed,
-                ProbeBarkOutcome::skipped("dedupe", enabled, true, true),
-            ));
+            return Ok((feedback_claimed, dedupe_claimed, duplicate()));
         }
     }
     // Only a delivery that reaches staging needs the rollout proof, so the skips above
@@ -415,18 +465,17 @@ pub(crate) async fn codex_with_claims(
             held,
         }),
     )?;
-    if !(feedback_claimed && dedupe_claimed) {
-        return Ok((
-            feedback_claimed,
-            dedupe_claimed,
-            ProbeBarkOutcome::skipped("dedupe", enabled, true, true),
-        ));
-    }
-    if held || !staged {
-        return Ok((feedback_claimed, dedupe_claimed, queued_outcome(db, &key)?));
-    }
-    let bark = process(load_config, db, &key, &candidate, timeout, false).await?;
-    Ok((feedback_claimed, dedupe_claimed, bark))
+    let claimed = if !(feedback_claimed && dedupe_claimed) {
+        duplicate()
+    } else if held || !staged {
+        ClaimedCodex::Settled(queued_outcome(db, &key)?)
+    } else {
+        ClaimedCodex::Queued {
+            key,
+            candidate: Box::new(candidate),
+        }
+    };
+    Ok((feedback_claimed, dedupe_claimed, claimed))
 }
 
 /// A native event with everything its queue entry needs already read. A
@@ -1626,8 +1675,12 @@ pub(crate) async fn retry_pending_with_config(
     db: &PanelDb,
     load_config: &ConfigLoader<'_>,
 ) -> Result<()> {
+    let due = db.due_notification_deliveries(10)?;
+    if due.is_empty() {
+        return Ok(());
+    }
     db.sync_notification_channels_from_config(&|| latest_config(load_config))?;
-    for job in db.due_notification_deliveries(10)? {
+    for job in due {
         match retry_one(db, load_config, job).await {
             Ok(true) => break,
             Ok(false) => {}

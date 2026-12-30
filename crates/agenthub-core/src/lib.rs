@@ -49,6 +49,7 @@ pub mod native_probe;
 pub mod provider_sessions;
 
 pub mod user_message;
+pub mod watch;
 mod workspace_root;
 
 static CACHE_EVICTED_SINCE_TRIM: std::sync::atomic::AtomicBool =

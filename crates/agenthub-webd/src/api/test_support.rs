@@ -44,6 +44,37 @@ pub(crate) fn write_grok_notification_fixture(
     assert_eq!(scan.streams[0].events[0].kind, kind);
     scan
 }
+
+pub(crate) fn grok_id(n: u64) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+/// One Grok turn that ended at `timestamp_ms`, with or without the
+/// update that completes it.
+pub(crate) fn grok_turn(root: &Path, id: &str, timestamp_ms: i64, completed: bool) {
+    use serde_json::json;
+    let dir = root.join("sessions/workspace").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("summary.json"), json!({"info":{"id":id,"cwd":"/workspace/fixture"},"generated_title":"Fixture","num_messages":2}).to_string()).unwrap();
+    let events = [
+        json!({"type":"turn_started","session_id":id,"session_relationship":"primary","ts":timestamp_ms-500}),
+        json!({"type":"turn_ended","outcome":"completed","ts":timestamp_ms}),
+    ];
+    let mut updates = vec![
+        json!({"timestamp":timestamp_ms-250,"params":{"sessionId":id,"_meta":{"promptId":"fixture-prompt"},"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fixture reply"}}}}),
+    ];
+    if completed {
+        updates.push(json!({"timestamp":timestamp_ms,"params":{"sessionId":id,"update":{"sessionUpdate":"turn_completed","prompt_id":"fixture-prompt","stop_reason":"end_turn"}}}));
+    }
+    let lines = |rows: &[serde_json::Value]| {
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>()
+    };
+    fs::write(dir.join("events.jsonl"), lines(&events)).unwrap();
+    fs::write(dir.join("updates.jsonl"), lines(&updates)).unwrap();
+}
+
 pub(crate) static CONFIG_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) struct AsyncEnvGuard {

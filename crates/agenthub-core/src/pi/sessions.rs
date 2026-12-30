@@ -998,6 +998,30 @@ fn discover(root: &Path) -> Result<(Vec<(String, PathBuf)>, usize)> {
     Ok((found, unreadable))
 }
 
+/// Every session file, and the registrations of the running processes.
+pub(crate) fn notification_watch(paths: &PiPaths) -> crate::watch::WatchList {
+    let mut list = crate::watch::WatchList::default();
+    let root = list.root(&paths.sessions);
+    list.depends_on(&paths.status_dir);
+    for entry in fs::read_dir(&paths.status_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if entry.path().extension().is_some_and(|x| x == "json") {
+            list.index(entry.path());
+        }
+    }
+    for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            list.depends_on(entry.path());
+        }
+    }
+    let (found, _) = discover(&root).unwrap_or_default();
+    list.sessions(found.into_iter().map(|(_, path)| vec![path]));
+    list
+}
+
 /// Whether reading a session failed for a reason other than the file being
 /// gone or not being a Pi session at all.
 fn unreadable_session(error: &anyhow::Error) -> bool {
@@ -1027,8 +1051,6 @@ struct Catalog {
     activities: Vec<SessionActivity>,
     /// Directories, entries, and session files that could not be read.
     unreadable: usize,
-    /// See [`activity::Snapshot::wake_gaps`].
-    wake_gaps: bool,
 }
 
 impl Catalog {
@@ -1085,7 +1107,6 @@ impl Catalog {
             sessions,
             activities,
             unreadable,
-            wake_gaps: snapshot.wake_gaps(),
         }))
     }
 
@@ -1304,23 +1325,16 @@ pub(crate) struct NotificationSource {
     pub activity: SessionActivity,
 }
 
-/// Every readable session with its occupancy, how many directories or
-/// session files could not be read (a source missing for that reason is not
-/// proof that it is gone), and whether a Pi run could end without waking the
-/// monitor. `fresh` observes processes now; otherwise a snapshot up to two
-/// seconds old may be reused.
+/// Every readable session with its occupancy, and how many directories or
+/// session files could not be read: a source missing for that reason is not
+/// proof that it is gone. `fresh` observes processes now; otherwise a
+/// snapshot up to two seconds old may be reused.
 pub(crate) fn notification_sources(
     paths: &PiPaths,
     fresh: bool,
-) -> Result<(Vec<NotificationSource>, usize, bool)> {
+) -> Result<(Vec<NotificationSource>, usize)> {
     let Some(catalog) = Catalog::read(paths, fresh)? else {
-        // A running `pi` process creates the root with its first session.
-        let snapshot = if fresh {
-            activity::Snapshot::capture(paths)
-        } else {
-            activity::Snapshot::capture_readonly(paths)
-        };
-        return Ok((Vec::new(), 0, snapshot.wake_gaps()));
+        return Ok((Vec::new(), 0));
     };
     let sources = catalog
         .sessions
@@ -1337,7 +1351,7 @@ pub(crate) fn notification_sources(
             activity,
         })
         .collect();
-    Ok((sources, catalog.unreadable, catalog.wake_gaps))
+    Ok((sources, catalog.unreadable))
 }
 
 /// The session that a live status registration names for `session_id`,

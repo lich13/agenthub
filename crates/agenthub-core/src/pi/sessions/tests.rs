@@ -1617,3 +1617,18 @@ fn empty_sessions_are_found_and_cleaned_only_while_unoccupied_and_unchanged() {
     assert!(fixture.path(&talked).exists() && fixture.path(&forked).exists());
     assert!(found().is_empty());
 }
+
+#[test]
+fn sessions_and_registrations_are_watched() {
+    let fixture = Fixture::new();
+    let first = fixture.session("first", &[header("first")]);
+    let project = fixture.paths.sessions.canonicalize().unwrap();
+    let registration = fixture.paths.status_dir.join("4242.json");
+    fs::create_dir_all(&fixture.paths.status_dir).unwrap();
+    fs::write(&registration, "{}").unwrap();
+    fs::write(fixture.paths.status_dir.join("4242.tmp"), "{}").unwrap();
+    assert_eq!(
+        notification_watch(&fixture.paths).files(),
+        [project.join(first), registration].into()
+    );
+}

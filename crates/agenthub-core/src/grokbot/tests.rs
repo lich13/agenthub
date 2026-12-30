@@ -972,3 +972,23 @@ fn list_and_detail_share_authorization_and_resolved_awaiting_status() {
     .unwrap();
     assert_eq!(d2.summary.status, "unknown");
 }
+
+#[test]
+fn the_roster_decides_which_replicas_are_watched() {
+    let f = Fixture::new("fixture.account");
+    let account = slice_path(&f.root, &account_slot());
+    let roster = slice_path(&f.root, &key(&f.scope, ROSTER));
+    let replica = |id: &str| slice_path(&f.root, &replica_key(&f.scope, id));
+    assert_eq!(
+        watch(&f.paths).files(),
+        [account.clone(), roster.clone(), replica("bot-a")].into()
+    );
+    f.rows(json!([{"id":"bot-a","lastActivityAt":1000},{"id":"bot-b","lastActivityAt":1000}]));
+    assert_eq!(
+        watch(&f.paths).files(),
+        [account.clone(), roster, replica("bot-a"), replica("bot-b")].into()
+    );
+    // Signed out, only a new sign-in can matter.
+    fs::remove_file(&account).unwrap();
+    assert_eq!(watch(&f.paths).files(), [account].into());
+}

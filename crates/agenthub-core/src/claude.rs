@@ -795,6 +795,61 @@ pub(crate) fn notification_snapshots(
     Ok(scan)
 }
 
+/// The main transcripts, and the registrations of the running processes:
+/// their status says when a finished turn may be delivered.
+pub(crate) fn notification_watch(paths: &ClaudePaths) -> crate::watch::WatchList {
+    let mut list = crate::watch::WatchList::default();
+    let root = list.root(&paths.projects);
+    let registrations = paths.config.join("sessions");
+    list.depends_on(&registrations);
+    for entry in fs::read_dir(&registrations).into_iter().flatten().flatten() {
+        if entry.path().extension().is_some_and(|x| x == "json") {
+            list.index(entry.path());
+        }
+    }
+    let mut transcripts = Vec::new();
+    for entry in walkdir::WalkDir::new(&root)
+        .follow_links(false)
+        .max_depth(8)
+        .into_iter()
+        .filter_entry(session_entry)
+        .flatten()
+    {
+        if entry.file_type().is_dir() {
+            list.depends_on(entry.path());
+        } else if entry.path().extension().is_some_and(|x| x == "jsonl")
+            && !is_agent_filename(entry.path())
+        {
+            transcripts.push(vec![entry.into_path()]);
+        }
+    }
+    list.sessions(transcripts);
+    list
+}
+
+/// [`notification_snapshots`] of the changed files alone.
+pub(crate) fn notification_changes(
+    paths: &ClaudePaths,
+    changed: &[PathBuf],
+) -> Result<crate::native_probe::NativeScan> {
+    let mut scan = crate::native_probe::NativeScan::default();
+    let transcripts: Vec<_> = changed
+        .iter()
+        .filter(|path| path.extension().is_some_and(|x| x == "jsonl") && path.exists())
+        .collect();
+    if transcripts.is_empty() {
+        return Ok(scan);
+    }
+    let root = paths.projects.canonicalize()?;
+    for path in transcripts {
+        match reader::probe_snapshot_if_primary(path, &root) {
+            Ok(snapshot) => scan.streams.extend(snapshot),
+            Err(_) => scan.errors += 1,
+        }
+    }
+    Ok(scan)
+}
+
 pub(crate) fn probe_snapshot_for_path(
     paths: &ClaudePaths,
     path: &Path,

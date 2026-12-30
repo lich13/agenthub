@@ -1,13 +1,17 @@
 //! Native provider terminal-turn detection. Provider files are only read here
 //! and no provider CLI is started. The Claude hook carries the event itself;
 //! the Grok, Antigravity, and Pi hooks name the session whose files this
-//! module then reads, and the monitor's scans reconcile whatever they missed.
-use crate::config::Config;
+//! module then reads, and the monitor scans the files that change and
+//! reconciles everything now and then.
+use crate::{config::Config, watch::WatchList};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub(crate) fn notification_title(title: &str, id: &str, cwd: &str) -> String {
     if !title.trim().is_empty()
@@ -244,11 +248,11 @@ impl NativeStreamSnapshot {
 pub struct NativeScan {
     pub streams: Vec<NativeStreamSnapshot>,
     pub errors: usize,
-    /// Something this scan saw can end a turn that no hook will report: a
-    /// Grok turn ended while its terminal records were still being written,
-    /// a Pi process runs without a registration that wakes the monitor, or a
-    /// Pi run settled before its end reached the session file. A turn merely
-    /// in progress does not count.
+    /// Something this scan saw can end a turn without another write to a
+    /// watched file, or was still being written: a Grok turn whose terminal
+    /// records are incomplete, a Pi reply that has to stay quiet for a while,
+    /// or a Pi run that settled before its end reached the session file. A
+    /// turn merely in progress does not count.
     pub needs_followup: bool,
 }
 
@@ -320,6 +324,52 @@ pub fn scan_event(
             anyhow::bail!("native event scan is not supported for {provider:?}")
         }
     }
+}
+
+/// The files whose changes the monitor answers with [`scan_changes`].
+pub fn watch_list(provider: NativeProvider) -> Result<WatchList> {
+    Ok(match provider {
+        NativeProvider::Grok => {
+            crate::grok::notification_watch(&crate::grok::GrokPaths::default_for_user()?)
+        }
+        NativeProvider::GrokBot => {
+            crate::grokbot::watch(&crate::grokbot::GrokBotPaths::default_for_user()?)
+        }
+        NativeProvider::Claude => {
+            crate::claude::notification_watch(&crate::claude::ClaudePaths::default_for_user()?)
+        }
+        NativeProvider::Antigravity => crate::antigravity::sessions::notification_watch(
+            &crate::antigravity::sessions::AntigravityPaths::default_for_user()?,
+        ),
+        NativeProvider::Dsh => {
+            crate::dsh::notifications::watch(&crate::dsh::DshPaths::default_for_user()?)
+        }
+        NativeProvider::Pi => {
+            crate::pi::sessions::notification_watch(&crate::pi::PiPaths::default_for_user()?)
+        }
+    })
+}
+
+/// The sessions behind changed files of the [`watch_list`], or `None` for a
+/// provider whose sessions can only be read together.
+pub fn scan_changes(provider: NativeProvider, changed: &[PathBuf]) -> Result<Option<NativeScan>> {
+    match provider {
+        NativeProvider::Grok => {
+            crate::grok::notification_changes(&crate::grok::GrokPaths::default_for_user()?, changed)
+        }
+        NativeProvider::Claude => crate::claude::notification_changes(
+            &crate::claude::ClaudePaths::default_for_user()?,
+            changed,
+        ),
+        NativeProvider::Dsh => crate::dsh::notifications::scan_changes(
+            &crate::dsh::DshPaths::default_for_user()?,
+            changed,
+        ),
+        NativeProvider::GrokBot | NativeProvider::Pi | NativeProvider::Antigravity => {
+            return Ok(None)
+        }
+    }
+    .map(Some)
 }
 
 /// The one session a hook names, read without the provider's other sessions.

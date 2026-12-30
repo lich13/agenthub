@@ -94,19 +94,14 @@ pub struct CodexTurnErrorIncident {
     pub incident_key: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProbeErrorSourceStamp(Option<crate::file_stamp::SqliteReadStampPair>);
-
-impl ProbeErrorSourceStamp {
-    pub fn read(logs_db_path: &Path) -> Self {
-        Self(crate::file_stamp::FileStamp::sqlite_read_pair_followed(
-            logs_db_path,
-        ))
+/// The log database, which may be a link.
+pub fn watch_list(logs_db: &Path) -> crate::watch::WatchList {
+    let mut list = crate::watch::WatchList::default();
+    let target = list.root(logs_db);
+    for path in crate::watch::with_wal(&target) {
+        list.file(path);
     }
-
-    pub fn exists(&self) -> bool {
-        self.0.is_some()
-    }
+    list
 }
 
 pub fn scan_codex_turn_errors(

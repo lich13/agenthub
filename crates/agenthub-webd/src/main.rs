@@ -71,7 +71,6 @@ const PROBE_ERROR_MONITOR_CURSOR_SETTING: &str = "probe_error_monitor_cursor";
 const PROBE_ERROR_MONITOR_STATUS_SETTING: &str = "probe_error_monitor_status";
 const PROBE_ERROR_MONITOR_BATCH_LIMIT: usize = 1_000;
 static PROBE_THREAD_SCAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static PROBE_ERROR_MONITOR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Reads the `target=level` pairs of `RUST_LOG`; span filters are not supported.
 fn log_filter(rust_log: Option<&str>) -> Targets {
@@ -1052,6 +1051,26 @@ async fn record_probe_event_with_bark_timeout(
     event: agenthub_core::probe::ProbeBuiltEvent,
     bark_timeout: std::time::Duration,
 ) -> Result<(ProbeEventOutcome, ProbeBarkOutcome)> {
+    record_probe_event(load_config, db, event, Some(bark_timeout)).await
+}
+
+/// Records the event and queues its push without waiting for the server: the
+/// monitor's scans end in this, and its delivery loop sends the queue.
+async fn queue_probe_event_with_bark(
+    load_config: &notification_delivery::ConfigLoader<'_>,
+    db: &PanelDb,
+    event: agenthub_core::probe::ProbeBuiltEvent,
+) -> Result<(ProbeEventOutcome, ProbeBarkOutcome)> {
+    record_probe_event(load_config, db, event, None).await
+}
+
+/// Sends the push within `send_within`, or only queues it without one.
+async fn record_probe_event(
+    load_config: &notification_delivery::ConfigLoader<'_>,
+    db: &PanelDb,
+    event: agenthub_core::probe::ProbeBuiltEvent,
+    send_within: Option<std::time::Duration>,
+) -> Result<(ProbeEventOutcome, ProbeBarkOutcome)> {
     let config = &db.sync_notification_channels_from_config(load_config)?;
     if let Some(reason) = event
         .suppression_reason
@@ -1090,15 +1109,31 @@ async fn record_probe_event_with_bark_timeout(
     let event = record_plan.event;
     let passive_sent =
         passive_unresolved_action_sent(db, record_plan.passive_marker_key.as_deref())?;
-    let (feedback_claimed, claimed, mut bark) = notification_delivery::codex_with_claims(
-        load_config,
-        db,
-        &event,
-        feedback_key.as_deref(),
-        passive_sent,
-        bark_timeout,
-    )
-    .await?;
+    let (feedback_claimed, claimed, mut bark) = match send_within {
+        Some(timeout) => {
+            notification_delivery::codex_with_claims(
+                load_config,
+                db,
+                &event,
+                feedback_key.as_deref(),
+                passive_sent,
+                timeout,
+            )
+            .await?
+        }
+        // The delivery loop shares this task, so it cannot settle the push
+        // before the event below is recorded.
+        None => {
+            notification_delivery::queue_codex_with_claims(
+                load_config,
+                db,
+                &event,
+                feedback_key.as_deref(),
+                passive_sent,
+            )
+            .await?
+        }
+    };
     if passive_sent {
         bark.reason = Some("sent_marker".into());
         bark.dedupe_hit = false;
@@ -1272,191 +1307,82 @@ async fn serve(config_path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-struct ProbeErrorMonitorRunOutcome {
-    baseline_only: bool,
-    rows_seen: usize,
-    new_incidents: usize,
-    deliveries_completed: usize,
+/// Reads the rollouts of the recent Codex threads and queues what they call
+/// for. Returns when to read them again even if none changes.
+async fn scan_codex_threads(
+    tick_config: &notification_delivery::ConfigLoader<'_>,
+    load_config: &notification_delivery::ConfigLoader<'_>,
+    db: &PanelDb,
+    threads: &[question_monitor::CodexThread],
+    retry_ms: i64,
+) -> Option<i64> {
+    let step = |name: &str, read: Result<Option<i64>>| {
+        read.unwrap_or_else(|error| {
+            tracing::warn!(
+                "Codex {name} monitor failed: {}",
+                safe_probe_monitor_error(&error.to_string())
+            );
+            Some(retry_ms)
+        })
+    };
+    [
+        step(
+            "structured question",
+            async_question_monitor::run_with_threads(tick_config, load_config, db, threads).await,
+        ),
+        step(
+            "feedback",
+            question_monitor::run_with_threads(tick_config, load_config, db, threads).await,
+        ),
+        step(
+            "completion",
+            codex_completion_monitor::run_with_threads(tick_config, load_config, db, threads).await,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
 }
 
-async fn run_probe_error_monitor_once(
+/// Reads one batch of the Codex log for turns that ended in an error and
+/// queues their notifications. Returns whether there is more to read.
+async fn scan_codex_errors(
     db: &PanelDb,
-    load_config: &(dyn Fn() -> Result<Config> + Sync),
-    native_scans: &mut provider_monitor::ScanSchedule,
-) -> Result<ProbeErrorMonitorRunOutcome> {
-    let _guard = PROBE_ERROR_MONITOR_LOCK.lock().await;
-    if let Err(error) = notification_delivery::review_held(db, load_config).await {
-        tracing::warn!(
-            "held notification review failed: {}",
-            safe_probe_monitor_error(&error.to_string())
-        );
-    }
-    if let Err(error) = notification_delivery::retry_pending_with_config(db, load_config).await {
-        tracing::warn!(
-            "pending notification retry failed: {}",
-            safe_probe_monitor_error(&error.to_string())
-        );
-    }
-    let tick_config = std::sync::Arc::new(
-        load_config().map_err(|_| anyhow::anyhow!("notification configuration unavailable"))?,
-    );
-    let config = tick_config.as_ref();
-    let tick_loader = {
-        let snap = tick_config.clone();
-        move || Ok((*snap).clone())
-    };
-    match question_monitor::load_threads(config).await {
-        Ok(threads) => {
-            if let Err(error) =
-                async_question_monitor::run_with_threads(&tick_loader, load_config, db, &threads)
-                    .await
-            {
-                tracing::warn!(
-                    "Codex structured question monitor failed: {}",
-                    safe_probe_monitor_error(&error.to_string())
-                );
-            }
-            if let Err(error) =
-                question_monitor::run_with_threads(&tick_loader, load_config, db, &threads).await
-            {
-                tracing::warn!(
-                    "Codex feedback monitor failed: {}",
-                    safe_probe_monitor_error(&error.to_string())
-                );
-            }
-            if let Err(error) =
-                codex_completion_monitor::run_with_threads(&tick_loader, load_config, db, &threads)
-                    .await
-            {
-                tracing::warn!(
-                    "Codex completion monitor failed: {}",
-                    safe_probe_monitor_error(&error.to_string())
-                );
-            }
-        }
-        Err(error) => tracing::warn!(
-            "Codex question thread scan failed: {}",
-            safe_probe_monitor_error(&error.to_string())
-        ),
-    }
-    if let Err(error) =
-        provider_monitor::run_with_fresh_loader(&tick_loader, load_config, db, native_scans).await
-    {
-        tracing::warn!(
-            "native provider notification monitor failed: {}",
-            safe_probe_monitor_error(&error.to_string())
-        );
-    }
-    if !config.probe.enabled || !config.probe.error_monitor.enabled {
-        store_probe_error_monitor_status(
-            db,
-            ProbeErrorMonitorRuntimeStatus {
-                status: "disabled".to_string(),
-                last_scan_at: PanelDb::now(),
-                last_error: None,
-                rows_seen: 0,
-                new_incidents: 0,
-                incident_count: db.probe_error_incident_count()?,
-                cursor: load_probe_error_cursor(db)?,
-            },
-        )?;
-        return Ok(ProbeErrorMonitorRunOutcome {
-            baseline_only: false,
-            rows_seen: 0,
-            new_incidents: 0,
-            deliveries_completed: 0,
-        });
-    }
-
-    let resolved = resolve_codex_paths(&config.codex.home);
+    config: &Config,
+    load_config: &notification_delivery::ConfigLoader<'_>,
+    logs_db: PathBuf,
+) -> Result<bool> {
     let previous = load_probe_error_cursor(db)?;
-    let logs_db = resolved.logs_db.clone();
-    struct CachedProbeErrorScan {
-        db_path: PathBuf,
-        logs_db_path: PathBuf,
-        source_stamp: agenthub_core::probe_error_monitor::ProbeErrorSourceStamp,
-        cursor: ProbeErrorCursor,
-    }
-    static LAST_CAUGHT_UP_SCAN: std::sync::Mutex<Option<CachedProbeErrorScan>> =
-        std::sync::Mutex::new(None);
-    let stamp_before = agenthub_core::probe_error_monitor::ProbeErrorSourceStamp::read(&logs_db);
-    let unchanged_cursor = stamp_before
-        .exists()
-        .then(|| {
-            LAST_CAUGHT_UP_SCAN.lock().ok().and_then(|guard| {
-                guard.as_ref().and_then(|cached| {
-                    (cached.db_path == db.path()
-                        && cached.logs_db_path == logs_db
-                        && cached.source_stamp == stamp_before
-                        && previous.as_ref() == Some(&cached.cursor))
-                    .then(|| cached.cursor.clone())
-                })
-            })
-        })
-        .flatten();
-    let scan = if let Some(cursor) = unchanged_cursor {
-        agenthub_core::probe_error_monitor::ProbeErrorScan {
-            cursor,
-            baseline_only: false,
-            rows_seen: 0,
-            incidents: Vec::new(),
+    let previous_for_scan = previous.clone();
+    let scan = agenthub_core::read_tasks::spawn_blocking(move || {
+        scan_codex_turn_errors(
+            &logs_db,
+            previous_for_scan.as_ref(),
+            PROBE_ERROR_MONITOR_BATCH_LIMIT,
+        )
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("scan task join failed: {err}"))?;
+    let scan = match scan {
+        Ok(scan) => scan,
+        Err(err) => {
+            store_probe_error_monitor_status(
+                db,
+                ProbeErrorMonitorRuntimeStatus {
+                    status: "error".to_string(),
+                    last_scan_at: PanelDb::now(),
+                    last_error: Some(safe_probe_monitor_error(&err.to_string())),
+                    rows_seen: 0,
+                    new_incidents: 0,
+                    incident_count: db.probe_error_incident_count()?,
+                    cursor: previous,
+                },
+            )?;
+            return Err(err);
         }
-    } else {
-        let logs_db_for_scan = logs_db.clone();
-        let previous_for_scan = previous.clone();
-        let scan_result = agenthub_core::read_tasks::spawn_blocking(move || {
-            scan_codex_turn_errors(
-                &logs_db_for_scan,
-                previous_for_scan.as_ref(),
-                PROBE_ERROR_MONITOR_BATCH_LIMIT,
-            )
-        })
-        .await
-        .map_err(|err| anyhow::anyhow!("scan task join failed: {err}"))?;
-        let scan = match scan_result {
-            Ok(scan) => scan,
-            Err(err) => {
-                if let Ok(mut guard) = LAST_CAUGHT_UP_SCAN.lock() {
-                    *guard = None;
-                }
-                let safe_error = safe_probe_monitor_error(&err.to_string());
-                store_probe_error_monitor_status(
-                    db,
-                    ProbeErrorMonitorRuntimeStatus {
-                        status: "error".to_string(),
-                        last_scan_at: PanelDb::now(),
-                        last_error: Some(safe_error),
-                        rows_seen: 0,
-                        new_incidents: 0,
-                        incident_count: db.probe_error_incident_count()?,
-                        cursor: previous,
-                    },
-                )?;
-                return Err(err);
-            }
-        };
-        if let Ok(mut guard) = LAST_CAUGHT_UP_SCAN.lock() {
-            if !scan.baseline_only
-                && scan.rows_seen < PROBE_ERROR_MONITOR_BATCH_LIMIT
-                && stamp_before.exists()
-                && agenthub_core::probe_error_monitor::ProbeErrorSourceStamp::read(&logs_db)
-                    == stamp_before
-            {
-                *guard = Some(CachedProbeErrorScan {
-                    db_path: db.path().to_path_buf(),
-                    logs_db_path: logs_db,
-                    source_stamp: stamp_before,
-                    cursor: scan.cursor.clone(),
-                });
-            } else {
-                *guard = None;
-            }
-        }
-        scan
     };
 
-    let mut claimed = Vec::new();
+    let mut new_incidents = 0;
     for incident in &scan.incidents {
         if task_notification_suppression_reason(config, Some(&incident.thread_id)).is_some() {
             continue;
@@ -1472,14 +1398,18 @@ async fn run_probe_error_monitor_once(
             error_sha256: incident.error_sha256.clone(),
             error_summary: incident.summary.clone(),
         };
-        if db.claim_probe_error_incident(&record)? {
-            claimed.push(incident.clone());
-        }
+        new_incidents += usize::from(db.claim_probe_error_incident(&record)?);
+    }
+    if new_incidents > 0 {
+        tracing::info!(
+            new_incidents,
+            "Probe error monitor processed Codex turn errors"
+        );
     }
 
-    let pending_deliveries = db.list_pending_probe_error_deliveries(100)?;
-    let deliveries_completed =
-        deliver_probe_error_incidents(load_config, db, &pending_deliveries).await?;
+    const PENDING_LIMIT: u32 = 100;
+    let pending = db.list_pending_probe_error_deliveries(PENDING_LIMIT)?;
+    queue_probe_error_incidents(load_config, db, &pending).await?;
     if previous.as_ref() != Some(&scan.cursor) {
         db.set_setting(
             PROBE_ERROR_MONITOR_CURSOR_SETTING,
@@ -1493,29 +1423,41 @@ async fn run_probe_error_monitor_once(
             last_scan_at: PanelDb::now(),
             last_error: None,
             rows_seen: scan.rows_seen,
-            new_incidents: claimed.len(),
+            new_incidents,
             incident_count: db.probe_error_incident_count()?,
-            cursor: Some(scan.cursor.clone()),
+            cursor: Some(scan.cursor),
         },
     )?;
-    Ok(ProbeErrorMonitorRunOutcome {
-        baseline_only: scan.baseline_only,
-        rows_seen: scan.rows_seen,
-        new_incidents: claimed.len(),
-        deliveries_completed,
-    })
+    Ok(
+        scan.rows_seen >= PROBE_ERROR_MONITOR_BATCH_LIMIT
+            || pending.len() >= PENDING_LIMIT as usize,
+    )
 }
 
-async fn deliver_probe_error_incidents(
+fn store_disabled_probe_error_monitor(db: &PanelDb) -> Result<()> {
+    store_probe_error_monitor_status(
+        db,
+        ProbeErrorMonitorRuntimeStatus {
+            status: "disabled".to_string(),
+            last_scan_at: PanelDb::now(),
+            last_error: None,
+            rows_seen: 0,
+            new_incidents: 0,
+            incident_count: db.probe_error_incident_count()?,
+            cursor: load_probe_error_cursor(db)?,
+        },
+    )
+}
+
+async fn queue_probe_error_incidents(
     load_config: &notification_delivery::ConfigLoader<'_>,
     db: &PanelDb,
     incidents: &[ProbeErrorIncident],
-) -> Result<usize> {
+) -> Result<()> {
     if incidents.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     let config = &load_config()?;
-    let mut delivered = 0usize;
     for incident in incidents {
         let title = local_thread_title(config, &incident.thread_id)
             .ok()
@@ -1536,9 +1478,7 @@ async fn deliver_probe_error_incidents(
             .with_error_monitor_source(),
         );
         event.payload["source_log_ts"] = json!(incident.source_ts);
-        let (outcome, bark) =
-            record_probe_event_with_bark_timeout(load_config, db, event, Duration::from_secs(3))
-                .await?;
+        let (outcome, bark) = queue_probe_event_with_bark(load_config, db, event).await?;
         let event_id = db.probe_event_id_by_dedupe_key(&outcome.dedupe_key)?;
         let bark_status = if let Some(status) = bark.status.as_ref() {
             status.clone()
@@ -1554,9 +1494,8 @@ async fn deliver_probe_error_incidents(
             event_id.as_deref(),
             &bark_status,
         )?;
-        delivered += 1;
     }
-    Ok(delivered)
+    Ok(())
 }
 
 fn load_probe_error_cursor(db: &PanelDb) -> Result<Option<ProbeErrorCursor>> {

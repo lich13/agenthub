@@ -1,5 +1,8 @@
 //! Background detection and final validation of native asynchronous questions.
-use super::{build_probe_event, question_monitor::CodexThread, record_probe_event_with_bark};
+use super::{
+    build_probe_event, provider_monitor::poll_ms, question_monitor::CodexThread,
+    queue_probe_event_with_bark,
+};
 use agenthub_core::{
     codex::{self, AsyncQuestionCall, ThreadSummary},
     config::Config,
@@ -156,15 +159,17 @@ async fn run_with_loader(
     db: &PanelDb,
 ) -> Result<()> {
     let threads = super::question_monitor::load_threads(&load_config()?).await?;
-    run_with_threads(load_config, load_config, db, &threads).await
+    run_with_threads(load_config, load_config, db, &threads).await?;
+    super::notification_delivery::retry_pending_with_config(db, load_config).await
 }
 
+/// Returns when to read again even if no rollout changes: one was unreadable.
 pub(crate) async fn run_with_threads(
     tick_config: &super::notification_delivery::ConfigLoader<'_>,
     fresh_config: &super::notification_delivery::ConfigLoader<'_>,
     db: &PanelDb,
     threads: &[CodexThread],
-) -> Result<()> {
+) -> Result<Option<i64>> {
     let synced_config = db.sync_notification_channels_from_config(fresh_config)?;
     let config = &tick_config()?;
     let Some(since) = db
@@ -173,7 +178,7 @@ pub(crate) async fn run_with_threads(
             config.probe.codex_questions_enabled() && synced_config.probe.codex_questions_enabled()
         })
     else {
-        return Ok(());
+        return Ok(None);
     };
     let now_ms = jiff::Timestamp::now().as_millisecond();
     const PASSIVE_ASYNC_QUESTION_MAX_AGE_MS: i64 = 6 * 86_400_000;
@@ -234,7 +239,7 @@ pub(crate) async fn run_with_threads(
             if call.created_at_ms.is_some_and(|created| {
                 now_ms.saturating_sub(created) <= PASSIVE_ASYNC_QUESTION_MAX_AGE_MS
             }) {
-                record_probe_event_with_bark(fresh_config, db, event).await?;
+                queue_probe_event_with_bark(fresh_config, db, event).await?;
             }
         }
     }
@@ -251,7 +256,7 @@ pub(crate) async fn run_with_threads(
             agenthub_core::security::redact_output(&err.to_string())
         );
     }
-    Ok(())
+    Ok(had_transient_err.then(|| poll_ms(config)))
 }
 
 #[cfg(test)]

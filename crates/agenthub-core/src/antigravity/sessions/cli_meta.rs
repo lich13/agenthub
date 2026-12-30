@@ -1850,6 +1850,48 @@ fn offline_turn_event(
     }
 }
 
+/// The command line's own store: its index, the open sessions, and each
+/// conversation's database and transcripts. The desktop app keeps the state
+/// of a turn in memory, so its store has nothing to watch.
+pub(crate) fn notification_watch(paths: &AntigravityPaths) -> crate::watch::WatchList {
+    let mut list = crate::watch::WatchList::default();
+    let Some(store) = paths.cli_store() else {
+        list.depends_on(&paths.home);
+        return list;
+    };
+    list.root(&store.home);
+    for path in crate::watch::with_wal(&store.summaries_db()) {
+        list.index(path);
+    }
+    list.file(store.presence_dir());
+    let mut ids = BTreeSet::new();
+    for dir in [store.conversations_dir(), store.brain_dir()] {
+        list.depends_on(&dir);
+        ids.extend(
+            fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    let id = name.split('.').next()?;
+                    uuid::Uuid::parse_str(id).is_ok().then(|| id.to_owned())
+                }),
+        );
+    }
+    list.sessions(ids.into_iter().map(|id| {
+        let conversation = |suffix| store.conversations_dir().join(format!("{id}.{suffix}"));
+        let mut files = vec![
+            conversation("db"),
+            conversation("db-wal"),
+            conversation("pb"),
+        ];
+        files.extend(store.transcript_paths(&id));
+        files
+    }));
+    list
+}
+
 pub fn scan_offline_store(
     store: &AntigravityPaths,
     only: Option<&str>,
@@ -1908,6 +1950,33 @@ mod tests {
 
     fn pb_string(field: u64, val: &str) -> Vec<u8> {
         pb_bytes(field, val.as_bytes())
+    }
+
+    #[test]
+    fn the_command_line_store_is_watched_and_the_desktop_one_is_not() {
+        let root = std::env::temp_dir().join(format!("agenthub-ag-watch-{}", uuid::Uuid::new_v4()));
+        let paths = AntigravityPaths::offline_user_home(&root);
+        let id = "11111111-2222-4333-8444-555555555555";
+        let store = paths.cli_store().unwrap();
+        for home in [&paths.home, &store.home] {
+            fs::create_dir_all(home.join("conversations")).unwrap();
+            fs::write(home.join(format!("conversations/{id}.db")), "").unwrap();
+        }
+        let conversation = |name: &str| store.conversations_dir().join(format!("{id}.{name}"));
+        let mut expected = vec![
+            store.summaries_db(),
+            crate::file_stamp::wal_sidecar_path(&store.summaries_db()),
+            store.presence_dir(),
+            conversation("db"),
+            conversation("db-wal"),
+            conversation("pb"),
+        ];
+        expected.extend(store.transcript_paths(id));
+        assert_eq!(
+            notification_watch(&paths).files(),
+            expected.into_iter().collect()
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

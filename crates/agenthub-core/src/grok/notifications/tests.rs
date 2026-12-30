@@ -831,3 +831,38 @@ fn unreadable_or_missing_records_never_read_as_an_exit() {
     fs::write(session.dir.join("updates.jsonl"), "broken\n").unwrap();
     assert!(background_work(&session.paths, &session.id, &event).is_err());
 }
+
+#[test]
+fn a_change_reads_only_the_sessions_it_names() {
+    let (paths, id, dir) = fixture();
+    let other = dir.with_file_name(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&other).unwrap();
+    fs::write(dir.join("events.jsonl"), "").unwrap();
+    for name in ["summary.json", "events.jsonl", "updates.jsonl"] {
+        fs::copy(dir.join(name), other.join(name)).unwrap();
+    }
+    let registry = paths.home.join("active_sessions.json");
+    let root = paths.sessions().canonicalize().unwrap().join("%2Fwork");
+    let files = |dir: &std::path::Path| {
+        ["summary.json", "events.jsonl", "updates.jsonl"].map(|name| dir.join(name))
+    };
+    let main = files(&root.join(&id));
+    let mut expected = vec![registry.clone()];
+    expected.extend(main.clone());
+    expected.extend(files(&root.join(other.file_name().unwrap())));
+    assert_eq!(
+        notification_watch(&paths).files(),
+        expected.into_iter().collect()
+    );
+
+    let ids = |changed: &[PathBuf]| -> Vec<String> {
+        let scan = notification_changes(&paths, changed).unwrap();
+        assert_eq!(scan.errors, 0);
+        scan.streams.into_iter().map(|stream| stream.id).collect()
+    };
+    assert_eq!(ids(&main[1..]), [id]);
+    assert!(ids(&[registry]).is_empty());
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(ids(&main).is_empty());
+    fs::remove_dir_all(paths.home).unwrap();
+}

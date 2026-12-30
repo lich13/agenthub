@@ -19,16 +19,6 @@ pub struct NativeDelivery {
     pub event: NativeTurnEvent,
 }
 
-/// What one staging pass queued for delivery.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct NativeStaged {
-    pub queued: usize,
-    /// Event time of the oldest queued event that no Claude hook had already
-    /// queued for delivery. Hooks of the other providers stage through this
-    /// same table, so their events are never queued twice.
-    pub oldest_unhooked_ms: Option<i64>,
-}
-
 const IDLE_SCAN_HEARTBEAT_SECONDS: i64 = 300;
 
 fn identity_record(delivery: &NativeDelivery, identity: &str) -> Result<String> {
@@ -124,6 +114,41 @@ impl PanelDb {
         })
     }
 
+    /// Whether a scan of some sessions holds an event past their cursors, or
+    /// a session without one. Otherwise storing it would only move cursors
+    /// over records without events, which can wait for the next scan that
+    /// does hold one, or for the next complete scan.
+    pub fn native_scan_has_news(
+        &self,
+        provider: NativeProvider,
+        scan: &NativeScan,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex");
+        let mut read_cursor = conn.prepare_cached(
+            "SELECT identity,cursor FROM native_probe_streams WHERE provider=?1 AND session_key=?2",
+        )?;
+        for stream in &scan.streams {
+            let known = read_cursor
+                .query_row(params![provider.as_str(), stream.session_key], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?))
+                })
+                .optional()?;
+            // Antigravity changes the step at its cursor in place.
+            let seen = known.is_some_and(|(identity, cursor)| {
+                identity == stream.identity
+                    && cursor <= stream.record_count
+                    && stream.events.iter().all(|event| {
+                        event.position < cursor
+                            || (event.position == cursor && provider != NativeProvider::Antigravity)
+                    })
+            });
+            if !seen {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Queue events and advance cursors together. First enable baselines every
     /// existing stream; new streams also ignore records older than activation.
     /// Read configuration under the same transaction used by settings saves.
@@ -143,7 +168,6 @@ impl PanelDb {
             claude_hooks,
             full_scan,
         )
-        .map(|staged| staged.queued)
     }
 
     pub fn stage_native_notifications_with_precheck(
@@ -154,7 +178,7 @@ impl PanelDb {
         load_config: &(dyn Fn() -> Result<Config> + Sync),
         claude_hooks: bool,
         full_scan: bool,
-    ) -> Result<NativeStaged> {
+    ) -> Result<usize> {
         let instance = if claude_hooks {
             Some(self.notification_instance_id()?)
         } else {
@@ -196,7 +220,7 @@ impl PanelDb {
                         )?
                         .query_row([provider.as_str()], |r| r.get(0))?;
                     if !has_residual {
-                        return Ok(NativeStaged::default());
+                        return Ok(0);
                     }
                 }
             }
@@ -205,17 +229,16 @@ impl PanelDb {
         let config = &load_config()?;
         let enabled = provider.enabled(config);
         let prior = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT enabled,activated_ms,scanned_at FROM native_probe_providers WHERE provider=?1",
-                [provider.as_str()],
-                |r| {
-                    Ok((
-                        r.get::<_, bool>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2).unwrap_or(0),
-                    ))
-                },
-            )
+            )?
+            .query_row([provider.as_str()], |r| {
+                Ok((
+                    r.get::<_, bool>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2).unwrap_or(0),
+                ))
+            })
             .optional()?;
         let baseline = enabled && prior.is_none_or(|(was_enabled, _, _)| !was_enabled);
         let activated_ms = if baseline {
@@ -232,15 +255,16 @@ impl PanelDb {
                 OR (excluded.enabled AND abs(excluded.scanned_at-scanned_at)>=?7)",
             params![provider.as_str(), enabled, activated_ms, Self::now(), scan.streams.len(), scan.errors, IDLE_SCAN_HEARTBEAT_SECONDS])?;
         } else {
-            tx.execute("INSERT INTO native_probe_providers(provider,enabled,activated_ms,scanned_at,stream_count,error_count) VALUES(?1,?2,?3,0,0,0)
+            tx.prepare_cached("INSERT INTO native_probe_providers(provider,enabled,activated_ms,scanned_at,stream_count,error_count) VALUES(?1,?2,?3,0,0,0)
                 ON CONFLICT(provider) DO UPDATE SET enabled=excluded.enabled,activated_ms=excluded.activated_ms
-                WHERE enabled!=excluded.enabled OR activated_ms!=excluded.activated_ms", params![provider.as_str(),enabled,activated_ms])?;
+                WHERE enabled!=excluded.enabled OR activated_ms!=excluded.activated_ms")?
+                .execute(params![provider.as_str(), enabled, activated_ms])?;
         }
         if !enabled {
             tx.execute("UPDATE native_probe_deliveries SET status='skipped',ciphertext=NULL,nonce=NULL,updated_at=?2 WHERE provider=?1 AND status='pending'", params![provider.as_str(),Self::now()])?;
             tx.execute("UPDATE native_probe_deliveries SET ciphertext=NULL,nonce=NULL WHERE provider=?1 AND status!='delivering' AND ciphertext IS NOT NULL", [provider.as_str()])?;
             tx.commit()?;
-            return Ok(NativeStaged::default());
+            return Ok(0);
         }
         // Grok Bot messages and Antigravity CLI sessions joined notifications in
         // an upgrade. Each has one fixed cutoff: later empty scans must not move
@@ -278,8 +302,8 @@ impl PanelDb {
         // already made for its prompt and category, so a hook removed,
         // disabled, or replaced since then is not sent again. A database
         // without an instance has no hook claims.
-        let claim_instance = match &instance {
-            Some(instance) => Some(instance.clone()),
+        let claim_instance = match instance {
+            Some(instance) => Some(instance),
             None if provider == NativeProvider::Claude => tx
                 .query_row(
                     "SELECT value FROM settings WHERE key='notification_instance_id'",
@@ -289,7 +313,7 @@ impl PanelDb {
                 .optional()?,
             None => None,
         };
-        let mut staged = NativeStaged::default();
+        let mut staged = 0;
         if !scan.streams.is_empty() {
             let mut read_cursor = tx.prepare_cached("SELECT identity,cursor FROM native_probe_streams WHERE provider=?1 AND session_key=?2")?;
             let mut insert_delivery = tx.prepare_cached("INSERT OR IGNORE INTO native_probe_deliveries(event_key,provider,event_json,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)")?;
@@ -410,37 +434,13 @@ impl PanelDb {
                                 ciphertext,
                                 nonce
                             ])?;
-                            // The Claude hook queues its prompt under the same
-                            // key, or under the category of a permission prompt.
-                            let hooked = match (instance.as_deref(), event.prompt_id.as_deref()) {
-                                (Some(instance), Some(prompt))
-                                    if provider == NativeProvider::Claude =>
-                                {
-                                    let category = crate::native_probe::event_category(event);
-                                    hook_claimed.query_row(
-                                        params![
-                                            delivery.event_key,
-                                            stream.prompt_event_key(prompt, category, instance)
-                                        ],
-                                        |r| r.get::<_, bool>(0),
-                                    )?
-                                }
-                                _ => false,
-                            };
-                            if !hooked {
-                                staged.oldest_unhooked_ms = Some(
-                                    staged.oldest_unhooked_ms.map_or(event.timestamp_ms, |ms| {
-                                        ms.min(event.timestamp_ms)
-                                    }),
-                                );
-                            }
                         }
                         if inserted == 0 && (cursor_exempt || event.position > stream.settled_count)
                         {
                             touch_delivery.execute(params![delivery.event_key, now, now - 3600])?;
                         }
                         if status == "pending" {
-                            staged.queued += inserted;
+                            staged += inserted;
                         }
                     }
                 }
@@ -639,22 +639,25 @@ impl PanelDb {
     }
     pub fn claim_native_delivery(&self, key: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("db mutex");
-        Ok(conn.execute("UPDATE native_probe_deliveries SET status='delivering',updated_at=?2 WHERE event_key=?1 AND status='pending'",params![key,Self::now()])?==1)
+        let mut claim = conn.prepare_cached("UPDATE native_probe_deliveries SET status='delivering',updated_at=?2 WHERE event_key=?1 AND status='pending'")?;
+        Ok(claim.execute(params![key, Self::now()])? == 1)
     }
     /// Delivery confirmation and the visible Probe event commit atomically.
     pub fn finish_native_delivery(&self, delivery: &NativeDelivery, bark: Value) -> Result<()> {
         let mut conn = self.conn.lock().expect("db mutex");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let saved: Option<String> = tx.query_row(
-            "SELECT outcome_json FROM probe_notification_deliveries WHERE event_key=?1 AND channel='bark'",
-            [format!("native:{}", delivery.event_key)], |r| r.get(0)).optional()?.flatten();
+        let saved: Option<String> = tx.prepare_cached(
+            "SELECT outcome_json FROM probe_notification_deliveries WHERE event_key=?1 AND channel='bark'")?
+            .query_row([format!("native:{}", delivery.event_key)], |r| r.get(0)).optional()?.flatten();
         // Another sender may have advanced the durable queue while this caller was suspended.
         let bark = saved
             .map(|value| serde_json::from_str(&value))
             .transpose()?
             .unwrap_or(bark);
         let status = bark_outcome_terminal_status(&bark);
-        let changed=tx.execute("UPDATE native_probe_deliveries SET status=?2,ciphertext=NULL,nonce=NULL,updated_at=?3 WHERE event_key=?1 AND status='delivering'",params![delivery.event_key,status,Self::now()])?;
+        let changed = tx
+            .prepare_cached("UPDATE native_probe_deliveries SET status=?2,ciphertext=NULL,nonce=NULL,updated_at=?3 WHERE event_key=?1 AND status='delivering'")?
+            .execute(params![delivery.event_key, status, Self::now()])?;
         if changed > 0 {
             let summary = delivery.event.body.chars().take(240).collect::<String>();
             let payload = json!({"provider":delivery.provider,"session_key":delivery.session_key,"thread_id":delivery.thread_id,"turn_id":delivery.event.turn_id,"thread_title":delivery.title,"event_type":delivery.event.kind,"body_summary":summary,"body_source":"native_terminal_turn","bark":bark,"bark_status":status,"notification_event_key":format!("native:{}",delivery.event_key)});
@@ -1462,62 +1465,6 @@ mod tests {
     }
 
     #[test]
-    fn staging_reports_the_oldest_event_that_no_claude_hook_queued() {
-        let db = memory_db();
-        let config = config();
-        let stage = |provider, scan: &NativeScan, claude_hooks| {
-            db.stage_native_notifications_with_precheck(
-                provider,
-                scan,
-                None,
-                &|| Ok(config.clone()),
-                claude_hooks,
-                true,
-            )
-            .unwrap()
-        };
-        let now = jiff::Timestamp::now().as_millisecond() + 1000;
-        let event = |position: u64, prompt: &str, timestamp_ms: i64| NativeTurnEvent {
-            prompt_id: Some(prompt.into()),
-            position,
-            turn_id: format!("turn-{position}"),
-            kind: "completion".into(),
-            body: "Fixture reply".into(),
-            timestamp_ms,
-            background: false,
-        };
-        for provider in [NativeProvider::Grok, NativeProvider::Claude] {
-            assert_eq!(
-                stage(provider, &NativeScan::default(), false),
-                NativeStaged::default()
-            );
-        }
-        let mut grok = scan("grok", 2, now);
-        std::sync::Arc::make_mut(&mut grok.streams[0].events)[1].timestamp_ms = now - 5;
-        let staged = stage(NativeProvider::Grok, &grok, false);
-        assert_eq!(staged.queued, 2);
-        assert_eq!(staged.oldest_unhooked_ms, Some(now - 5));
-        // Events already queued, by a hook or an earlier scan, are not new.
-        assert_eq!(
-            stage(NativeProvider::Grok, &grok, false),
-            NativeStaged::default()
-        );
-
-        let mut claude = scan("claude", 0, now);
-        claude.streams[0].provider = NativeProvider::Claude;
-        claude.streams[0].record_count = 2;
-        claude.streams[0].settled_count = 2;
-        claude.streams[0].events =
-            vec![event(1, "hooked", now - 10), event(2, "missed", now)].into();
-        let instance = db.notification_instance_id().unwrap();
-        let hooked = claude.streams[0].prompt_event_key("hooked", "completion", &instance);
-        db.conn.lock().unwrap().execute("INSERT INTO probe_notification_deliveries(event_key,channel,status,created_ms,updated_ms) VALUES(?1,'bark','sent',0,0)", [format!("native:{hooked}")]).unwrap();
-        let staged = stage(NativeProvider::Claude, &claude, true);
-        assert_eq!(staged.queued, 2);
-        assert_eq!(staged.oldest_unhooked_ms, Some(now));
-    }
-
-    #[test]
     fn notification_counts_preserve_states_provider_order_and_zero_values() {
         let db = memory_db();
         let statuses = [
@@ -1598,6 +1545,36 @@ mod tests {
         db.sync_notification_channels_from_config(&|| Ok(config.clone()))
             .unwrap();
         assert!(db.due_notification_deliveries(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_partial_scan_is_news_only_with_an_event_past_its_cursor() {
+        let db = memory_db();
+        let mut config = config();
+        config.probe.notifications.notify_antigravity = true;
+        let now = jiff::Timestamp::now().as_millisecond();
+        for provider in [NativeProvider::Grok, NativeProvider::Antigravity] {
+            stage(&db, provider, &NativeScan::default(), &config);
+            let news = |scan: &NativeScan| db.native_scan_has_news(provider, scan).unwrap();
+            let first = scan("fixture-news", 1, now);
+            assert!(!news(&NativeScan::default()));
+            assert!(news(&first));
+            stage(&db, provider, &first, &config);
+            // Antigravity rewrites its last step, so it is always compared.
+            assert_eq!(news(&first), provider == NativeProvider::Antigravity);
+
+            // Records alone can wait, an event cannot.
+            let mut quiet = scan("fixture-news", 3, now);
+            quiet.streams[0].events = Default::default();
+            assert!(!news(&quiet));
+            assert!(news(&scan("fixture-news", 2, now)));
+            // A rewritten or replaced session starts over.
+            quiet.streams[0].record_count = 0;
+            assert!(news(&quiet));
+            quiet.streams[0].record_count = 3;
+            quiet.streams[0].identity = "replaced".into();
+            assert!(news(&quiet));
+        }
     }
 
     #[test]

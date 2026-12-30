@@ -1,5 +1,6 @@
 use super::*;
 use crate::api::test_support::{TestHttpResponse, TestHttpRouter};
+use crate::record_probe_event_with_bark;
 use reqwest::StatusCode;
 use serde_json::Value;
 use std::{
@@ -266,11 +267,11 @@ async fn failed_delivery_is_persisted_without_claiming_success_or_retrying_on_re
     fixture.question("call-a");
     let key = delivery_key(&fixture.event("call-a")).unwrap();
     run(&fixture.config, &fixture.db).await.unwrap();
-    let outcome: Value =
-        serde_json::from_str(&fixture.db.get_setting(&key).unwrap().unwrap()).unwrap();
-    assert_eq!(outcome["sent"], false);
-    assert_eq!(outcome["http_status"], 500);
-    assert_eq!(fixture.db.list_probe_events(10).unwrap().len(), 1);
+    assert!(fixture.db.get_setting(&key).unwrap().is_some());
+    let events = fixture.db.list_probe_events(10).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["bark"]["sent"], false);
+    assert_eq!(events[0].payload["bark"]["http_status"], 500);
     run(
         &fixture.config,
         &PanelDb::open_with_secret_box(
@@ -427,7 +428,7 @@ async fn parent_dir_permission_denial_preserves_markers_and_unreadable_bark_row_
     }
 
     // 2. Stage an unreadable Bark row under a different SecretBox key (with 0 valid pending Bark rows)
-    //    and verify `run_probe_error_monitor_once` still runs `async_question_monitor` for a new question.
+    //    and verify a wake-up of the monitor still runs `async_question_monitor` for a new question.
     let wrong_db = PanelDb::open_with_secret_box(
         fixture.root.join("panel.sqlite"),
         agenthub_core::crypto::SecretBox::from_key_material(&"99".repeat(32)).unwrap(),
@@ -450,15 +451,7 @@ async fn parent_dir_permission_denial_preserves_markers_and_unreadable_bark_row_
     monitor_config.probe.notifications.notify_dsh = false;
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     fixture.question("call-after-unreadable");
-    crate::run_probe_error_monitor_once(
-        &fixture.db,
-        &|| Ok(monitor_config.clone()),
-        &mut crate::provider_monitor::ScanSchedule::new(std::path::Path::new(
-            "/Users/example/config.toml",
-        )),
-    )
-    .await
-    .unwrap();
+    crate::monitor_start::wake_once(&monitor_config, &fixture.db).await;
     assert_eq!(
         fixture.requests.lock().unwrap().len(),
         2,

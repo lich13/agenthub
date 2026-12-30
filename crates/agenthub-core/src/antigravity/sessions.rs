@@ -55,6 +55,7 @@ mod background;
 pub use background::{offline_app_stream, offline_background_work, running_command_steps};
 mod cli_meta;
 pub(super) mod prompt;
+pub(crate) use cli_meta::notification_watch;
 pub use cli_meta::scan_offline_store;
 pub(crate) use cli_meta::{
     build_offline_stream_snapshot, inspect_conv_db_metadata, load_store_auxiliary_index_checked,
