@@ -237,13 +237,13 @@ fn archived_ids(index: &Value) -> Result<BTreeSet<String>> {
         .collect()
 }
 
-/// Reads the archive list for display and notifications. An index of another
-/// version or layout still answers; one that cannot be read costs the
-/// archived state, never the sessions themselves. Writers use [`registry`].
 fn archive_index(paths: &DshPaths) -> PathBuf {
     paths.home.join("storages/workspace.json")
 }
 
+/// Reads the archive list for display and notifications. An index of another
+/// version or layout still answers; one that cannot be read costs the
+/// archived state, never the sessions themselves. Writers use [`registry`].
 pub(super) fn archived(paths: &DshPaths) -> Archived {
     let path = archive_index(paths);
     if missing(&path) {
