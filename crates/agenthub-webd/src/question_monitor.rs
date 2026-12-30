@@ -74,10 +74,12 @@ pub(crate) fn delivery_key(event: &ProbeBuiltEvent) -> Option<String> {
 }
 
 /// All notification entrances re-read the authoritative native thread before sending.
+/// Only a first sighting must be fresh; a queued request stays valid until it is answered.
 pub(crate) fn prepare_event(
     config: &Config,
     db: &PanelDb,
     event: ProbeBuiltEvent,
+    first_sighting: bool,
 ) -> Result<ProbeBuiltEvent> {
     if !matches!(
         event.event_type.as_str(),
@@ -121,7 +123,8 @@ pub(crate) fn prepare_event(
         suppressed.suppression_reason = Some("feedback_notifications_disabled".into());
         return Ok(suppressed);
     };
-    if feedback.completed_at_ms <= since || !is_fresh(feedback.completed_at_ms) {
+    if feedback.completed_at_ms <= since || (first_sighting && !is_fresh(feedback.completed_at_ms))
+    {
         suppressed.suppression_reason = Some("feedback_before_baseline_or_stale".into());
         return Ok(suppressed);
     }
@@ -374,6 +377,10 @@ mod tests {
     fn mock_bark_server(expected: usize) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        (url, serve_bark(listener, expected))
+    }
+
+    fn serve_bark(listener: TcpListener, expected: usize) -> mpsc::Receiver<String> {
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             for _ in 0..expected {
@@ -405,7 +412,7 @@ mod tests {
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"code\":200}").unwrap();
             }
         });
-        (url, receiver)
+        receiver
     }
 
     #[tokio::test]
@@ -458,6 +465,92 @@ mod tests {
         assert_eq!(payload["title"], "Codex｜需要回复｜Feedback fixture");
         run(&fixture.config, &fixture.db).await.unwrap();
         assert!(requests.recv_timeout(Duration::from_millis(150)).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_question_outlasts_an_outage_and_an_answered_one_does_not() {
+        use crate::notification_delivery::{
+            codex_key, codex_with_claims, retry_pending_with_config,
+        };
+        for answered in [false, true] {
+            // The server drops the connection of the first attempt.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (ready, outage_over) = mpsc::channel();
+            thread::spawn(move || {
+                drop(listener.accept().unwrap());
+                ready.send(serve_bark(listener, 1)).unwrap();
+            });
+            let fixture = Fixture::new(url);
+            // The question was asked eleven minutes ago.
+            let asked_ms = jiff::Timestamp::now().as_millisecond() - 660_000;
+            fixture
+                .db
+                .set_setting(
+                    "probe_feedback_baseline",
+                    &json!({"enabled":true,"since_ms":asked_ms - 60_000}).to_string(),
+                )
+                .unwrap();
+            let rollout = fixture.config.codex.home.join("sessions/rollout.jsonl");
+            let question = "请确认测试结果。";
+            let asked_at = jiff::Timestamp::from_millisecond(asked_ms)
+                .unwrap()
+                .to_string();
+            let records = [
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-a"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final","content":[{"type":"output_text","text":question}]}}),
+                json!({"type":"event_msg","timestamp":asked_at,"payload":{"type":"task_complete","turn_id":"turn-a","status":"completed","last_agent_message":question}}),
+            ];
+            fs::write(
+                &rollout,
+                records.map(|record| format!("{record}\n")).concat(),
+            )
+            .unwrap();
+            let feedback = codex::rollout_pending_feedback(&rollout).unwrap().unwrap();
+            let event = event_for(
+                &fixture.config,
+                "main",
+                "Feedback fixture",
+                &rollout,
+                &feedback,
+            );
+            // Seen only now it would be too old, but this one was queued in time.
+            let first_seen = prepare_event(&fixture.config, &fixture.db, event.clone(), true);
+            assert_eq!(
+                first_seen.unwrap().suppression_reason.as_deref(),
+                Some("feedback_before_baseline_or_stale")
+            );
+            let load = || Ok(fixture.config.clone());
+            let timeout = Duration::from_secs(2);
+            let (_, _, outcome) =
+                codex_with_claims(&load, &fixture.db, &event, None, false, timeout)
+                    .await
+                    .unwrap();
+            assert_eq!(outcome.status.as_deref(), Some("waiting_retry"));
+            assert!(outcome.unreachable());
+            let requests = outage_over.recv().unwrap();
+
+            if answered {
+                let answer = json!({"type":"event_msg","payload":{"type":"user_message","turn_id":"turn-a","message":"已确认"}});
+                let mut file = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+                writeln!(file, "{answer}").unwrap();
+            }
+            rusqlite::Connection::open(fixture.db.path())
+                .unwrap()
+                .execute(
+                    "UPDATE probe_notification_deliveries SET next_ms=0,first_attempt_ms=?1",
+                    [asked_ms],
+                )
+                .unwrap();
+            retry_pending_with_config(&fixture.db, &load).await.unwrap();
+            let outcome = fixture
+                .db
+                .notification_delivery_outcome(&codex_key(&event))
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome["status"], if answered { "skipped" } else { "sent" });
+            assert_eq!(requests.try_recv().is_ok(), !answered);
+        }
     }
 
     #[tokio::test]

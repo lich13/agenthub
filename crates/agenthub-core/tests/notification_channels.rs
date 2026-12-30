@@ -1,6 +1,9 @@
 use agenthub_core::{
     config::Config,
-    db::{NewProbeErrorIncident, NewProbeEvent, NotificationLease, PanelDb},
+    db::{
+        NewProbeErrorIncident, NewProbeEvent, NotificationLease, PanelDb, NOTIFICATION_LIFETIME_MS,
+        NOTIFICATION_SOURCE_WAIT_MS,
+    },
     native_probe::NativeProvider,
     platform::PlatformKind,
     services::settings::PROBE_BARK_DEVICE_KEY_SETTING,
@@ -134,6 +137,18 @@ fn finish(db: &PanelDb, lease: &NotificationLease, outcome: &Value) -> Value {
         .expect("fixture lease must still own the delivery")
 }
 
+fn source_pending() -> Value {
+    json!({"sent":false,"skipped":false,"reason":"claude_identity_pending","error_category":"source_pending"})
+}
+
+/// Claims the delivery and gives it back because its source is not ready.
+fn defer(db: &PanelDb, key: &str) -> Value {
+    let lease = claim(db, key);
+    db.defer_notification_delivery(&lease, &source_pending())
+        .unwrap()
+        .expect("fixture lease must still own the delivery")
+}
+
 fn accepted() -> Value {
     json!({"sent":true,"skipped":false,"http_status":200,"retryable":false,"uncertain":false})
 }
@@ -146,6 +161,23 @@ fn expire_lease(fixture: &Fixture, key: &str) {
             [key],
         )
         .unwrap();
+}
+
+/// Moves a time of the delivery into the past.
+fn age(fixture: &Fixture, key: &str, column: &str, by_ms: i64) {
+    let changed = fixture
+        .connection()
+        .execute(
+            &format!("UPDATE probe_notification_deliveries SET {column}=?1 WHERE event_key=?2"),
+            params![Timestamp::now().as_millisecond() - by_ms, key],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+fn due_keys(db: &PanelDb) -> Vec<String> {
+    let due = db.due_notification_deliveries(100).unwrap();
+    due.into_iter().map(|job| job.event_key).collect()
 }
 
 fn stage(db: &PanelDb, fixture: &Fixture, key: &str) {
@@ -308,7 +340,7 @@ fn completed_bark_claims_survive_reopen_without_replay() {
 }
 
 #[test]
-fn transient_failures_use_fifteen_then_sixty_seconds_and_stop_after_three_attempts() {
+fn transient_failures_back_off_to_ten_minutes_and_outlast_any_number_of_attempts() {
     let fixture = Fixture::new();
     let db = fixture.open();
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
@@ -316,42 +348,40 @@ fn transient_failures_use_fifteen_then_sixty_seconds_and_stop_after_three_attemp
     for status in [408, 429, 500, 502, 503, 504] {
         let key = format!("transient-{status}");
         stage(&db, &fixture, &key);
-        for attempt in 1..=3 {
+        let delays = [
+            15_000, 60_000, 120_000, 300_000, 600_000, 600_000, 600_000, 600_000,
+        ];
+        for (attempt, base) in (1..).zip(delays) {
             let lease = claim(&db, &key);
             assert_eq!(lease.chunk_attempts, attempt);
             let before_finish = Timestamp::now().as_millisecond();
             let outcome = finish(&db, &lease, &http_failure(status));
             let after_finish = Timestamp::now().as_millisecond();
             let row = fixture.row(&key);
+            assert_eq!(row.status, "pending");
             assert_eq!(row.attempts as usize, attempt);
+            assert_eq!(outcome["status"], "waiting_retry");
             assert_eq!(outcome["attempts"], attempt);
             assert_eq!(outcome["request_count"], attempt);
             assert_eq!(outcome["confirmed_chunks"], 0);
-            assert!(db.claim_notification_delivery(&key).unwrap().is_none());
-            assert!(db.due_notification_deliveries(100).unwrap().is_empty());
-            if attempt < 3 {
-                let base = if attempt == 1 { 15_000 } else { 60_000 };
-                assert_eq!(row.status, "pending");
-                assert_eq!(outcome["status"], "waiting_retry");
-                assert_eq!(outcome["next_retry_ms"], row.next_ms);
-                assert!(row.has_ciphertext && row.has_nonce);
-                assert!(row.next_ms >= before_finish + base * 80 / 100);
-                assert!(row.next_ms <= after_finish + base * 120 / 100);
-                fixture.due_now(&key);
-                let due = db.due_notification_deliveries(100).unwrap();
-                assert_eq!(due.len(), 1);
-                assert_eq!(due[0].event_key, key);
-                assert_eq!(due[0].payload, payload());
-            } else {
-                assert_eq!(row.status, "failed");
-                assert_eq!(outcome["status"], "failed");
-                assert!(outcome["next_retry_ms"].is_null());
-                assert!(!row.has_ciphertext && !row.has_nonce);
-            }
+            assert_eq!(outcome["next_retry_ms"], row.next_ms);
             for private_field in ["retryable", "uncertain", "retry_after_ms"] {
                 assert!(outcome.get(private_field).is_none());
             }
+            assert!(row.has_ciphertext && row.has_nonce);
+            assert!(row.next_ms >= before_finish + base * 80 / 100);
+            assert!(row.next_ms <= after_finish + base * 120 / 100);
+            assert!(db.claim_notification_delivery(&key).unwrap().is_none());
+            assert!(db.due_notification_deliveries(100).unwrap().is_empty());
+            fixture.due_now(&key);
+            let due = db.due_notification_deliveries(100).unwrap();
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].event_key, key);
+            assert_eq!(due[0].payload, payload());
         }
+        let lease = claim(&db, &key);
+        assert_eq!(finish(&db, &lease, &accepted())["status"], "sent");
+        assert!(!fixture.row(&key).has_ciphertext);
     }
 }
 
@@ -409,14 +439,14 @@ fn permanent_failures_explicit_skips_and_unretryable_unknowns_stay_terminal() {
 }
 
 #[test]
-fn uncertain_attempts_retry_within_budget_and_end_unknown() {
+fn uncertain_attempts_retry_within_the_lifetime_and_end_unknown() {
     for reason in ["timeout", "network", "response_invalid"] {
         let fixture = Fixture::new();
         let db = fixture.open();
         db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
             .unwrap();
         stage(&db, &fixture, "uncertain-event");
-        for attempt in 1..=3 {
+        for _ in 1..=4 {
             let lease = claim(&db, "uncertain-event");
             let outcome = finish(
                 &db,
@@ -425,18 +455,18 @@ fn uncertain_attempts_retry_within_budget_and_end_unknown() {
                     "sent":false,"skipped":false,"retryable":true,"uncertain":true,"reason":reason
                 }),
             );
-            assert_eq!(
-                outcome["status"],
-                if attempt < 3 {
-                    "waiting_retry"
-                } else {
-                    "unknown"
-                }
-            );
+            assert_eq!(outcome["status"], "waiting_retry");
             fixture.due_now("uncertain-event");
         }
+        age(
+            &fixture,
+            "uncertain-event",
+            "first_attempt_ms",
+            NOTIFICATION_LIFETIME_MS,
+        );
+        assert!(due_keys(&db).is_empty());
         let row = fixture.row("uncertain-event");
-        assert_eq!(row.attempts, 3);
+        assert_eq!((row.status.as_str(), row.attempts), ("unknown", 4));
         assert!(!row.has_ciphertext && !row.has_nonce);
         drop(db);
         assert!(fixture
@@ -490,20 +520,25 @@ fn uncertainty_survives_later_rejections_and_resets_only_after_chunk_acceptance(
             fixture.due_now(key);
             let third = claim(&db, key);
             assert!(third.uncertain);
-            assert_eq!(finish(&db, &third, &http_failure(503))["status"], "unknown");
+            let rejected = json!({"sent":false,"retryable":false,"http_status":401});
+            assert_eq!(finish(&db, &third, &rejected)["status"], "unknown");
         }
     }
 }
 
 #[test]
-fn retry_after_is_a_floor_and_cannot_extend_the_ten_minute_deadline() {
+fn retry_after_is_a_floor_and_cannot_extend_the_deadline() {
     let fixture = Fixture::new();
     let db = fixture.open();
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
     for (key, retry_after_ms, expected) in [
-        ("server-delay", 120_000, "waiting_retry"),
-        ("server-delay-exceeds-deadline", 600_001, "failed"),
+        ("server-delay", 3_600_000, "waiting_retry"),
+        (
+            "server-delay-exceeds-deadline",
+            NOTIFICATION_LIFETIME_MS + 1,
+            "failed",
+        ),
     ] {
         stage(&db, &fixture, key);
         let lease = claim(&db, key);
@@ -533,25 +568,25 @@ fn lifetime_starts_at_first_claim_and_expired_pending_work_is_never_sent() {
         .unwrap();
     let key = "lifetime-event";
     stage(&db, &fixture, key);
-    fixture
-        .connection()
-        .execute(
-            "UPDATE probe_notification_deliveries SET created_ms=?1 WHERE event_key=?2",
-            params![Timestamp::now().as_millisecond() - 3_600_000, key],
-        )
-        .unwrap();
+    age(&fixture, key, "created_ms", 3 * 3_600_000);
     assert!(fixture.row(key).first_attempt_ms.is_none());
     let before = Timestamp::now().as_millisecond();
     let lease = claim(&db, key);
     let after = Timestamp::now().as_millisecond();
     let first = fixture.row(key).first_attempt_ms.unwrap();
     assert!((before..=after).contains(&first));
-    assert_eq!(lease.deadline_ms, first + 600_000);
+    assert_eq!(NOTIFICATION_LIFETIME_MS, 2 * 3_600_000);
+    assert_eq!(lease.deadline_ms, first + NOTIFICATION_LIFETIME_MS);
     finish(&db, &lease, &http_failure(503));
-    fixture.connection().execute(
-        "UPDATE probe_notification_deliveries SET first_attempt_ms=?1,next_ms=0 WHERE event_key=?2",
-        params![Timestamp::now().as_millisecond() - 600_000, key],
-    ).unwrap();
+    fixture.due_now(key);
+    age(
+        &fixture,
+        key,
+        "first_attempt_ms",
+        NOTIFICATION_LIFETIME_MS - 60_000,
+    );
+    assert_eq!(due_keys(&db), [key]);
+    age(&fixture, key, "first_attempt_ms", NOTIFICATION_LIFETIME_MS);
     assert!(db.claim_notification_delivery(key).unwrap().is_none());
     assert!(db.due_notification_deliveries(100).unwrap().is_empty());
     let row = fixture.row(key);
@@ -572,13 +607,12 @@ fn retry_is_not_scheduled_when_its_backoff_would_cross_the_deadline() {
         .unwrap();
     let key = "nearly-expired-event";
     stage(&db, &fixture, key);
-    fixture
-        .connection()
-        .execute(
-            "UPDATE probe_notification_deliveries SET first_attempt_ms=?1 WHERE event_key=?2",
-            params![Timestamp::now().as_millisecond() - 590_000, key],
-        )
-        .unwrap();
+    age(
+        &fixture,
+        key,
+        "first_attempt_ms",
+        NOTIFICATION_LIFETIME_MS - 10_000,
+    );
     let lease = claim(&db, key);
     let outcome = finish(&db, &lease, &http_failure(503));
     assert_eq!(outcome["status"], "failed");
@@ -597,6 +631,7 @@ fn expired_lease_is_recovered_after_restart_and_late_results_are_fenced() {
     let before_claim = Timestamp::now().as_millisecond();
     let old_lease = claim(&db, key);
     let after_claim = Timestamp::now().as_millisecond();
+    assert!(db.begin_notification_send(&old_lease).unwrap().is_some());
     let row = fixture.row(key);
     assert!((before_claim + 30_000..=after_claim + 30_000).contains(&row.lease_until_ms));
     let mut foreign = old_lease.clone();
@@ -628,6 +663,7 @@ fn expired_lease_is_recovered_after_restart_and_late_results_are_fenced() {
     assert_ne!(new_lease.owner, old_lease.owner);
     assert_eq!(new_lease.chunk_index, old_lease.chunk_index);
     assert_eq!(new_lease.chunk_attempts, 2);
+    assert!(new_lease.uncertain);
     assert_eq!(new_lease.deadline_ms, old_lease.deadline_ms);
     assert!(db
         .finish_notification_delivery(&old_lease, &accepted())
@@ -643,7 +679,7 @@ fn expired_lease_is_recovered_after_restart_and_late_results_are_fenced() {
 }
 
 #[test]
-fn only_an_active_owned_delivery_lease_has_remaining_time() {
+fn only_an_active_owned_delivery_lease_may_send() {
     for invalidation in [
         "foreign-owner",
         "expired-lease",
@@ -659,19 +695,14 @@ fn only_an_active_owned_delivery_lease_has_remaining_time() {
         stage(&db, &fixture, key);
         let mut lease = claim(&db, key);
         let remaining = db
-            .notification_delivery_lease_remaining_ms(&lease)
+            .begin_notification_send(&lease)
             .unwrap()
             .expect("a newly claimed lease must still be usable");
         assert!((1..=30_000).contains(&remaining));
         match invalidation {
             "foreign-owner" => lease.owner = "fixture-other-owner".into(),
             "expired-lease" => expire_lease(&fixture, key),
-            "expired-deadline" => {
-                fixture.connection().execute(
-                    "UPDATE probe_notification_deliveries SET first_attempt_ms=?1 WHERE event_key=?2",
-                    params![Timestamp::now().as_millisecond() - 600_000, key],
-                ).unwrap();
-            }
+            "expired-deadline" => age(&fixture, key, "first_attempt_ms", NOTIFICATION_LIFETIME_MS),
             "completed" => {
                 assert_eq!(finish(&db, &lease, &accepted())["status"], "sent");
             }
@@ -683,7 +714,7 @@ fn only_an_active_owned_delivery_lease_has_remaining_time() {
             _ => unreachable!(),
         }
         assert_eq!(
-            db.notification_delivery_lease_remaining_ms(&lease).unwrap(),
+            db.begin_notification_send(&lease).unwrap(),
             None,
             "{invalidation}"
         );
@@ -691,20 +722,24 @@ fn only_an_active_owned_delivery_lease_has_remaining_time() {
 }
 
 #[test]
-fn repeated_lease_expiry_consumes_attempts_and_keeps_the_final_result_unknown() {
+fn repeated_interrupted_sends_count_and_keep_the_final_result_unknown() {
     let fixture = Fixture::new();
     let db = fixture.open();
     db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
         .unwrap();
     let key = "repeated-interruption";
     stage(&db, &fixture, key);
-    for attempt in 1..=3 {
+    for attempt in 1..=4 {
         let lease = claim(&db, key);
         assert_eq!(lease.chunk_attempts, attempt);
+        assert!(db.begin_notification_send(&lease).unwrap().is_some());
         expire_lease(&fixture, key);
+        if attempt == 4 {
+            age(&fixture, key, "first_attempt_ms", NOTIFICATION_LIFETIME_MS);
+        }
         assert!(db.due_notification_deliveries(100).unwrap().is_empty());
         let row = fixture.row(key);
-        assert_eq!(row.status, if attempt < 3 { "pending" } else { "unknown" });
+        assert_eq!(row.status, if attempt < 4 { "pending" } else { "unknown" });
         assert_eq!(row.attempts as usize, attempt);
         fixture.due_now(key);
     }
@@ -764,6 +799,7 @@ fn interrupted_chunk_recovery_preserves_the_visible_delivery_progress() {
     .unwrap();
     let interrupted = claim(&db, key);
     assert_eq!(interrupted.chunk_index, 1);
+    assert!(db.begin_notification_send(&interrupted).unwrap().is_some());
     expire_lease(&fixture, key);
     drop(db);
 
@@ -833,10 +869,8 @@ fn expiration_and_channel_disable_clear_native_pending_counts() {
                 db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
                     .unwrap();
             } else {
-                fixture.connection().execute(
-                    "UPDATE probe_notification_deliveries SET first_attempt_ms=?1,next_ms=0 WHERE event_key=?2",
-                    params![Timestamp::now().as_millisecond() - 600_000, key],
-                ).unwrap();
+                fixture.due_now(&key);
+                age(&fixture, &key, "first_attempt_ms", NOTIFICATION_LIFETIME_MS);
                 assert!(db.due_notification_deliveries(100).unwrap().is_empty());
             }
             assert_eq!(fixture.row(&key).status, expected);
@@ -1307,7 +1341,7 @@ fn held_deliveries_wait_outside_the_queue_and_start_their_retry_window_on_releas
         .unwrap();
     assert_eq!(released.payload, updated);
     let lease = claim(&db, "held-000");
-    assert!(lease.deadline_ms > now + agenthub_core::db::NOTIFICATION_LIFETIME_MS - 1);
+    assert!(lease.deadline_ms > now + NOTIFICATION_LIFETIME_MS - 1);
     finish(&db, &lease, &accepted());
 
     assert!(db
@@ -1349,6 +1383,296 @@ fn a_hold_ends_with_its_channel_and_is_dropped_long_after_its_cap() {
     assert_eq!(fixture.row("at-cap").status, "skipped");
     assert!(db.held_notification_deliveries().unwrap().is_empty());
     assert!(db.due_notification_deliveries(10).unwrap().is_empty());
+}
+
+#[test]
+fn a_pending_source_is_checked_again_soon_without_counting_as_an_attempt() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
+        .unwrap();
+    let key = "pending-source";
+    stage(&db, &fixture, key);
+    for _ in 0..20 {
+        let before = Timestamp::now().as_millisecond();
+        let outcome = defer(&db, key);
+        let row = fixture.row(key);
+        assert_eq!(row.status, "pending");
+        assert_eq!((row.attempts, row.chunk_attempts), (0, 0));
+        assert_eq!(row.first_attempt_ms, None);
+        assert!(row.has_ciphertext && row.has_nonce);
+        assert!((before + 1_000..=before + 2_500).contains(&row.next_ms));
+        assert_eq!(outcome["status"], "waiting_retry");
+        assert_eq!(outcome["reason"], "claude_identity_pending");
+        assert_eq!(outcome["request_count"], 0);
+        assert!(db.claim_notification_delivery(key).unwrap().is_none());
+        fixture.due_now(key);
+    }
+
+    // The first real send starts the count and the lifetime.
+    let before = Timestamp::now().as_millisecond();
+    let lease = claim(&db, key);
+    assert_eq!(lease.chunk_attempts, 1);
+    assert!(lease.deadline_ms >= before + NOTIFICATION_LIFETIME_MS);
+    let failed = finish(&db, &lease, &http_failure(503));
+    assert_eq!(
+        (&failed["attempts"], &failed["request_count"]),
+        (&json!(1), &json!(1))
+    );
+    let first = fixture.row(key).first_attempt_ms.unwrap();
+    assert!(fixture.row(key).next_ms >= before + 12_000);
+
+    // A source that turns unreadable later keeps both.
+    fixture.due_now(key);
+    defer(&db, key);
+    let row = fixture.row(key);
+    assert_eq!((row.attempts, row.chunk_attempts), (1, 1));
+    assert_eq!(row.first_attempt_ms, Some(first));
+
+    fixture.due_now(key);
+    let mut foreign = claim(&db, key);
+    foreign.owner = "fixture-other-owner".into();
+    assert!(db
+        .defer_notification_delivery(&foreign, &source_pending())
+        .unwrap()
+        .is_none());
+    assert_eq!(fixture.row(key).status, "delivering");
+}
+
+#[test]
+fn a_source_wait_ends_after_ten_minutes_and_starts_over_with_a_release_or_a_send() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
+        .unwrap();
+    let staged_ago = |key: &str, by_ms| age(&fixture, key, "created_ms", by_ms);
+    let recheck = |key: &str| {
+        defer(&db, key);
+        fixture.due_now(key);
+        due_keys(&db)
+    };
+
+    stage(&db, &fixture, "nearly");
+    staged_ago("nearly", NOTIFICATION_SOURCE_WAIT_MS - 10_000);
+    assert_eq!(recheck("nearly"), ["nearly"]);
+    let lease = claim(&db, "nearly");
+    finish(&db, &lease, &accepted());
+
+    stage(&db, &fixture, "over");
+    staged_ago("over", NOTIFICATION_SOURCE_WAIT_MS);
+    assert!(recheck("over").is_empty());
+    let row = fixture.row("over");
+    assert_eq!((row.status.as_str(), row.attempts), ("failed", 0));
+    assert!(!row.has_ciphertext && !row.has_nonce);
+    let outcome = db.notification_delivery_outcome("over").unwrap().unwrap();
+    assert_eq!(outcome["status"], "failed");
+    assert_eq!(outcome["reason"], "claude_identity_pending");
+    assert!(outcome["next_retry_ms"].is_null());
+
+    // Released after two hours, the source still gets its whole wait.
+    let now = Timestamp::now().as_millisecond();
+    hold(&db, "held", now - 2 * 3_600_000);
+    staged_ago("held", 2 * 3_600_000);
+    assert!(db.release_held_notification("held", None).unwrap());
+    assert_eq!(recheck("held"), ["held"]);
+    let outcome = db.notification_delivery_outcome("held").unwrap().unwrap();
+    assert!(outcome["source_since_ms"].as_i64().unwrap() >= now);
+    drop(claim(&db, "held"));
+
+    // So does one that was ready for a send an outage has delayed since.
+    stage(&db, &fixture, "outage");
+    staged_ago("outage", 3_600_000);
+    let lease = claim(&db, "outage");
+    finish(&db, &lease, &http_failure(503));
+    age(&fixture, "outage", "first_attempt_ms", 3_600_000);
+    fixture.due_now("outage");
+    assert_eq!(recheck("outage"), ["outage"]);
+}
+
+#[test]
+fn an_interrupted_source_check_neither_counts_nor_makes_the_result_uncertain() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
+        .unwrap();
+    let key = "interrupted-check";
+    stage(&db, &fixture, key);
+    claim(&db, key);
+    expire_lease(&fixture, key);
+    drop(db);
+
+    let db = fixture.open();
+    assert!(due_keys(&db).is_empty());
+    let row = fixture.row(key);
+    assert_eq!((row.status.as_str(), row.attempts), ("pending", 0));
+    assert_eq!(row.first_attempt_ms, None);
+    fixture.due_now(key);
+    let lease = claim(&db, key);
+    assert_eq!((lease.chunk_attempts, lease.uncertain), (1, false));
+    let rejected = json!({"sent":false,"retryable":false,"http_status":401});
+    assert_eq!(finish(&db, &lease, &rejected)["status"], "failed");
+}
+
+#[test]
+fn only_the_sender_holding_the_claim_replaces_the_payload() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
+        .unwrap();
+    let key = "proven-later";
+    stage(&db, &fixture, key);
+    let lease = claim(&db, key);
+    let updated = json!({"request":{"title":"updated","body":FIXTURE_BODY}});
+    db.update_notification_payload(&lease, &updated).unwrap();
+    db.defer_notification_delivery(&lease, &source_pending())
+        .unwrap()
+        .unwrap();
+    db.update_notification_payload(&lease, &payload()).unwrap();
+    fixture.due_now(key);
+    assert_eq!(
+        db.due_notification_deliveries(100).unwrap()[0].payload,
+        updated
+    );
+}
+
+/// The statements with which v2.1.30 claims, recovers, and expires deliveries,
+/// so a machine that goes back to it can still work through this queue.
+mod v2_1_30 {
+    use super::*;
+
+    const LIFETIME_MS: i64 = 600_000;
+    const LEASE_MS: i64 = 30_000;
+
+    pub fn claim(conn: &Connection, key: &str, now: i64) -> rusqlite::Result<bool> {
+        let changed = conn.execute("UPDATE probe_notification_deliveries SET status='delivering',attempts=attempts+1,chunk_attempts=chunk_attempts+1,
+            first_attempt_ms=coalesce(first_attempt_ms,?3),lease_owner=?4,lease_until_ms=?3+?5,updated_ms=?3
+            WHERE event_key=?1 AND channel=?2 AND status='pending' AND queue_version=1 AND next_ms<=?3
+            AND chunk_attempts<3 AND ciphertext IS NOT NULL AND (first_attempt_ms IS NULL OR first_attempt_ms+?6>?3)",
+            params![key,"bark",now,"old-owner",LEASE_MS,LIFETIME_MS])?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        conn.query_row("SELECT chunk_index,chunk_count,chunk_attempts,attempts,first_attempt_ms,chunk_uncertain FROM probe_notification_deliveries WHERE event_key=?1 AND channel=?2",
+            params![key,"bark"], |r| {
+                r.get::<_, usize>(0)?;
+                r.get::<_, usize>(1)?;
+                r.get::<_, usize>(2)?;
+                r.get::<_, usize>(3)?;
+                r.get::<_, i64>(4)?;
+                r.get::<_, bool>(5)
+            })?;
+        conn.execute("UPDATE probe_notification_deliveries SET outcome_json=json_set(coalesce(outcome_json,'{}'),
+            '$.sent',json('false'),'$.skipped',json('false'),'$.status','retrying',
+            '$.attempts',chunk_attempts,'$.request_count',attempts,'$.chunk_count',chunk_count,
+            '$.confirmed_chunks',chunk_index,'$.next_retry_ms',NULL)
+            WHERE event_key=?1 AND channel=?2",params![key,"bark"])?;
+        Ok(true)
+    }
+
+    pub fn due(conn: &Connection, now: i64) -> rusqlite::Result<Vec<String>> {
+        let interrupted: Vec<(String, String, usize, i64)> = {
+            let mut stmt = conn.prepare("SELECT event_key,channel,chunk_attempts,first_attempt_ms FROM probe_notification_deliveries
+                WHERE queue_version=1 AND status='delivering' AND lease_until_ms<=?1")?;
+            let rows = stmt
+                .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (key, channel, attempt, first) in interrupted {
+            let next = now + 60_000;
+            let retry = attempt < 3 && next < first + LIFETIME_MS;
+            conn.execute("UPDATE probe_notification_deliveries SET status=?3,lease_owner=NULL,lease_until_ms=0,next_ms=?4,chunk_uncertain=1,
+                outcome_json=json_set(?5,'$.request_count',attempts,'$.chunk_count',chunk_count,'$.confirmed_chunks',chunk_index),
+                updated_ms=?7,ciphertext=CASE WHEN ?6 THEN ciphertext ELSE NULL END,nonce=CASE WHEN ?6 THEN nonce ELSE NULL END
+                WHERE event_key=?1 AND channel=?2",params![key,channel,if retry {"pending"} else {"unknown"},next,
+                json!({"sent":false,"skipped":false,"status":if retry {"waiting_retry"}else{"unknown"},"reason":"delivery_interrupted_outcome_unknown","error_category":"network","attempts":attempt,"next_retry_ms":if retry {Some(next)}else{None}}).to_string(),retry,now])?;
+        }
+        conn.prepare("UPDATE probe_notification_deliveries SET status=CASE WHEN chunk_uncertain=1 THEN 'unknown' ELSE 'failed' END,ciphertext=NULL,nonce=NULL,lease_owner=NULL,lease_until_ms=0,updated_ms=?1,
+            outcome_json=json_set(coalesce(outcome_json,'{}'),'$.sent',json('false'),'$.status',CASE WHEN chunk_uncertain=1 THEN 'unknown' ELSE 'failed' END,'$.reason','retry_deadline_exceeded','$.next_retry_ms',NULL)
+            WHERE queue_version=1 AND status='pending' AND first_attempt_ms+?2<=?1 RETURNING event_key")?
+            .query_map(params![now,LIFETIME_MS], |row| row.get::<_,String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        conn.prepare("SELECT event_key,ciphertext,nonce FROM probe_notification_deliveries WHERE channel='bark' AND queue_version=1 AND status='pending'
+            AND next_ms<=?1 AND chunk_attempts<3 AND ciphertext IS NOT NULL ORDER BY created_ms,event_key LIMIT ?2")?
+            .query_map(params![now, 10], |r| {
+                r.get::<_, Vec<u8>>(1)?;
+                r.get::<_, Vec<u8>>(2)?;
+                r.get(0)
+            })?
+            .collect()
+    }
+}
+
+#[test]
+fn v2_1_30_works_through_every_state_this_version_leaves() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    db.sync_notification_channels_from_config(&|| Ok(fixture.config.clone()))
+        .unwrap();
+    let now = Timestamp::now().as_millisecond();
+    for key in [
+        "checking", "sending", "failing", "outage", "over", "queued", "ready", "sent", "skipped",
+        "waiting",
+    ] {
+        stage(&db, &fixture, key);
+    }
+    hold(&db, "held", now);
+    hold(&db, "released", now);
+    assert!(db.release_held_notification("released", None).unwrap());
+    let fail = |key: &str, times: usize| {
+        for _ in 0..times {
+            fixture.due_now(key);
+            let lease = claim(&db, key);
+            finish(&db, &lease, &http_failure(503));
+        }
+        fixture.due_now(key);
+    };
+    fail("failing", 1);
+    fail("outage", 5);
+    fail("over", 1);
+    age(&fixture, "over", "first_attempt_ms", 3_600_000);
+    defer(&db, "waiting");
+    fixture.due_now("waiting");
+    // Its source turned unreadable after a real send.
+    fail("ready", 1);
+    defer(&db, "ready");
+    fixture.due_now("ready");
+    finish(&db, &claim(&db, "sent"), &accepted());
+    finish(
+        &db,
+        &claim(&db, "skipped"),
+        &json!({"sent":false,"skipped":true}),
+    );
+    claim(&db, "checking");
+    let sending = claim(&db, "sending");
+    assert!(db.begin_notification_send(&sending).unwrap().is_some());
+    drop(db);
+
+    let conn = fixture.connection();
+    let claimable = ["failing", "queued", "ready", "released", "waiting"];
+    let now = Timestamp::now().as_millisecond();
+    let mut due = v2_1_30::due(&conn, now).unwrap();
+    due.sort_unstable();
+    assert_eq!(due, claimable);
+    assert_eq!(fixture.row("over").status, "failed");
+    for key in claimable {
+        assert!(v2_1_30::claim(&conn, key, now).unwrap(), "{key}");
+    }
+    for key in ["held", "outage", "over", "sent", "skipped", "sending"] {
+        assert!(!v2_1_30::claim(&conn, key, now).unwrap(), "{key}");
+    }
+
+    // Every claim of either version expires.
+    let later = now + 31_000;
+    assert!(v2_1_30::due(&conn, later).unwrap().is_empty());
+    for key in claimable.into_iter().chain(["checking", "sending"]) {
+        assert_eq!(fixture.row(key).status, "pending", "{key}");
+    }
+    let end = now + 600_001;
+    v2_1_30::due(&conn, end).unwrap();
+    assert_eq!(fixture.row("outage").status, "failed");
+    assert_eq!(fixture.row("sending").status, "unknown");
+    assert_eq!(fixture.row("held").status, "held");
 }
 
 fn history(fixture: &Fixture) -> Vec<(String, String, Value)> {

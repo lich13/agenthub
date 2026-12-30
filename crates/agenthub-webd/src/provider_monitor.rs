@@ -350,14 +350,18 @@ pub(crate) async fn deliver_pending(
         // One unreadable source must not hold back the other notifications.
         let provider = delivery.provider.as_str();
         let (key, event_ms) = (delivery.event_key.clone(), delivery.event.timestamp_ms);
-        if let Err(error) = deliver_one(load_config, config, db, delivery).await {
-            tracing::warn!(
-                provider,
-                "native notification delivery failed: {}",
-                super::safe_probe_monitor_error(&error.to_string())
-            );
-            if jiff::Timestamp::now().as_millisecond() - event_ms > UNREADABLE_LIFETIME_MS {
-                db.skip_unclaimed_native_delivery(&key)?;
+        match deliver_one(load_config, config, db, delivery).await {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    provider,
+                    "native notification delivery failed: {}",
+                    super::safe_probe_monitor_error(&error.to_string())
+                );
+                if jiff::Timestamp::now().as_millisecond() - event_ms > UNREADABLE_LIFETIME_MS {
+                    db.skip_unclaimed_native_delivery(&key)?;
+                }
             }
         }
     }
@@ -366,13 +370,14 @@ pub(crate) async fn deliver_pending(
 
 /// Everything that reads the source comes before the claim: until then an
 /// error leaves the event pending for the next tick. After it the delivery
-/// queue owns the retries.
+/// queue owns the retries. Returns whether the push server was unreachable,
+/// which leaves the remaining events pending as well.
 async fn deliver_one(
     load_config: &ConfigLoader<'_>,
     config: &Config,
     db: &PanelDb,
     mut delivery: agenthub_core::db::NativeDelivery,
-) -> Result<()> {
+) -> Result<bool> {
     let enabled = delivery.provider.enabled(config)
         && delivery
             .provider
@@ -381,10 +386,10 @@ async fn deliver_one(
     {
         use agenthub_core::claude::ClaudeHandover;
         match notification_delivery::claude_handover(db, &delivery).await {
-            Ok(ClaudeHandover::Wait) => return Ok(()),
+            Ok(ClaudeHandover::Wait) => return Ok(false),
             Ok(ClaudeHandover::Superseded) => {
                 if db.skip_unclaimed_native_delivery(&delivery.event_key)? {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             Ok(state) => delivery.event.background = state == ClaudeHandover::Hold,
@@ -394,11 +399,13 @@ async fn deliver_one(
     }
     let prepared = notification_delivery::prepare_native(load_config, db, &delivery).await?;
     if !db.claim_native_delivery(&delivery.event_key)? {
-        return Ok(());
+        return Ok(false);
     }
     let outcome =
         notification_delivery::native(load_config, db, &prepared, Duration::from_secs(8)).await?;
-    db.finish_native_delivery(&delivery, serde_json::to_value(outcome)?)
+    let unreachable = outcome.unreachable();
+    db.finish_native_delivery(&delivery, serde_json::to_value(outcome)?)?;
+    Ok(unreachable)
 }
 
 pub(super) async fn scan(provider: NativeProvider) -> Result<NativeScan> {
@@ -1200,6 +1207,63 @@ mod tests {
             assert_eq!(db.list_probe_events(10).unwrap().len(), 1);
             let _ = std::fs::remove_dir_all(sandbox_root);
         }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_server_leaves_later_events_unclaimed_for_the_next_round() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut config, sandbox_root) = sandboxed_test_config();
+        config.probe.notifications.enabled = true;
+        config.probe.notifications.server_url =
+            format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let grok_root = sandbox_root.join("grok");
+        let _env =
+            crate::api::test_support::AsyncEnvGuard::set_many(&[("GROK_HOME", &grok_root)]).await;
+        let db = PanelDb::open_with_secret_box(
+            ":memory:",
+            agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        db.set_secret_setting_bytes("probe_bark_device_key", b"fixture-device")
+            .unwrap();
+        let load = || Ok(config.clone());
+        let stage = |scan: &NativeScan| {
+            db.stage_native_notifications_from_config(
+                NativeProvider::Grok,
+                scan,
+                &load,
+                false,
+                true,
+            )
+            .unwrap()
+        };
+        stage(&NativeScan::default());
+        let first = crate::api::test_support::write_grok_notification_fixture(
+            &grok_root,
+            "completion",
+            "Fixture reply",
+            jiff::Timestamp::now().as_millisecond() + 1000,
+        );
+        let id = &first.streams[0].id;
+        let other = "00000000-0000-4000-8000-000000000004";
+        let sessions = grok_root.join("sessions/workspace");
+        std::fs::create_dir(sessions.join(other)).unwrap();
+        for file in ["summary.json", "events.jsonl", "updates.jsonl"] {
+            let text = std::fs::read_to_string(sessions.join(id).join(file)).unwrap();
+            std::fs::write(sessions.join(other).join(file), text.replace(id, other)).unwrap();
+        }
+        let scan = native_probe::scan(NativeProvider::Grok).unwrap();
+        assert_eq!(stage(&scan), 2);
+        for left in [1, 0] {
+            deliver_pending(&load, &db, None, None).await.unwrap();
+            let (pending, _) = db
+                .pending_native_deliveries_with_retired(100, None)
+                .unwrap();
+            assert_eq!(pending.len(), left);
+            assert_eq!(db.list_probe_events(10).unwrap().len(), 2 - left);
+        }
+        let _ = std::fs::remove_dir_all(sandbox_root);
     }
 
     #[tokio::test]

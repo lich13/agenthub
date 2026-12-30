@@ -21,7 +21,7 @@ mod notification_channels;
 pub use native_probe::{NativeDelivery, NativeStaged};
 pub use notification_channels::{
     notification_retry_delay_ms, CodexStage, NotificationDelivery, NotificationLease,
-    NOTIFICATION_LIFETIME_MS,
+    NOTIFICATION_LIFETIME_MS, NOTIFICATION_SOURCE_WAIT_MS,
 };
 
 pub(crate) fn table_columns(

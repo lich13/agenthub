@@ -1,7 +1,7 @@
 use super::*;
 use crate::api::test_support::{spawn_http_server_on, TestHttpRequest, TestHttpResponse};
 use agenthub_core::{
-    db::NewProbeEvent,
+    db::{NewProbeEvent, NOTIFICATION_LIFETIME_MS, NOTIFICATION_SOURCE_WAIT_MS},
     native_probe::{NativeProvider, NativeTurnEvent},
     platform::PlatformKind,
 };
@@ -31,7 +31,7 @@ async fn native(
 }
 
 async fn current(config: &Config, db: &PanelDb, candidate: &Candidate) -> bool {
-    source_state(config, db, candidate, true).await == SourceState::Current
+    source_state(config, db, &mut candidate.clone(), true).await == SourceState::Current
 }
 
 async fn retry_pending(config: &Config, db: &PanelDb) -> Result<()> {
@@ -318,6 +318,71 @@ impl Fixture {
                 [key],
             )
             .unwrap();
+    }
+
+    /// Moves a time of the delivery into the past.
+    fn age(&self, key: &str, field: &str, by_ms: i64) {
+        let past = Timestamp::now().as_millisecond() - by_ms;
+        let set = if field.starts_with('$') {
+            format!("outcome_json=json_set(outcome_json,'{field}',?1)")
+        } else {
+            format!("{field}=?1")
+        };
+        let changed = self
+            .connection()
+            .execute(
+                &format!("UPDATE probe_notification_deliveries SET {set} WHERE event_key=?2"),
+                params![past, key],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    /// Counted attempts and requests of the delivery.
+    fn attempts(&self, key: &str) -> (usize, usize) {
+        self.connection()
+            .query_row(
+                "SELECT chunk_attempts,attempts FROM probe_notification_deliveries WHERE event_key=?1",
+                [key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    fn reopen(&self) -> PanelDb {
+        PanelDb::open_with_secret_box(
+            self.db.path(),
+            agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// Stages completions of the fixture turn as if the service had stopped
+    /// before their first send.
+    fn stage_events<const N: usize>(&self, names: [&str; N]) -> [String; N] {
+        names.map(|name| {
+            let mut event = self.event();
+            event.dedupe_key = name.into();
+            let candidate = queued_candidate(
+                &self.config,
+                &self.db,
+                Source::Codex {
+                    original_body: None,
+                    event: Box::new(event.clone()),
+                    fingerprint: codex_fingerprint(&self.config, &event).unwrap(),
+                },
+                self.request(),
+                self.event_ms(),
+            )
+            .unwrap();
+            let key = codex_key(&event);
+            let payload = serde_json::to_value(&candidate).unwrap();
+            assert!(self
+                .db
+                .stage_notification_delivery(&key, candidate.event_ms, &payload)
+                .unwrap());
+            key
+        })
     }
 
     fn status(&self, key: &str) -> String {
@@ -651,7 +716,7 @@ async fn an_initial_lease_claimed_elsewhere_stays_retrying_at_repeated_entrances
         Source::Codex {
             original_body: None,
             event: Box::new(event.clone()),
-            fingerprint: codex_fingerprint(&fixture.config, &event),
+            fingerprint: codex_fingerprint(&fixture.config, &event).unwrap(),
         },
         fixture.request(),
         fixture.event_ms(),
@@ -830,7 +895,7 @@ async fn bark_native_events_require_live_claude_evidence_and_do_not_replay() {
 }
 
 #[tokio::test]
-async fn grok_retry_rechecks_read_errors_recovery_and_obsolete_turns_with_existing_budget() {
+async fn grok_retry_rechecks_read_errors_recovery_and_obsolete_turns() {
     for resolution in ["recover", "changed", "unreadable"] {
         let fixture = Fixture::new().await;
         let grok_root = fixture.root.join("grok");
@@ -873,8 +938,11 @@ async fn grok_retry_rechecks_read_errors_recovery_and_obsolete_turns_with_existi
         fixture.due_now(&key);
         retry_pending(&fixture.config, &fixture.db).await.unwrap();
         assert_eq!(fixture.status(&key), "pending");
+        assert_eq!(fixture.attempts(&key), (1, 1));
         assert_eq!(fixture.bark.count(), 1);
-        if resolution != "unreadable" {
+        if resolution == "unreadable" {
+            fixture.age(&key, "$.source_since_ms", NOTIFICATION_SOURCE_WAIT_MS);
+        } else {
             fs::remove_dir(&path).unwrap();
             fs::rename(&saved, &path).unwrap();
             if resolution == "changed" {
@@ -941,7 +1009,7 @@ async fn invalid_bark_acknowledgement_is_retried_and_recovers_after_restart() {
 }
 
 #[tokio::test]
-async fn explicit_transient_failures_are_retried_at_most_three_times_across_restart() {
+async fn explicit_transient_failures_are_retried_across_restart_until_the_lifetime_ends() {
     for status in [408, 429, 500, 502, 503, 504] {
         let fixture = Fixture::new().await;
         fixture.bark.reply(Reply::json(
@@ -949,7 +1017,9 @@ async fn explicit_transient_failures_are_retried_at_most_three_times_across_rest
             json!({"error":"fixture temporary rejection"}),
         ));
         let event = fixture.event();
-        assert!(codex_fingerprint(&fixture.config, &event).is_some());
+        assert!(codex_fingerprint(&fixture.config, &event)
+            .unwrap()
+            .is_some());
         let key = codex_key(&event);
         let (_, _, first) = codex_with_claims(
             &|| Ok(fixture.config.clone()),
@@ -966,16 +1036,16 @@ async fn explicit_transient_failures_are_retried_at_most_three_times_across_rest
         assert_eq!(fixture.status(&key), "pending");
         retry_pending(&fixture.config, &fixture.db).await.unwrap();
         assert_eq!(fixture.bark.count(), 1);
-        for attempt in 2..=3 {
+        for attempt in 2..=5 {
             fixture.due_now(&key);
-            let reopened = PanelDb::open_with_secret_box(
-                fixture.db.path(),
-                agenthub_core::crypto::SecretBox::from_key_material(&"11".repeat(32)).unwrap(),
-            )
-            .unwrap();
+            let reopened = fixture.reopen();
             retry_pending(&fixture.config, &reopened).await.unwrap();
             assert_eq!(fixture.bark.count(), attempt);
+            assert_eq!(fixture.status(&key), "pending");
         }
+        fixture.due_now(&key);
+        fixture.age(&key, "first_attempt_ms", NOTIFICATION_LIFETIME_MS);
+        retry_pending(&fixture.config, &fixture.db).await.unwrap();
         assert_eq!(fixture.status(&key), "failed");
         fixture.assert_payload_cleared(&key);
         fixture.due_now(&key);
@@ -993,7 +1063,7 @@ async fn explicit_transient_failures_are_retried_at_most_three_times_across_rest
         assert!(!dup_claimed && !duplicate.sent && duplicate.skipped);
         assert_eq!(duplicate.reason.as_deref(), Some("dedupe"));
         assert_eq!(fixture.status(&key), "failed");
-        assert_eq!(fixture.bark.count(), 3);
+        assert_eq!(fixture.bark.count(), 5);
         let requests = fixture.bark.requests();
         let id = requests[0].body["id"].as_str().unwrap();
         assert!(!id.is_empty());
@@ -1239,7 +1309,7 @@ async fn retry_reloads_configuration_after_source_validation_before_sending() {
             Source::Codex {
                 original_body: None,
                 event: Box::new(event.clone()),
-                fingerprint: codex_fingerprint(&fixture.config, &event),
+                fingerprint: codex_fingerprint(&fixture.config, &event).unwrap(),
             },
             fixture.request(),
             fixture.event_ms(),
@@ -1480,6 +1550,15 @@ async fn retry_after_headers_reach_the_persistent_schedule() {
     assert!((before + 120_000..=after + 120_000).contains(&outcome.next_retry_ms.unwrap()));
     retry_pending(&fixture.config, &fixture.db).await.unwrap();
     assert_eq!(fixture.bark.count(), 1);
+    // A delay past the delivery's lifetime ends it.
+    fixture.bark.reply(
+        Reply::json(StatusCode::TOO_MANY_REQUESTS, json!({"code":429}))
+            .header("Retry-After", "7201"),
+    );
+    let mut late = fixture.event();
+    late.dedupe_key = "fixture-late".into();
+    let late = deliver_codex(&fixture, &late).await;
+    assert_eq!(late.status.as_deref(), Some("failed"));
 
     let date = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(120))
         .strftime("%a, %d %b %Y %T +0000")
@@ -1575,7 +1654,7 @@ async fn refused_loopback_connection_is_retryable_and_has_only_a_safe_category()
 }
 
 #[tokio::test]
-async fn invalid_acknowledgements_exhaust_to_unknown_and_do_not_replay() {
+async fn invalid_acknowledgements_end_unknown_with_the_lifetime_and_do_not_replay() {
     let fixture = Fixture::new().await;
     let mut invalid = Reply::bark();
     invalid.body = b"fixture invalid acknowledgement".to_vec();
@@ -1592,11 +1671,15 @@ async fn invalid_acknowledgements_exhaust_to_unknown_and_do_not_replay() {
     )
     .await
     .unwrap();
-    for attempt in 2..=3 {
+    for attempt in 2..=4 {
         fixture.due_now(&key);
         retry_pending(&fixture.config, &fixture.db).await.unwrap();
         assert_eq!(fixture.bark.count(), attempt);
+        assert_eq!(fixture.status(&key), "pending");
     }
+    fixture.due_now(&key);
+    fixture.age(&key, "first_attempt_ms", NOTIFICATION_LIFETIME_MS);
+    retry_pending(&fixture.config, &fixture.db).await.unwrap();
     assert_eq!(fixture.status(&key), "unknown");
     fixture.assert_payload_cleared(&key);
     fixture.bark.reply(Reply::bark());
@@ -1617,7 +1700,7 @@ async fn invalid_acknowledgements_exhaust_to_unknown_and_do_not_replay() {
     )
     .await
     .unwrap();
-    assert_eq!(fixture.bark.count(), 3);
+    assert_eq!(fixture.bark.count(), 4);
 }
 
 #[tokio::test]
@@ -1637,7 +1720,7 @@ async fn segmented_delivery_resumes_after_restart_without_repeating_confirmed_ch
         Source::Codex {
             original_body: None,
             event: Box::new(event.clone()),
-            fingerprint: codex_fingerprint(&fixture.config, &event),
+            fingerprint: codex_fingerprint(&fixture.config, &event).unwrap(),
         },
         fixture.request(),
         fixture.event_ms(),
@@ -2137,7 +2220,7 @@ async fn run_large_source_proof_keeps_retry_and_detects_rewrites(min_bytes: u64)
         file.write_all(&block).unwrap();
     }
     let event = fixture.event();
-    let proof = codex_fingerprint(&fixture.config, &event).unwrap();
+    let proof = codex_fingerprint(&fixture.config, &event).unwrap().unwrap();
     fixture.bark.reply(Reply::json(
         StatusCode::SERVICE_UNAVAILABLE,
         json!({"code":503}),
@@ -2191,6 +2274,128 @@ async fn explicit_bark_test_remains_available_when_probe_is_off() {
     let outcome = test(&path, &fixture.db).await.unwrap();
     assert!(!outcome.sent && outcome.skipped);
     assert_eq!(fixture.bark.count(), 1);
+}
+
+#[tokio::test]
+async fn an_explicit_test_ends_early_and_leaves_the_rest_of_the_queue_alone() {
+    let fixture = Fixture::new().await;
+    let unavailable = Reply::json(StatusCode::SERVICE_UNAVAILABLE, json!({"code":503}));
+    let load = || Ok(fixture.config.clone());
+    let staged = |key: &str, age_ms: i64| {
+        let candidate = queued_candidate(
+            &fixture.config,
+            &fixture.db,
+            Source::Test,
+            fixture.request(),
+            Timestamp::now().as_millisecond() - age_ms,
+        )
+        .unwrap();
+        let payload = serde_json::to_value(&candidate).unwrap();
+        assert!(fixture
+            .db
+            .stage_notification_delivery(key, Timestamp::now().as_millisecond(), &payload)
+            .unwrap());
+        candidate
+    };
+    fixture.bark.reply(unavailable.clone());
+    let candidate = staged("test:attempts", 0);
+    for expected in ["waiting_retry", "waiting_retry", "failed"] {
+        fixture.due_now("test:attempts");
+        let outcome = process(
+            &load,
+            &fixture.db,
+            "test:attempts",
+            &candidate,
+            REQUEST_TIMEOUT,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status.as_deref(), Some(expected));
+    }
+    fixture.assert_payload_cleared("test:attempts");
+    // The monitor may pick up what a stopped job left.
+    staged("test:left", TEST_LIFETIME_MS);
+    retry_pending(&fixture.config, &fixture.db).await.unwrap();
+    assert_eq!(fixture.status("test:left"), "failed");
+
+    let [other] = fixture.stage_events(["fixture-other"]);
+    let path = fixture.root.join("config.toml");
+    fs::write(&path, toml::to_string(&fixture.config).unwrap()).unwrap();
+    let asked = fixture.bark.count();
+    fixture.bark.replies(vec![unavailable]);
+    fixture.bark.reply(Reply::bark());
+    let connection = fixture.connection();
+    let hurry = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            connection
+                .execute(
+                    "UPDATE probe_notification_deliveries SET next_ms=0 WHERE status='pending' AND event_key LIKE 'test:%'",
+                    [],
+                )
+                .unwrap();
+        }
+    };
+    let outcome = tokio::select! {
+        outcome = test(&path, &fixture.db) => outcome.unwrap(),
+        () = hurry => unreachable!(),
+    };
+    assert!(outcome.sent);
+    assert_eq!(fixture.bark.count(), asked + 2);
+    assert_eq!(fixture.status(&other), "pending");
+    assert_eq!(fixture.attempts(&other), (0, 0));
+}
+
+#[tokio::test]
+async fn one_failing_delivery_does_not_hold_back_the_rest_of_its_round() {
+    let fixture = Fixture::new().await;
+    let keys = fixture.stage_events(["fixture-first", "fixture-second"]);
+    let loads = std::sync::atomic::AtomicUsize::new(0);
+    // The round loads the configuration once itself; the next load is the
+    // first delivery's.
+    let load = || {
+        let count = loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        anyhow::ensure!(count != 1, "fixture configuration error");
+        Ok(fixture.config.clone())
+    };
+    retry_pending_with_config(&fixture.db, &load).await.unwrap();
+    assert_eq!(fixture.status(&keys[0]), "pending");
+    assert_eq!(fixture.attempts(&keys[0]), (0, 0));
+    assert_eq!(fixture.status(&keys[1]), "sent");
+    retry_pending(&fixture.config, &fixture.db).await.unwrap();
+    assert_eq!(fixture.status(&keys[0]), "sent");
+}
+
+#[tokio::test]
+async fn an_unreachable_server_ends_the_round_without_counting_the_rest() {
+    let mut fixture = Fixture::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reachable = std::mem::replace(
+        &mut fixture.config.probe.notifications.server_url,
+        format!("http://{}", listener.local_addr().unwrap()),
+    );
+    drop(listener);
+    let keys = fixture.stage_events(["fixture-first", "fixture-second", "fixture-third"]);
+    let attempts = |fixture: &Fixture| keys.each_ref().map(|key| fixture.attempts(key).0);
+    retry_pending(&fixture.config, &fixture.db).await.unwrap();
+    assert_eq!(attempts(&fixture), [1, 0, 0]);
+    let outcome = fixture.db.notification_delivery_outcome(&keys[0]).unwrap();
+    assert_eq!(outcome.unwrap()["error_category"], "connection");
+    // The next round goes on with the others.
+    retry_pending(&fixture.config, &fixture.db).await.unwrap();
+    assert_eq!(attempts(&fixture), [1, 1, 0]);
+
+    // A server that answers does not end the round.
+    fixture.config.probe.notifications.server_url = reachable;
+    fixture.bark.reply(Reply::json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"code":503}),
+    ));
+    let answered = fixture.stage_events(["fixture-fourth", "fixture-fifth"]);
+    retry_pending(&fixture.config, &fixture.db).await.unwrap();
+    assert_eq!(fixture.bark.count(), 2);
+    assert!(answered.iter().all(|key| fixture.attempts(key) == (1, 1)));
 }
 
 #[tokio::test]
@@ -2275,6 +2480,109 @@ async fn transient_rollout_permission_error_keeps_codex_source_pending_until_res
     retry_pending(&fixture.config, &fixture.db).await.unwrap();
     assert_eq!(fixture.status(&key), "sent");
     assert_eq!(fixture.bark.count(), 2);
+}
+
+/// Ends the fixture turn the way Codex records it, which a proof taken after
+/// the event needs.
+fn end_fixture_turn(fixture: &Fixture) {
+    let records = [
+        json!({"type":"turn_context","payload":{"turn_id":"fixture-turn"}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"fixture-turn","status":"completed"}}),
+    ];
+    let mut rollout = fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.rollout)
+        .unwrap();
+    for record in records {
+        writeln!(rollout, "{record}").unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_codex_event_queued_without_a_proof_takes_one_once_its_rollout_is_readable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for next_turn in [false, true] {
+        let fixture = Fixture::new().await;
+        end_fixture_turn(&fixture);
+        let rollout_dir = fixture.rollout.parent().unwrap().to_path_buf();
+        let readable = |mode| {
+            fs::set_permissions(&rollout_dir, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let proof = || {
+            fixture.due_now(&codex_key(&fixture.event()));
+            let mut due = fixture.db.due_notification_deliveries(10).unwrap();
+            let candidate: Candidate = serde_json::from_value(due.remove(0).payload).unwrap();
+            match candidate.source {
+                Source::Codex { fingerprint, .. } => fingerprint.map(|proof| proof.length),
+                _ => unreachable!(),
+            }
+        };
+        fixture.bark.reply(Reply::json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"code":503}),
+        ));
+        readable(0o000);
+        let event = fixture.event();
+        let key = codex_key(&event);
+        let first = deliver_codex(&fixture, &event).await;
+        assert_eq!(first.status.as_deref(), Some("waiting_retry"));
+        assert_eq!(proof(), None);
+        retry_pending(&fixture.config, &fixture.db).await.unwrap();
+        let pending = fixture.db.notification_delivery_outcome(&key).unwrap();
+        assert_eq!(pending.unwrap()["reason"], "codex_source_pending");
+        assert_eq!(fixture.attempts(&key), (1, 1));
+        readable(0o755);
+
+        if next_turn {
+            let started = json!({"type":"turn_context","payload":{"turn_id":"next-turn"}});
+            let mut rollout = fs::OpenOptions::new()
+                .append(true)
+                .open(&fixture.rollout)
+                .unwrap();
+            writeln!(rollout, "{started}").unwrap();
+        }
+        fixture.due_now(&key);
+        retry_pending(&fixture.config, &fixture.db).await.unwrap();
+        if next_turn {
+            assert_eq!(fixture.status(&key), "skipped");
+            assert_eq!(fixture.bark.count(), 1);
+            continue;
+        }
+        assert_eq!(fixture.bark.count(), 2);
+        assert_eq!(proof(), Some(fs::metadata(&fixture.rollout).unwrap().len()));
+        fixture.bark.reply(Reply::bark());
+        retry_pending(&fixture.config, &fixture.db).await.unwrap();
+        assert_eq!(fixture.status(&key), "sent");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_completion_released_after_hours_still_waits_for_an_unreadable_rollout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new().await;
+    end_fixture_turn(&fixture);
+    let now = Timestamp::now().as_millisecond();
+    let event = held_event(&fixture, now - native_probe::BACKGROUND_HOLD_CAP_MS - 1_000);
+    let key = codex_key(&event);
+    deliver_codex(&fixture, &event).await;
+    assert_eq!(fixture.status(&key), "held");
+    fixture.age(&key, "created_ms", native_probe::BACKGROUND_HOLD_CAP_MS);
+    let rollout_dir = fixture.rollout.parent().unwrap().to_path_buf();
+    fs::set_permissions(&rollout_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    for _ in 0..3 {
+        monitor_tick(&fixture.config, &fixture.db).await;
+        assert_eq!(fixture.status(&key), "pending");
+        assert_eq!(fixture.attempts(&key), (0, 0));
+        fixture.due_now(&key);
+    }
+    fs::set_permissions(&rollout_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    monitor_tick(&fixture.config, &fixture.db).await;
+    assert_eq!(fixture.status(&key), "sent");
+    assert_eq!(fixture.bark.count(), 1);
 }
 
 /// Retries every Claude hook notification that still waits for its transcript.
@@ -2464,8 +2772,8 @@ async fn plan_notice_and_permission_request_send_once_in_either_order_and_tools_
     assert_eq!(fixture.bark.count(), 4);
     sent(3, "需要授权", "Fixture permission notice");
 
-    // A notice whose call never shows up still reports the permission on
-    // its last attempt.
+    // A notice whose call never shows up still reports the permission after
+    // its wait, none of which counts as an attempt.
     let (session, path) = (
         "00000000-0000-4000-8000-000000000044",
         projects.join("fixture/unread-call.jsonl"),
@@ -2479,8 +2787,51 @@ async fn plan_notice_and_permission_request_send_once_in_either_order_and_tools_
     )
     .await
     .unwrap();
-    retry_claude_hooks(&fixture).await;
-    assert_eq!(fixture.bark.count(), 4);
+    for _ in 0..5 {
+        retry_claude_hooks(&fixture).await;
+        assert_eq!(fixture.bark.count(), 4);
+    }
+    let waiting = fixture
+        .db
+        .due_notification_deliveries(10)
+        .unwrap()
+        .is_empty();
+    assert!(waiting, "a pending source is only due again after a pause");
+    let (key, attempts): (String, usize) = fixture
+        .connection()
+        .query_row(
+            "SELECT event_key,attempts FROM probe_notification_deliveries WHERE status='pending'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(attempts, 0);
+    fixture.due_now(&key);
+    let job = fixture
+        .db
+        .due_notification_deliveries(10)
+        .unwrap()
+        .remove(0);
+    let mut waited: Candidate = serde_json::from_value(job.payload).unwrap();
+    let Source::ClaudeHook { hook, .. } = &mut waited.source else {
+        unreachable!();
+    };
+    hook.received_ms -= CLAUDE_PERMISSION_WAIT_MS;
+    let lease = fixture
+        .db
+        .claim_notification_delivery(&key)
+        .unwrap()
+        .unwrap();
+    fixture
+        .db
+        .update_notification_payload(&lease, &serde_json::to_value(&waited).unwrap())
+        .unwrap();
+    settle(
+        &fixture.db,
+        &lease,
+        &pending_outcome("claude_identity_pending"),
+    )
+    .unwrap();
     retry_claude_hooks(&fixture).await;
     assert_eq!(fixture.bark.count(), 5);
     sent(4, "需要授权", "Fixture permission notice");

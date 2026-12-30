@@ -932,6 +932,15 @@ struct ProbeBarkOutcome {
 }
 
 impl ProbeBarkOutcome {
+    /// Whether the push server could not be reached. Other deliveries of the
+    /// same round would only meet the same outage.
+    fn unreachable(&self) -> bool {
+        matches!(
+            self.error_category.as_deref(),
+            Some("dns" | "connection" | "tls" | "timeout" | "network")
+        )
+    }
+
     fn sent(
         status: u16,
         notifications_enabled: bool,
@@ -1060,7 +1069,7 @@ async fn record_probe_event_with_bark_timeout(
         ));
     }
     let event = async_question_monitor::prepare_event(config, db, event)?;
-    let mut event = question_monitor::prepare_event(config, db, event)?;
+    let mut event = question_monitor::prepare_event(config, db, event, true)?;
     if let Some(reason) = event.suppression_reason.as_deref() {
         return Ok((
             ProbeEventOutcome::from_claim(&event, false),

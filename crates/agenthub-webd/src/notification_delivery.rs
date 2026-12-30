@@ -6,7 +6,7 @@ use agenthub_core::{
     },
     codex,
     config::Config,
-    db::{CodexStage, NativeDelivery, PanelDb},
+    db::{CodexStage, NativeDelivery, NotificationDelivery, NotificationLease, PanelDb},
     native_probe::{self, BackgroundWork, HoldDecision},
     probe::ProbeBuiltEvent,
     services::{probe as probe_service, settings::PROBE_BARK_DEVICE_KEY_SETTING},
@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::Metadata,
     io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -58,6 +58,17 @@ struct Candidate {
 }
 
 impl Candidate {
+    /// Whether this Codex event still lacks the proof of its rollout.
+    fn unproven(&self) -> bool {
+        matches!(
+            self.source,
+            Source::Codex {
+                fingerprint: None,
+                ..
+            }
+        )
+    }
+
     /// Whether this completion waits for the commands its turn left running.
     fn held(&self) -> bool {
         match &self.source {
@@ -76,13 +87,6 @@ struct SourceProof {
     digest: String,
     #[serde(default)]
     record_count: Option<u64>,
-}
-
-fn codex_path(config: &Config, event: &ProbeBuiltEvent) -> Option<PathBuf> {
-    let paths = codex::resolve_codex_paths(&config.codex.home).codex_paths();
-    codex::notification_thread_header(&paths, event.thread_id.as_deref()?)
-        .ok()??
-        .rollout_path
 }
 
 fn is_not_found(error: &anyhow::Error) -> bool {
@@ -143,8 +147,17 @@ fn same_source(path: &Path, proof: &SourceProof) -> Result<bool> {
     Ok(open_proven(path, proof)?.is_some())
 }
 
-fn codex_fingerprint(config: &Config, event: &ProbeBuiltEvent) -> Option<SourceProof> {
-    source_proof(&codex_path(config, event)?, None).ok()?
+/// `None` when the thread has no rollout; an error says nothing about it.
+fn codex_fingerprint(config: &Config, event: &ProbeBuiltEvent) -> Result<Option<SourceProof>> {
+    let Some(id) = event.thread_id.as_deref() else {
+        return Ok(None);
+    };
+    let paths = codex::resolve_codex_paths(&config.codex.home).codex_paths();
+    let thread = codex::notification_thread_header(&paths, id)?;
+    match thread.and_then(|thread| thread.rollout_path) {
+        Some(path) => source_proof(&path, None),
+        None => Ok(None),
+    }
 }
 
 fn claude_proof(
@@ -370,8 +383,7 @@ pub(crate) async fn codex_with_claims(
         }
     }
     // Only a delivery that reaches staging needs the rollout proof, so the skips above
-    // never hash the file. Staging must still follow this step: a retry treats a
-    // candidate without proof as a changed source.
+    // never hash the file. A rollout that cannot be read leaves the proof to the retry.
     let proof_config = config.clone();
     let proof_event = event.clone();
     let proof = agenthub_core::read_tasks::spawn_blocking(move || {
@@ -379,7 +391,7 @@ pub(crate) async fn codex_with_claims(
     })
     .await?;
     if let Source::Codex { fingerprint, .. } = &mut candidate.source {
-        *fingerprint = proof;
+        *fingerprint = proof.ok().flatten();
     }
     let candidate_value = serde_json::to_value(&candidate)?;
     let held = candidate.held();
@@ -617,26 +629,29 @@ pub(super) async fn claude_hook(
     Ok(())
 }
 
-/// Claims the delivery queue gives a source that is not ready yet.
-const CLAUDE_HOOK_ATTEMPTS: usize = 3;
+/// How long a permission notice waits for the transcript to show its call
+/// before it goes out as a plain permission request.
+const CLAUDE_PERMISSION_WAIT_MS: i64 = 60_000;
 
+/// Resolves a hook event to its transcript and sends it. Returns whether the
+/// push server was unreachable.
 async fn process_claude_hook(
     load_config: &ConfigLoader<'_>,
     db: &PanelDb,
     key: &str,
     candidate: &Candidate,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<bool> {
     let Source::ClaudeHook { hook, proof, .. } = &candidate.source else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(lease) = db.claim_notification_delivery(key)? else {
-        return Ok(());
+        return Ok(false);
     };
     let started = Instant::now();
     let hook = hook.clone();
     let original_proof = proof.clone();
-    let last_attempt = lease.chunk_attempts >= CLAUDE_HOOK_ATTEMPTS;
+    let waited_ms = Timestamp::now().as_millisecond() - hook.received_ms;
     let resolved = agenthub_core::read_tasks::spawn_blocking(move || -> Result<_> {
         let mut hook = hook;
         let context = super::claude_hook::context(&hook)?;
@@ -656,12 +671,13 @@ async fn process_claude_hook(
                     hook.tool = Some(tool.into());
                 }
                 ClaudePermissionTarget::Tool => {}
-                // The retry queue reads the transcript again once it shows
-                // the call; the last attempt keeps the permission category.
-                ClaudePermissionTarget::Unknown if !last_attempt => {
-                    anyhow::bail!("permission call pending")
+                // The queue reads the transcript again until it shows the call.
+                ClaudePermissionTarget::Unknown => {
+                    anyhow::ensure!(
+                        waited_ms >= CLAUDE_PERMISSION_WAIT_MS,
+                        "permission call pending"
+                    );
                 }
-                ClaudePermissionTarget::Unknown => {}
             }
         }
         let state = hook.state(
@@ -717,9 +733,8 @@ async fn process_claude_hook(
     let (hook, context, proof, state) = match resolved {
         Ok(Ok(value)) => value,
         _ => {
-            let outcome = pending_outcome("claude_identity_pending");
-            db.finish_notification_delivery(&lease, &confirmation(&outcome)?)?;
-            return Ok(());
+            settle(db, &lease, &pending_outcome("claude_identity_pending"))?;
+            return Ok(false);
         }
     };
     if state != ClaudeNotificationState::Current {
@@ -728,8 +743,8 @@ async fn process_claude_hook(
         } else {
             ProbeBarkOutcome::skipped("claude_event_obsolete", true, true, true)
         };
-        db.finish_notification_delivery(&lease, &confirmation(&outcome)?)?;
-        return Ok(());
+        settle(db, &lease, &outcome)?;
+        return Ok(false);
     }
     let prompt = hook.prompt_id.as_deref().unwrap_or("");
     let event_ms = if hook.idle {
@@ -744,7 +759,7 @@ async fn process_claude_hook(
                 &lease,
                 &json!({"sent":false,"skipped":true,"reason":"idle_baseline"}),
             )?;
-            return Ok(());
+            return Ok(false);
         }
         terminal.timestamp_ms
     } else {
@@ -811,20 +826,21 @@ async fn process_claude_hook(
             payload: json!({"provider":"claude_code","notification_event_key":canonical,"body_source":"claude_hook","body_summary":candidate.request.body,"bark_status":if held {"held"} else {"queued"}}),
         })?;
     }
-    if staged && !held {
-        process(
-            load_config,
-            db,
-            &canonical,
-            &candidate,
-            timeout
-                .saturating_sub(started.elapsed())
-                .max(Duration::from_millis(1)),
-            true,
-        )
-        .await?;
+    if !staged || held {
+        return Ok(false);
     }
-    Ok(())
+    let outcome = process(
+        load_config,
+        db,
+        &canonical,
+        &candidate,
+        timeout
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_millis(1)),
+        true,
+    )
+    .await?;
+    Ok(outcome.unreachable())
 }
 
 async fn deliver(
@@ -876,7 +892,7 @@ enum SourceState {
     Current,
     Obsolete,
     /// Not readable or not settled yet; the queue shows this reason while it
-    /// retries.
+    /// waits.
     Pending(&'static str),
 }
 
@@ -898,11 +914,12 @@ impl SourceState {
     }
 }
 
+const SOURCE_PENDING: &str = "source_pending";
+
 fn pending_outcome(reason: &str) -> ProbeBarkOutcome {
     ProbeBarkOutcome {
         skipped: false,
-        retryable: true,
-        error_category: Some("source_pending".into()),
+        error_category: Some(SOURCE_PENDING.into()),
         ..ProbeBarkOutcome::skipped(reason, true, true, true)
     }
 }
@@ -915,6 +932,21 @@ fn confirmation(outcome: &ProbeBarkOutcome) -> Result<Value> {
     Ok(value)
 }
 
+/// Ends a claim with its outcome. One whose source is pending goes back to the
+/// queue without counting as an attempt. `None` when the claim was lost.
+fn settle(
+    db: &PanelDb,
+    lease: &NotificationLease,
+    outcome: &ProbeBarkOutcome,
+) -> Result<Option<Value>> {
+    let report = confirmation(outcome)?;
+    if outcome.error_category.as_deref() == Some(SOURCE_PENDING) {
+        db.defer_notification_delivery(lease, &report)
+    } else {
+        db.finish_notification_delivery(lease, &report)
+    }
+}
+
 /// `revalidate` rereads a source that was just built; retries always do.
 async fn process(
     load_config: &ConfigLoader<'_>,
@@ -925,6 +957,7 @@ async fn process(
     revalidate: bool,
 ) -> Result<ProbeBarkOutcome> {
     let started = Instant::now();
+    let mut candidate = candidate.clone();
     let mut latest = None;
     loop {
         let checked_config = latest_config(load_config)?;
@@ -935,7 +968,11 @@ async fn process(
             }));
         };
         let recheck = revalidate || lease.chunk_attempts > 1;
-        let mut state = source_state(&checked_config, db, candidate, recheck).await;
+        let unproven = candidate.unproven();
+        let mut state = source_state(&checked_config, db, &mut candidate, recheck).await;
+        if unproven && !candidate.unproven() {
+            db.update_notification_payload(&lease, &serde_json::to_value(&candidate)?)?;
+        }
         // Source checks can yield while a scan runs. Refresh again before any HTTP
         // request, including another segment of the same queued notification.
         let mut config = latest_config(load_config)?;
@@ -958,8 +995,8 @@ async fn process(
             .legacy_chunks
             .as_deref()
             .unwrap_or_else(|| std::slice::from_ref(&candidate.request.body));
-        let outcome = if !enabled
-            || !event_enabled(config, candidate)
+        let mut outcome = if !enabled
+            || !event_enabled(config, &candidate)
             || !valid_target
             || state == SourceState::Obsolete
         {
@@ -974,7 +1011,7 @@ async fn process(
         } else if let SourceState::Pending(reason) = state {
             pending_outcome(reason)
         } else if let Some(chunk) = parts.get(lease.chunk_index) {
-            let Some(remaining_ms) = db.notification_delivery_lease_remaining_ms(&lease)? else {
+            let Some(remaining_ms) = db.begin_notification_send(&lease)? else {
                 return Ok(stored_outcome(db, key)?.unwrap_or_else(expired));
             };
             let id = hex::encode(Sha256::digest(format!(
@@ -999,7 +1036,13 @@ async fn process(
         } else {
             ProbeBarkOutcome::skipped("invalid_retry_context", enabled, false, true)
         };
-        let Some(value) = db.finish_notification_delivery(&lease, &confirmation(&outcome)?)? else {
+        if matches!(candidate.source, Source::Test) {
+            let next_ms =
+                Timestamp::now().as_millisecond() + outcome.retry_after_ms.unwrap_or_default();
+            outcome.retryable &= lease.chunk_attempts < TEST_ATTEMPTS
+                && next_ms < candidate.event_ms + TEST_LIFETIME_MS;
+        }
+        let Some(value) = settle(db, &lease, &outcome)? else {
             return Ok(stored_outcome(db, key)?.unwrap_or_else(expired));
         };
         let result: ProbeBarkOutcome = serde_json::from_value(value)?;
@@ -1012,6 +1055,11 @@ async fn process(
         latest = Some(result);
     }
 }
+
+/// An explicit test keeps its exclusive job waiting, so it ends after this
+/// many attempts or this long instead of the queue's lifetime.
+const TEST_ATTEMPTS: usize = 3;
+const TEST_LIFETIME_MS: i64 = 120_000;
 
 /// Explicit user tests get a fresh identity and use the same durable queue.
 pub(crate) async fn test(config_path: &Path, db: &PanelDb) -> Result<ProbeBarkOutcome> {
@@ -1043,19 +1091,26 @@ pub(crate) async fn test(config_path: &Path, db: &PanelDb) -> Result<ProbeBarkOu
     )
     .await?;
     let mut shown_attempt = 0;
+    // The monitor may hold the claim; one it lost cannot keep this job.
     while matches!(
         outcome.status.as_deref(),
         Some("waiting_retry" | "retrying")
-    ) {
+    ) && Timestamp::now().as_millisecond() < candidate.event_ms + 2 * TEST_LIFETIME_MS
+    {
         if shown_attempt != outcome.attempts {
             shown_attempt = outcome.attempts;
             println!("等待重试，已尝试 {} 次。", shown_attempt);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-        retry_pending_with_config(db, &load_config).await?;
-        if let Some(stored) = stored_outcome(db, &key)? {
-            outcome = stored;
-        }
+        outcome = process(
+            &load_config,
+            db,
+            &key,
+            &candidate,
+            Duration::from_secs(8),
+            true,
+        )
+        .await?;
     }
     Ok(outcome)
 }
@@ -1065,11 +1120,12 @@ pub(crate) async fn test(config_path: &Path, db: &PanelDb) -> Result<ProbeBarkOu
 mod tests;
 
 /// Codex and CI events are only read again when `recheck` asks for it: the
-/// caller of a first delivery has just read them.
+/// caller of a first delivery has just read them. A current Codex event that
+/// had no proof of its rollout has one afterwards.
 async fn source_state(
     config: &Config,
     db: &PanelDb,
-    candidate: &Candidate,
+    candidate: &mut Candidate,
     recheck: bool,
 ) -> SourceState {
     // A completion that was held goes out late, so a turn that started since
@@ -1077,7 +1133,7 @@ async fn source_state(
     if candidate.held() && background_work(config, candidate).await == BackgroundWork::Superseded {
         return SourceState::Obsolete;
     }
-    match &candidate.source {
+    match &mut candidate.source {
         Source::ClaudeHook {
             hook,
             proof: Some(proof),
@@ -1135,17 +1191,22 @@ async fn source_state(
             original_body,
         } if recheck => {
             let (config, db) = (config.clone(), db.clone());
-            let fingerprint = fingerprint.clone();
+            let proof = fingerprint.clone();
             let mut event = (**event).clone();
             event.bark_body = original_body
                 .clone()
                 .unwrap_or_else(|| candidate.request.body.clone());
             let current = agenthub_core::read_tasks::spawn_blocking(move || {
-                codex_source_current(&config, &db, event, fingerprint.as_ref())
+                codex_source_current(&config, &db, event, proof)
             })
             .await
             .map_err(anyhow::Error::from)
-            .flatten();
+            .flatten()
+            .map(|proof| {
+                let current = proof.is_some();
+                *fingerprint = proof;
+                current
+            });
             SourceState::read(current, "codex_source_pending")
         }
         Source::Test | Source::GithubCi { .. } | Source::Codex { .. } => SourceState::Current,
@@ -1281,29 +1342,37 @@ fn open_regular(path: &Path) -> Result<Option<(std::fs::File, Metadata)>> {
     Ok(Some((file, meta)))
 }
 
+/// The proof under which the event is still current, or `None` once it no
+/// longer is. An event queued while its rollout could not be read has no
+/// `proof` yet and gets one here.
 fn codex_source_current(
     config: &Config,
     db: &PanelDb,
     event: ProbeBuiltEvent,
-    proof: Option<&SourceProof>,
-) -> Result<bool> {
-    let (Some(id), Some(proof)) = (event.thread_id.as_deref(), proof) else {
-        return Ok(false);
+    proof: Option<SourceProof>,
+) -> Result<Option<SourceProof>> {
+    let Some(id) = event.thread_id.as_deref() else {
+        return Ok(None);
     };
     let paths = codex::resolve_codex_paths(&config.codex.home).codex_paths();
     if codex::codex_task_identity(&paths, id)?
         .suppression_reason()
         .is_some()
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(path) =
         codex::notification_thread_header(&paths, id)?.and_then(|thread| thread.rollout_path)
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Some((mut file, meta)) = open_proven(&path, proof)? else {
-        return Ok(false);
+    let unproven = proof.is_none();
+    let Some(proof) = proof.map_or_else(|| source_proof(&path, None), |proof| Ok(Some(proof)))?
+    else {
+        return Ok(None);
+    };
+    let Some((mut file, meta)) = open_proven(&path, &proof)? else {
+        return Ok(None);
     };
     let mut tail = String::new();
     if !codex::is_compressed_rollout_path(&path) {
@@ -1313,9 +1382,9 @@ fn codex_source_current(
             anyhow::bail!("codex tail flush pending");
         }
     } else if meta.len() != proof.length {
-        return Ok(false);
+        return Ok(None);
     }
-    if event.payload["question_tool"] == "request_user_input_async"
+    let current = if event.payload["question_tool"] == "request_user_input_async"
         || event.payload["body_source"] == "assistant_question"
     {
         if event.payload["question_tool"] == "request_user_input_async" {
@@ -1324,9 +1393,18 @@ fn codex_source_current(
             let _ = codex::rollout_pending_feedback(&path)?;
         }
         let prepared = async_question_monitor::prepare_event(config, db, event)
-            .and_then(|e| question_monitor::prepare_event(config, db, e))?;
-        Ok(prepared.suppression_reason.is_none())
+            .and_then(|e| question_monitor::prepare_event(config, db, e, false))?;
+        prepared.suppression_reason.is_none()
     } else {
+        // Without an earlier proof nothing shows what was appended since the
+        // event, so its turn must still be the thread's last.
+        if unproven
+            && (event.turn_id.is_none()
+                || codex::background_work(&paths, id, event.turn_id.as_deref())?
+                    == BackgroundWork::Superseded)
+        {
+            return Ok(None);
+        }
         let pending_question = event.payload["body_source"] == "request_user_input";
         if pending_question {
             let Some((turn, call)) = event.turn_id.as_deref().zip(
@@ -1334,17 +1412,17 @@ fn codex_source_current(
                     .as_str()
                     .or(event.payload["item_id"].as_str()),
             ) else {
-                return Ok(false);
+                return Ok(None);
             };
             if !matches!(
                 codex::rollout_request_user_input_state(&path, turn, call)?,
                 codex::RolloutRequestUserInputState::Pending
             ) {
-                return Ok(false);
+                return Ok(None);
             }
         } else if event.payload["body_source"] == "proposed_plan" {
             let Some(selection) = codex::rollout_hook_stop_message_selection(&path, None)? else {
-                return Ok(false);
+                return Ok(None);
             };
             if selection.selected_turn_id != event.turn_id
                 || !matches!(
@@ -1352,15 +1430,14 @@ fn codex_source_current(
                     "request_user_input" | "proposed_plan"
                 )
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
         // Only append-only, unrelated records may leave an older notification current.
         if tail.len() > 2 * 1024 * 1024 {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(tail
-            .lines()
+        tail.lines()
             .filter(|line| !line.trim().is_empty())
             .all(|line| {
                 let Ok(row) = serde_json::from_str::<Value>(line) else {
@@ -1387,8 +1464,9 @@ fn codex_source_current(
                     && payload["role"] != "user"
                     && !(outer == "turn_context"
                         && turn.is_some_and(|id| Some(id) != event.turn_id.as_deref()))
-            }))
-    }
+            })
+    };
+    Ok(current.then_some(proof))
 }
 
 /// Asks every held completion's session whether its background work is over.
@@ -1416,22 +1494,21 @@ pub(crate) async fn review_held(db: &PanelDb, load_config: &ConfigLoader<'_>) ->
             continue;
         }
         let mut decision = hold_decision(&config, &candidate).await;
-        let mut proven = false;
+        let mut changed = false;
         if decision == HoldDecision::Release {
             if let Source::Codex { event, .. } = &candidate.source {
                 // The rollout grew while the commands ran, so the send needs a
-                // proof of what it holds now. Deciding again after taking the
+                // proof of what it holds now, or takes one itself when the
+                // rollout cannot be read. Deciding again after taking the
                 // proof keeps a turn that started in between out of it.
                 let (proof_config, proof_event) = (config.clone(), event.clone());
                 let proof = agenthub_core::read_tasks::spawn_blocking(move || {
                     codex_fingerprint(&proof_config, &proof_event)
                 })
                 .await?;
-                if let (Some(proof), Source::Codex { fingerprint, .. }) =
-                    (proof, &mut candidate.source)
-                {
-                    *fingerprint = Some(proof);
-                    proven = true;
+                if let Source::Codex { fingerprint, .. } = &mut candidate.source {
+                    *fingerprint = proof.ok().flatten();
+                    changed = true;
                 }
                 decision = hold_decision(&config, &candidate).await;
             }
@@ -1442,7 +1519,7 @@ pub(crate) async fn review_held(db: &PanelDb, load_config: &ConfigLoader<'_>) ->
                 db.drop_held_notification(&job.event_key, "superseded_by_new_turn")?;
             }
             HoldDecision::Release => {
-                let payload = proven
+                let payload = changed
                     .then(|| serde_json::to_value(&candidate))
                     .transpose()?;
                 db.release_held_notification(&job.event_key, payload.as_ref())?;
@@ -1505,50 +1582,66 @@ async fn blocking_background_work(
     agenthub_core::read_tasks::spawn_blocking(read).await?
 }
 
+/// One round of the delivery queue. A delivery that fails on its own does not
+/// stop the others; an unreachable push server leaves them, uncounted, for the
+/// next round.
 pub(crate) async fn retry_pending_with_config(
     db: &PanelDb,
     load_config: &ConfigLoader<'_>,
 ) -> Result<()> {
     db.sync_notification_channels_from_config(&|| latest_config(load_config))?;
     for job in db.due_notification_deliveries(10)? {
-        let candidate = match serde_json::from_value::<Candidate>(job.payload) {
-            Ok(candidate) => candidate,
-            Err(_) => {
-                if let Some(lease) = db.claim_notification_delivery(&job.event_key)? {
-                    db.finish_notification_delivery(
-                        &lease,
-                        &json!({"sent":false,"skipped":true,"reason":"invalid_retry_context"}),
-                    )?;
-                }
-                continue;
-            }
-        };
-        if matches!(
-            &candidate.source,
-            Source::ClaudeHook {
-                verified: false,
-                ..
-            }
-        ) {
-            process_claude_hook(
-                load_config,
-                db,
-                &job.event_key,
-                &candidate,
-                Duration::from_secs(5),
-            )
-            .await?;
-            continue;
+        match retry_one(db, load_config, job).await {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                "queued notification delivery failed: {}",
+                super::safe_probe_monitor_error(&error.to_string())
+            ),
         }
-        process(
+    }
+    Ok(())
+}
+
+/// Returns whether the push server was unreachable.
+async fn retry_one(
+    db: &PanelDb,
+    load_config: &ConfigLoader<'_>,
+    job: NotificationDelivery,
+) -> Result<bool> {
+    let Ok(candidate) = serde_json::from_value::<Candidate>(job.payload) else {
+        if let Some(lease) = db.claim_notification_delivery(&job.event_key)? {
+            db.finish_notification_delivery(
+                &lease,
+                &json!({"sent":false,"skipped":true,"reason":"invalid_retry_context"}),
+            )?;
+        }
+        return Ok(false);
+    };
+    if matches!(
+        &candidate.source,
+        Source::ClaudeHook {
+            verified: false,
+            ..
+        }
+    ) {
+        return process_claude_hook(
             load_config,
             db,
             &job.event_key,
             &candidate,
-            Duration::from_secs(8),
-            true,
+            Duration::from_secs(5),
         )
-        .await?;
+        .await;
     }
-    Ok(())
+    let outcome = process(
+        load_config,
+        db,
+        &job.event_key,
+        &candidate,
+        Duration::from_secs(8),
+        true,
+    )
+    .await?;
+    Ok(outcome.unreachable())
 }
