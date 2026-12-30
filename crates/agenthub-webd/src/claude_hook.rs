@@ -11,7 +11,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::OnceLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -26,9 +26,13 @@ pub(super) struct HookEvent {
     pub identity: Option<String>,
     /// Whether the turn left background work of its own running; its
     /// completion is then held until [`background_work`] says otherwise.
-    /// `None` when the payload does not list that work.
+    /// `None` until the transcript was read.
     #[serde(default)]
     pub background: Option<bool>,
+    /// IDs of the background tasks a Stop saw running. `None` when the
+    /// payload does not list them.
+    #[serde(default)]
+    pub tasks: Option<Vec<String>>,
     /// The tool a reply or permission notice is about, as far as it names one.
     #[serde(default)]
     pub tool: Option<String>,
@@ -69,6 +73,7 @@ pub(super) fn background_work(hook: &HookEvent) -> Result<BackgroundWork> {
         &prompt.turn_id,
         hook.received_ms,
         jiff::Timestamp::now().as_millisecond(),
+        hook.tasks.as_deref(),
     ))
 }
 
@@ -118,10 +123,10 @@ fn permission_request(value: &Value) -> Option<String> {
 /// The Stop payload lists in-flight background work so a hook can tell a
 /// finished session from one paused until background work wakes it.
 /// Delegated agents and workflows continue this thread, so the turn is not
-/// its end; `Some(true)` is work that merely runs on, such as a shell.
+/// its end; other work, such as a shell, merely runs on.
 enum StopWork {
     Continues,
-    Listed(bool),
+    Listed(Vec<String>),
     Unlisted,
 }
 
@@ -132,10 +137,11 @@ fn stop_work(value: &Value) -> StopWork {
     let delegated =
         |task: &Value| matches!(task["type"].as_str().unwrap_or(""), "subagent" | "workflow");
     if tasks.iter().any(delegated) {
-        StopWork::Continues
-    } else {
-        StopWork::Listed(!tasks.is_empty())
+        return StopWork::Continues;
     }
+    // A task without an ID stays in the list, as one no transcript knows.
+    let id = |task: &Value| task["id"].as_str().unwrap_or("").to_owned();
+    StopWork::Listed(tasks.iter().map(id).collect())
 }
 
 pub(super) fn parse(value: &Value) -> Result<Option<HookEvent>> {
@@ -186,10 +192,10 @@ pub(super) fn parse(value: &Value) -> Result<Option<HookEvent>> {
         ),
         _ => return Ok(None),
     };
-    let background = if get("hook_event_name") == "Stop" {
+    let tasks = if get("hook_event_name") == "Stop" {
         match stop_work(value) {
             StopWork::Continues => return Ok(None),
-            StopWork::Listed(running) => Some(running),
+            StopWork::Listed(tasks) => Some(tasks),
             StopWork::Unlisted => None,
         }
     } else {
@@ -232,7 +238,8 @@ pub(super) fn parse(value: &Value) -> Result<Option<HookEvent>> {
         body: super::notification_format::summary(&body),
         idle,
         received_ms: jiff::Timestamp::now().as_millisecond(),
-        background,
+        background: None,
+        tasks,
         tool: (!tool.is_empty() && tool.len() <= 256).then(|| tool.into()),
     }))
 }
@@ -258,7 +265,11 @@ pub(super) fn context(hook: &HookEvent) -> Result<claude::ClaudeNotificationCont
     Ok(context)
 }
 
+/// Leaves time to record the outcome within the 4.8 seconds `main` allows.
+const BUDGET: Duration = Duration::from_millis(4_500);
+
 pub(super) async fn run(config_path: &Path) -> Result<()> {
+    let started = Instant::now();
     let cache = super::monitor_start::DaemonMonitorCache::default();
     let load_config = || cache.load_config(config_path);
     let config = load_config()?;
@@ -276,7 +287,8 @@ pub(super) async fn run(config_path: &Path) -> Result<()> {
     let Some(hook) = parse(&serde_json::from_slice(&bytes)?)? else {
         return Ok(());
     };
-    super::notification_delivery::claude_hook(&load_config, &db, hook, Duration::from_secs(3)).await
+    let timeout = BUDGET.saturating_sub(started.elapsed());
+    super::notification_delivery::claude_hook(&load_config, &db, hook, timeout).await
 }
 
 #[cfg(test)]
@@ -309,15 +321,19 @@ mod tests {
             if let Some(tasks) = tasks {
                 stop["background_tasks"] = tasks.iter().map(|kind| task(kind)).collect();
             }
-            parse(&stop).unwrap().map(|event| event.background)
+            parse(&stop).unwrap().map(|event| event.tasks)
         };
-        // Delegated work continues the thread. Work of the session itself only
-        // delays the completion, and an unlisted state is looked up later.
+        // Delegated work continues the thread. Other work may only delay the
+        // completion, which its ID and the transcript tell later.
         assert_eq!(stop(None), Some(None));
-        assert_eq!(stop(Some(&[])), Some(Some(false)));
+        assert_eq!(stop(Some(&[])), Some(Some(vec![])));
         for kind in ["shell", "monitor", "MCP task", "future-kind"] {
-            assert_eq!(stop(Some(&[kind])), Some(Some(true)), "{kind}");
+            assert_eq!(stop(Some(&[kind])), Some(Some(vec!["t1".into()])), "{kind}");
         }
+        let mut unnamed = base("Stop");
+        unnamed["background_tasks"] = serde_json::json!([{"type":"shell"}]);
+        let unnamed = parse(&unnamed).unwrap().unwrap();
+        assert_eq!(unnamed.tasks, Some(vec![String::new()]));
         for tasks in [&["subagent"][..], &["shell", "workflow"]] {
             assert_eq!(stop(Some(tasks)), None, "{tasks:?}");
         }

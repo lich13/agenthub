@@ -31,8 +31,8 @@ const UNREADABLE_LIFETIME_MS: i64 = 3_600_000;
 /// How often a hook reads its session while the session's terminal records
 /// are still being written, and how long it waits in between: the bound
 /// Antigravity's `scan_one` uses.
-const HOOK_READS: usize = 8;
-const HOOK_REREAD_DELAY: Duration = Duration::from_millis(250);
+pub(crate) const HOOK_READS: usize = 8;
+pub(crate) const HOOK_REREAD_DELAY: Duration = Duration::from_millis(250);
 
 /// When the monitor scans each native provider. A provider whose managed hook
 /// is effective (installed for this instance's binary and configuration, and

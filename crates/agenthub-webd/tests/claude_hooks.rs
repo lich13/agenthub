@@ -39,6 +39,83 @@ struct Fixture {
     server: Option<thread::JoinHandle<()>>,
 }
 
+/// A process registered as the owner of the fixture session, as Claude Code
+/// registers itself.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct Owner {
+    process: Child,
+    registration: PathBuf,
+    registered: Value,
+}
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Owner {
+    fn new(f: &Fixture) -> Self {
+        let cwd = f.root.canonicalize().unwrap();
+        let executable = cwd.join("owner/claude");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::copy("/bin/sleep", &executable).unwrap();
+        // macOS kills a relocated copy of a platform binary on launch; an
+        // ad-hoc signature turns the copy into an ordinary executable.
+        #[cfg(target_os = "macos")]
+        assert!(Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&executable)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let process = Command::new(&executable)
+            .arg("60")
+            .current_dir(&cwd)
+            .spawn()
+            .unwrap();
+        let started = Command::new("/bin/ps")
+            .args(["-p", &process.id().to_string(), "-o", "lstart="])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .output()
+            .unwrap();
+        let domain = if cfg!(target_os = "macos") {
+            "darwin".to_owned()
+        } else {
+            format!(
+                "linux:{}:{}",
+                fs::read_to_string("/etc/machine-id").unwrap().trim(),
+                fs::read_link("/proc/self/ns/pid").unwrap().display()
+            )
+        };
+        let registration = f
+            .paths
+            .config
+            .join(format!("sessions/{}.json", process.id()));
+        fs::create_dir_all(registration.parent().unwrap()).unwrap();
+        // The session works in the directory its owner was started in.
+        f.append(json!({"type":"custom-title","customTitle":"Fixture","sessionId":"session-fixture","cwd":cwd}));
+        Self {
+            registered: json!({"pid":process.id(),"sessionId":"session-fixture","cwd":cwd,"procStart":String::from_utf8(started.stdout).unwrap().trim(),"startedAt":now_ms(),"pidDomain":domain}),
+            process,
+            registration,
+        }
+    }
+    fn report(&mut self, status: &str, at_ms: i64) {
+        self.registered["status"] = status.into();
+        self.registered["statusUpdatedAt"] = at_ms.into();
+        let written = self.registration.with_extension("new");
+        fs::write(&written, self.registered.to_string()).unwrap();
+        fs::rename(written, &self.registration).unwrap();
+    }
+}
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
 struct Monitor(Child);
 impl Drop for Monitor {
     fn drop(&mut self) {
@@ -658,4 +735,142 @@ fn polling_rechecks_failed_turns_but_delivers_valid_historical_completion() {
             usize::from(kind == "completion")
         );
     }
+}
+
+/// Status, attempts, and reason of every queued notification.
+fn deliveries(f: &Fixture) -> Vec<(String, i64, Option<String>)> {
+    Connection::open(&f.config.paths.db_path)
+        .unwrap()
+        .prepare("SELECT status,attempts,json_extract(outcome_json,'$.reason') FROM probe_notification_deliveries ORDER BY rowid")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_stop_waits_for_the_transcript_and_its_owner_and_sends_by_itself() {
+    let f = Fixture::new();
+    let mut owner = Owner::new(&f);
+    f.user("message-one", None, "prompt-one");
+    owner.report("busy", now_ms());
+    let started = Instant::now();
+    thread::scope(|scope| {
+        let hook = scope.spawn(|| f.hook(&f.input("Stop", "", "prompt-one")));
+        thread::sleep(Duration::from_millis(300));
+        f.complete();
+        thread::sleep(Duration::from_millis(300));
+        assert!(f.requests.lock().unwrap().is_empty());
+        owner.report("idle", now_ms());
+        hook.join().unwrap();
+    });
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // No monitor runs: the hook sent it, with one attempt.
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+    let sent: Vec<_> = deliveries(&f)
+        .into_iter()
+        .filter(|(status, ..)| status == "sent")
+        .collect();
+    assert_eq!(sent, [("sent".into(), 1, None)]);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_stop_never_reports_a_turn_its_owner_is_still_busy_with() {
+    for continued in [false, true] {
+        let f = Fixture::new();
+        let mut owner = Owner::new(&f);
+        owner.report("busy", now_ms());
+        f.user("message-one", None, "prompt-one");
+        f.complete();
+        let mut stop = f.input("Stop", "", "prompt-one");
+        stop["background_tasks"] = json!([]);
+        f.hook(&stop);
+        assert!(f.requests.lock().unwrap().is_empty());
+        assert_eq!(
+            deliveries(&f),
+            [("pending".into(), 0, Some("claude_terminal_pending".into()))]
+        );
+        if continued {
+            // Another Stop hook sent Claude back to work.
+            f.append(json!({"type":"assistant","uuid":"more","parentUuid":"answer-one","sessionId":"session-fixture","timestamp":jiff::Timestamp::now().to_string(),"message":{"role":"assistant","content":[{"type":"tool_use","id":"call","name":"Bash","input":{"command":"true"}}],"stop_reason":"tool_use"}}));
+        } else {
+            owner.report("idle", now_ms());
+        }
+        Connection::open(f.db.path())
+            .unwrap()
+            .execute("UPDATE probe_notification_deliveries SET next_ms=0", [])
+            .unwrap();
+        let monitor = f.monitor();
+        let settled = Instant::now();
+        while deliveries(&f)[0].0 != "skipped" && settled.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        f.wait_count(usize::from(!continued));
+        drop(monitor);
+        assert_eq!(deliveries(&f)[0].0, "skipped", "continued: {continued}");
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_stop_waits_for_commands_of_its_own_prompt_only() {
+    let f = Fixture::new();
+    let mut owner = Owner::new(&f);
+    // Long enough ago for the quiet period after a command to be over.
+    let ended_ms = now_ms() - 60_000;
+    let record = |mut row: Value| {
+        row["sessionId"] = "session-fixture".into();
+        row["timestamp"] = jiff::Timestamp::from_millisecond(ended_ms)
+            .unwrap()
+            .to_string()
+            .into();
+        f.append(row);
+    };
+    let turn = |number: usize, parent: Option<&str>, starts: Option<&str>| {
+        let id = |name: &str| format!("{name}-{number}");
+        record(
+            json!({"type":"user","uuid":id("ask"),"parentUuid":parent,"promptId":id("prompt"),"origin":{"kind":"human"},"message":{"role":"user","content":"Fixture request"}}),
+        );
+        let mut last = id("ask");
+        if let Some(task) = starts {
+            record(
+                json!({"type":"assistant","uuid":id("call"),"parentUuid":last,"message":{"role":"assistant","content":[{"type":"tool_use","id":id("bash"),"name":"Bash","input":{"command":"sleep 600"}}],"stop_reason":"tool_use"}}),
+            );
+            record(
+                json!({"type":"user","uuid":id("result"),"parentUuid":id("call"),"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id("bash"),"content":"Started"}]},"toolUseResult":{"stdout":"","stderr":"","backgroundTaskId":task}}),
+            );
+            last = id("result");
+        }
+        record(
+            json!({"type":"assistant","uuid":id("answer"),"parentUuid":last,"message":{"role":"assistant","content":"Fixture ready","stop_reason":"end_turn"}}),
+        );
+    };
+    let stop = |number: usize, tasks: &[&str]| {
+        let mut stop = f.input("Stop", "", &format!("prompt-{number}"));
+        stop["background_tasks"] = tasks
+            .iter()
+            .map(|id| json!({"id":id,"type":"shell","status":"running","description":"Fixture"}))
+            .collect();
+        f.hook(&stop);
+    };
+    owner.report("shell", ended_ms);
+    // A server started for an earlier prompt runs on.
+    turn(1, None, Some("server"));
+    turn(2, Some("answer-1"), None);
+    stop(2, &["server"]);
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+    // The build of this prompt runs next to it.
+    turn(3, Some("answer-2"), Some("build"));
+    stop(3, &["server", "build"]);
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+    assert_eq!(deliveries(&f).last().unwrap().0, "held");
+    record(
+        json!({"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>build</task-id>\n<status>completed</status>\n<summary>Fixture</summary>\n</task-notification>"}),
+    );
+    let monitor = f.monitor();
+    f.wait_count(2);
+    drop(monitor);
 }

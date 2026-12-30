@@ -2878,6 +2878,52 @@ async fn plan_notice_and_permission_request_send_once_in_either_order_and_tools_
 }
 
 #[tokio::test]
+async fn a_claude_hook_queued_by_an_earlier_version_is_still_read() {
+    let mut fixture = Fixture::new().await;
+    fixture.config.probe.notifications.notify_claude_completion = true;
+    let (_env_guard, projects) = claude_projects(&fixture).await;
+    let path = projects.join("fixture/earlier.jsonl");
+    append(&path, "earlier", prompt("prompt"));
+    let mut done = answer("request");
+    done["type"] = "assistant".into();
+    done["message"] =
+        json!({"role":"assistant","content":"Fixture answer","stop_reason":"end_turn"});
+    append(&path, "earlier", done);
+    let stop = json!({"hook_event_name":"Stop","last_assistant_message":"Fixture answer","background_tasks":[]});
+    let candidate = queued_candidate(
+        &fixture.config,
+        &fixture.db,
+        Source::ClaudeHook {
+            hook: hook("earlier", &path, "prompt", stop),
+            proof: None,
+            verified: false,
+        },
+        fixture.request(),
+        fixture.event_ms(),
+    )
+    .unwrap();
+    let mut earlier = serde_json::to_value(&candidate).unwrap();
+    // It stored whether tasks ran instead of their IDs.
+    let stored = earlier["source"]["hook"].as_object_mut().unwrap();
+    assert!(stored.remove("tasks").is_some());
+    for (running, held) in [
+        (json!(true), true),
+        (json!(false), false),
+        (json!(null), false),
+    ] {
+        earlier["source"]["hook"]["background"] = running;
+        let read: Candidate = serde_json::from_value(earlier.clone()).unwrap();
+        assert_eq!(read.held(), held);
+    }
+    assert!(fixture
+        .db
+        .stage_notification_delivery("claude-hook:earlier", fixture.event_ms(), &earlier)
+        .unwrap());
+    retry_claude_hooks(&fixture).await;
+    assert_eq!(fixture.bark.count(), 1);
+}
+
+#[tokio::test]
 async fn an_answered_permission_question_or_plan_is_not_sent_by_a_retry() {
     let fixture = Fixture::new().await;
     let (_env_guard, projects) = claude_projects(&fixture).await;
