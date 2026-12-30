@@ -639,6 +639,34 @@ fn pending(db: &PanelDb) -> Vec<(String, String)> {
 }
 
 #[test]
+fn a_dialog_the_user_opens_while_pi_is_idle_is_not_reported() {
+    let mut f = Fixture::new();
+    let t = now_ms() - 5_000;
+    f.push([
+        user("u1", None, t),
+        assistant("a1", "u1", t + 1, "stop", "Done."),
+    ]);
+    let dialog = |opened: i64, settled: Value| json!({"wake": true, "settled": settled, "prompt": {"id": "p1", "kind": "select", "title": "Pick one", "startedAtMs": opened, "leafId": "a1"}});
+    let settled = json!({"atMs": t + 10, "leafId": "a1", "aborted": false});
+    let turn = (2, "turn:a1".to_owned(), "completion".to_owned());
+    // The menu of an extension command, after a run and before the first one.
+    f.register(dialog(t + 11, settled.clone()));
+    let stream = f.stream();
+    assert_eq!(summary(&stream), std::slice::from_ref(&turn));
+    assert_eq!(stream.settled_count, 2);
+    f.register(dialog(t + 11, Value::Null));
+    assert!(f.stream().events.is_empty());
+    assert!(scan_registered(&f.paths, SESSION_ID).unwrap().1);
+
+    // One a run opened still waits for the user after that run settled.
+    f.register(dialog(t + 9, settled));
+    assert_eq!(
+        summary(&f.stream()),
+        [turn, (3, "prompt:p1".to_owned(), "reply_needed".to_owned())]
+    );
+}
+
+#[test]
 fn staging_keeps_baseline_and_holds_pending_turns_and_dialogs() {
     let db = PanelDb::open_with_secret_box(
         ":memory:",
@@ -674,7 +702,7 @@ fn staging_keeps_baseline_and_holds_pending_turns_and_dialogs() {
 
     // Two dialogs in a row at the same position are two notifications.
     for (id, kind) in [("p1", "confirm"), ("p2", "select")] {
-        f.register(json!({"prompt": {"id": id, "kind": kind, "title": "Question", "startedAtMs": t + 10, "leafId": "a1"}}));
+        f.register(json!({"state": "running", "prompt": {"id": id, "kind": kind, "title": "Question", "startedAtMs": t + 10, "leafId": "a1"}}));
         assert_eq!(stage(&db, &f.scan()), 1, "{id}");
         f.register(settled(Some("a1"), false));
         assert_eq!(stage(&db, &f.scan()), 0);

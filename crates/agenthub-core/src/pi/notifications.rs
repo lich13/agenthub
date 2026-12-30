@@ -100,7 +100,7 @@ pub(crate) fn scan_registered(paths: &PiPaths, session_id: &str) -> Result<(Nati
                 .registration
                 .as_ref()
                 .is_some_and(|registration| {
-                    registration.is_running() || registration.prompt.is_some()
+                    registration.is_running() || run_prompt(registration).is_some()
                 });
             let settled = reported || (!unwritten && stream.settled_count >= stream.record_count);
             scan.needs_followup = unwritten;
@@ -248,7 +248,7 @@ fn evaluate(
     if let Some(event) = activity
         .registration
         .as_ref()
-        .and_then(|registration| registration.prompt.as_ref())
+        .and_then(run_prompt)
         .and_then(|prompt| prompt_event(prompt, &branch.entries))
     {
         settled = settled.min(event.position - 1);
@@ -375,6 +375,19 @@ fn terminal_event(
         body,
         timestamp_ms: reply.timestamp_ms?,
         background: false,
+    })
+}
+
+/// The open dialog, if a run opened it. Whatever opens while Pi is idle, such as
+/// the menu of an extension command, the user has just asked for. A dialog that
+/// outlives its run started before the settle.
+fn run_prompt(registration: &Registration) -> Option<&RegisteredPrompt> {
+    registration.prompt.as_ref().filter(|prompt| {
+        registration.is_running()
+            || registration
+                .settled
+                .as_ref()
+                .is_some_and(|settled| prompt.started_at_ms <= settled.at_ms)
     })
 }
 

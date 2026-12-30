@@ -142,14 +142,10 @@ impl TurnWindow<'_> {
             self.event_content(kind, group, local_last_idx, next_user_input_idx.is_some());
         if let Some(next_ui_idx) = next_user_input_idx.filter(|_| kind == "completion") {
             // Such a completion was held back and lapsed with the next input.
+            // Processes are only looked for on behalf of the latest turn.
             if self
                 .pending_work(&steps[..next_ui_idx])
-                .task_work(
-                    &self.ctx.tasks,
-                    self.ctx.has_active_child_processes,
-                    self.ctx.now_ms,
-                    None,
-                )
+                .task_work(&self.ctx.tasks, false, self.ctx.now_ms, None)
                 .outlived(timestamp_ms)
             {
                 return Err(Skipped {
@@ -413,7 +409,8 @@ pub(super) fn evaluate_trajectory(
     let work = collect_turn_pending_work(id, summary_trajectory_id, &ctx.earlier_tasks, steps);
     let awaits_subagents = work.awaits_subagents(id, &ctx.subagents, ctx.now_ms);
     let task_work = work.task_work(&ctx.tasks, ctx.has_active_child_processes, ctx.now_ms, None);
-    let background = not_fully_idle || task_work.may_wake(ctx.now_ms);
+    let background =
+        (not_fully_idle && !work.runs_earlier_tasks(&ctx.tasks)) || task_work.may_wake(ctx.now_ms);
     let summary_modified_ms = native_probe::timestamp(&summary["lastModifiedTime"])
         .or_else(|| native_probe::timestamp(&summary["createdTime"]));
     let local_turn_start = steps

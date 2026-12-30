@@ -55,20 +55,27 @@ pub struct RolloutMessageSelection {
 /// its `CommandExecution` record alone, under the turn that started it.
 #[derive(Default)]
 struct CommandSessions {
-    running: HashSet<String>,
+    /// Each running command with the line that first listed it.
+    running: HashMap<String, usize>,
     /// Ended during this turn, so a world state written late cannot revive them.
     ended: HashSet<String>,
+    /// Where the user last spoke. A turn records the commands it inherits before the
+    /// message that opens it, so a completion waits only for those listed after.
+    asked: usize,
+    /// The latest end of a command started since the user last spoke.
     last_ended_ms: Option<i64>,
 }
 
 impl CommandSessions {
-    fn observe(&mut self, value: &Value, event_type: &str) {
+    fn observe(&mut self, value: &Value, event_type: &str, line_number: usize) {
         let payload = value.get("payload").unwrap_or(value);
         match event_type {
             "world_state" => {
                 let sessions = payload.pointer("/state/command_sessions");
+                // Compaction lists everything again, which starts nothing.
+                let mut listed = HashMap::new();
                 if payload["full"] == true || sessions.is_some_and(Value::is_null) {
-                    self.running.clear();
+                    listed = std::mem::take(&mut self.running);
                 }
                 let Some(sessions) = sessions.and_then(|state| state.get("sessions")) else {
                     return;
@@ -80,7 +87,8 @@ impl CommandSessions {
                 for (id, session) in sessions {
                     match session.get("status").and_then(Value::as_str) {
                         Some("Running") if !self.ended.contains(id) => {
-                            self.running.insert(id.clone());
+                            let first = listed.get(id).copied().unwrap_or(line_number);
+                            self.running.entry(id.clone()).or_insert(first);
                         }
                         None if !session.is_null() => {}
                         _ => self.end(id, event_time_ms(value)),
@@ -105,19 +113,35 @@ impl CommandSessions {
     }
 
     fn end(&mut self, id: &str, ended_ms: Option<i64>) {
-        if self.running.remove(id) {
+        if self
+            .running
+            .remove(id)
+            .is_some_and(|line| line > self.asked)
+        {
             self.last_ended_ms = self.last_ended_ms.max(ended_ms);
         }
     }
 
-    fn heap_bytes(&self) -> u64 {
-        (self.running.capacity() + self.ended.capacity()) as u64 * 48
+    fn waits(&self) -> bool {
+        self.running.values().any(|line| *line > self.asked)
     }
+
+    fn heap_bytes(&self) -> u64 {
+        (self.running.capacity() * 56 + self.ended.capacity() * 48) as u64
+    }
+}
+
+/// Codex records a Stop hook's continuation and a scheduled automation as user input.
+fn is_automatic_prompt(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("<hook_prompt ") || text.starts_with("<heartbeat>")
 }
 
 /// How the latest turn ended and what it left running.
 pub(in crate::codex) struct TurnBackground {
+    /// Commands started since the user last spoke still run.
     pub(in crate::codex) running: bool,
+    /// The latest end of such a command.
     pub(in crate::codex) last_ended_ms: Option<i64>,
     /// When the turn gave its final answer or ended.
     pub(in crate::codex) turn_ended_ms: Option<i64>,
@@ -226,7 +250,7 @@ impl ScanState {
         }
         update_turn_state(&value, scan);
         let started = matches!(event_type, "task_started" | "turn_started" | "turn/started");
-        commands.observe(&value, event_type);
+        commands.observe(&value, event_type, line_number);
         if started {
             *terminal = false;
             *turn_ended_ms = None;
@@ -348,6 +372,9 @@ impl ScanState {
         if let Some(message) = parse_message_event(&value) {
             if message.role == "user" {
                 *moved_on |= *terminal;
+                if !is_automatic_prompt(&message.text) {
+                    commands.asked = line_number;
+                }
             } else if is_final_assistant_message(&value) {
                 // The Stop hook runs before the turn records its own end.
                 *turn_ended_ms = event_time_ms(&value).or(*turn_ended_ms);
@@ -452,7 +479,7 @@ pub(in crate::codex) fn rollout_turn_background(
             "线程文件身份与线程不一致"
         );
         Ok(TurnBackground {
-            running: !state.commands.running.is_empty(),
+            running: state.commands.waits(),
             last_ended_ms: state.commands.last_ended_ms,
             turn_ended_ms: state.turn_ended_ms,
             superseded: state.moved_on || state.turn_context.as_deref() != Some(turn_id),
@@ -1083,7 +1110,7 @@ mod streaming_tests {
         let ended = |id: &str| serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","process_id":id},"completed_at_ms":7}});
         let started = serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"next"}});
         let mut commands = CommandSessions::default();
-        for (record, expected) in [
+        for (line, (record, expected)) in [
             (full(serde_json::json!({"environment":{}})), vec![]),
             (patch(running(&["a", "b", "c"])), vec!["a", "b", "c"]),
             // Omitted fields and sections keep what is known.
@@ -1110,9 +1137,12 @@ mod streaming_tests {
                 vec!["e"],
             ),
             (full(serde_json::json!({})), vec![]),
-        ] {
-            commands.observe(&record, rollout_event_type(&record));
-            let mut actual: Vec<_> = commands.running.iter().map(String::as_str).collect();
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            commands.observe(&record, rollout_event_type(&record), line + 1);
+            let mut actual: Vec<_> = commands.running.keys().map(String::as_str).collect();
             actual.sort_unstable();
             assert_eq!(actual, expected, "{record}");
         }

@@ -635,57 +635,114 @@ fn questions_and_failures_are_reported_while_a_command_still_runs() {
     assert_eq!((event.kind.as_str(), event.background), ("failure", false));
 }
 
-#[test]
-fn only_an_end_notice_ends_a_command_and_earlier_turns_count() {
+/// That turn and a next one, opened by a message of the user or of the system.
+fn turn_after_a_command(asked: bool, notice: &str) -> (Value, Value) {
     let (summary, mut response) = turn_leaving_a_command();
-    let mut next_turn = |notice: &str| {
-        let steps = response["trajectory"]["steps"].as_array_mut().unwrap();
-        steps.truncate(3);
-        steps.extend([
-            json!({"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE","metadata":{"createdAt":"2026-01-01T00:10:00Z"}}),
-            json!({"type":"CORTEX_STEP_TYPE_SYSTEM_MESSAGE","status":"CORTEX_STEP_STATUS_DONE","systemMessage":{"agentMessage":{"sender":COMMAND_TASK,"content":notice}},"metadata":{"executionId":"execution-2","createdAt":"2026-01-01T00:10:01Z"}}),
-            json!({"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE","plannerResponse":{"response":"Second reply"},"metadata":{"executionId":"execution-2","createdAt":"2026-01-01T00:10:02Z","completedAt":"2026-01-01T00:10:03Z"}}),
-        ]);
-        response["numTotalSteps"] = json!(6);
-        response["trajectory"]["executorMetadatas"] = json!([
-            {"executionId":"execution-1","lastStepIdx":2,"terminationReason":"EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL"},
-            {"executionId":"execution-2","lastStepIdx":5,"terminationReason":"EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL"}
-        ]);
-        response.clone()
-    };
-    let still_running = next_turn(&format!(
-        "Background command is still running after 60s: {COMMAND_TASK}"
-    ));
-    // The first completion lapsed with the second input; the second waits.
-    let event = only_event(
-        &summary,
-        &still_running,
-        TrajectoryLivenessContext::default(),
-    );
-    assert_eq!((event.position, event.background), (6, true));
-
-    for verb in ["finished", "was canceled"] {
-        let ended = next_turn(&format!(
-            "Task id \"{COMMAND_TASK}\" {verb} with result:\nDuration: 9s"
-        ));
-        let event = only_event(&summary, &ended, TrajectoryLivenessContext::default());
-        assert_eq!((event.position, event.background), (6, false));
+    let steps = response["trajectory"]["steps"].as_array_mut().unwrap();
+    if asked {
+        steps.push(json!({"type":"CORTEX_STEP_TYPE_USER_INPUT","status":"CORTEX_STEP_STATUS_DONE","metadata":{"createdAt":"2026-01-01T00:10:00Z"}}));
     }
-
-    // Steps before the loaded window reach it through the context.
-    let command = still_running["trajectory"]["steps"][1].clone();
-    let mut windowed = still_running.clone();
-    windowed["stepOffset"] = json!(3);
-    windowed["trajectory"]["steps"]
+    steps.extend([
+        json!({"type":"CORTEX_STEP_TYPE_SYSTEM_MESSAGE","status":"CORTEX_STEP_STATUS_DONE","systemMessage":{"agentMessage":{"sender":COMMAND_TASK,"content":notice}},"metadata":{"executionId":"execution-2","createdAt":"2026-01-01T00:10:01Z"}}),
+        json!({"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE","plannerResponse":{"response":"Second reply"},"metadata":{"executionId":"execution-2","createdAt":"2026-01-01T00:10:02Z","completedAt":"2026-01-01T00:10:03Z"}}),
+    ]);
+    let total = steps.len();
+    response["numTotalSteps"] = json!(total);
+    response["trajectory"]["executorMetadatas"]
         .as_array_mut()
         .unwrap()
-        .drain(..3);
-    let ctx = TrajectoryLivenessContext {
-        earlier_tasks: vec![command],
+        .push(json!({"executionId":"execution-2","lastStepIdx":total - 1,"terminationReason":"EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL"}));
+    (summary, response)
+}
+
+#[test]
+fn only_an_end_notice_ends_a_command_for_the_turns_the_app_starts_itself() {
+    let (summary, still_running) = turn_after_a_command(
+        false,
+        &format!("Background command is still running after 60s: {COMMAND_TASK}"),
+    );
+    let event = only_event(&summary, &still_running, Default::default());
+    assert_eq!((event.position, event.background), (5, true));
+
+    for verb in ["finished", "was canceled"] {
+        let (_, ended) = turn_after_a_command(
+            false,
+            &format!("Task id \"{COMMAND_TASK}\" {verb} with result:\nDuration: 9s"),
+        );
+        let event = only_event(&summary, &ended, Default::default());
+        assert_eq!((event.position, event.background), (5, false));
+    }
+}
+
+#[test]
+fn a_completion_waits_only_for_commands_started_since_the_user_last_spoke() {
+    let (mut summary, response) = turn_after_a_command(true, "Reminder");
+    // The app counts the older command as activity of its own.
+    summary["notFullyIdle"] = json!(true);
+    let mut windowed = response.clone();
+    windowed["stepOffset"] = json!(3);
+    let steps = windowed["trajectory"]["steps"].as_array_mut().unwrap();
+    let mut command: Vec<_> = steps.drain(..3).collect();
+    let older = command.swap_remove(1);
+    // Steps before the loaded window reach it through the context.
+    let older_running = || TrajectoryLivenessContext {
+        earlier_tasks: vec![older.clone()],
         ..Default::default()
     };
-    assert!(only_event(&summary, &windowed, ctx).background);
-    assert!(!only_event(&summary, &windowed, Default::default()).background);
+    for (response, ctx) in [
+        (&response, Default::default()),
+        (&windowed, older_running()),
+    ] {
+        // The first completion lapsed with the second input.
+        let event = only_event(&summary, response, ctx);
+        assert_eq!((event.position, event.background), (6, false));
+    }
+    assert!(
+        only_event(&summary, &windowed, Default::default()).background,
+        "busy with something no step tells of"
+    );
+
+    // One of this turn holds it. The context lists every command still running.
+    let mut newer = older.clone();
+    newer["taskDetails"]["id"] = json!(format!("{ID}/task-5"));
+    newer["metadata"] = json!({"executionId":"execution-2","createdAt":"2026-01-01T00:10:02Z"});
+    let steps = windowed["trajectory"]["steps"].as_array_mut().unwrap();
+    steps.insert(2, newer.clone());
+    windowed["numTotalSteps"] = json!(7);
+    windowed["trajectory"]["executorMetadatas"][1]["lastStepIdx"] = json!(6);
+    let ctx = || TrajectoryLivenessContext {
+        now_ms: Some(at("2026-01-01T01:00:00Z")),
+        earlier_tasks: vec![older.clone(), newer.clone()],
+        ..Default::default()
+    };
+    let held = only_event(&summary, &windowed, ctx());
+    assert_eq!((held.position, held.background), (7, true));
+    let work = |response: &Value, ctx: &TrajectoryLivenessContext| {
+        background_work(ID, &summary, response, ctx, &held).unwrap()
+    };
+    assert_eq!(work(&windowed, &ctx()), BackgroundWork::Running);
+
+    // Whether and when the older one ends makes no difference.
+    let mut ended = windowed.clone();
+    ended["trajectory"]["steps"][2]["status"] = json!("CORTEX_STEP_STATUS_DONE");
+    ended["trajectory"]["steps"][2]["metadata"]["completedAt"] = json!("2026-01-01T00:20:00Z");
+    let finished = BackgroundWork::Finished {
+        at_ms: at("2026-01-01T00:20:00Z"),
+    };
+    let only_older = TrajectoryLivenessContext {
+        now_ms: Some(at("2026-01-01T01:00:00Z")),
+        ..older_running()
+    };
+    assert_eq!(work(&ended, &only_older), finished);
+    let mut ended_too = only_older;
+    ended_too.earlier_tasks[0]["status"] = json!("CORTEX_STEP_STATUS_DONE");
+    ended_too.earlier_tasks[0]["metadata"]["completedAt"] = json!("2026-01-01T00:59:59Z");
+    let mut idle = summary.clone();
+    idle["notFullyIdle"] = json!(false);
+    assert_eq!(
+        background_work(ID, &idle, &ended, &ended_too, &held).unwrap(),
+        finished
+    );
 }
 
 #[test]

@@ -60,6 +60,8 @@ enum Kind {
     User {
         /// The tasks a batched wake-up prompt reports on.
         tasks: Vec<Box<str>>,
+        /// Typed into a turn already running, so no prompt ID of its own.
+        interjected: bool,
     },
     Backgrounded(Box<str>),
     TaskCompleted {
@@ -87,7 +89,7 @@ impl Record {
                 text,
             } => prompt.len() + chunk.as_ref().map_or(0, |v| v.len()) + text.len(),
             Kind::Completed { prompt, stop } => prompt.as_ref().map_or(0, |v| v.len()) + stop.len(),
-            Kind::User { tasks } => tasks.iter().map(|v| 16 + v.len()).sum(),
+            Kind::User { tasks, .. } => tasks.iter().map(|v| 16 + v.len()).sum(),
             Kind::Backgrounded(task) | Kind::TaskCompleted { task, .. } => task.len(),
             Kind::Tasks { listed, .. } => listed.iter().map(|(v, _)| 24 + v.len()).sum(),
         };
@@ -151,6 +153,7 @@ fn record(row: &Value, id: &str) -> Option<(Option<i64>, Kind)> {
         },
         "user_message_chunk" => Kind::User {
             tasks: named_tasks(update["content"]["text"].as_str().unwrap_or_default()),
+            interjected: update["_meta"]["interjection"] == true,
         },
         "task_backgrounded" => Kind::Backgrounded(boxed(&update["task_id"])?),
         "task_completed" => Kind::TaskCompleted {
@@ -220,10 +223,25 @@ fn read_journal(path: &Path, id: &str) -> Result<(u64, Arc<Vec<Record>>)> {
     )
 }
 
+/// Prompt IDs Grok gives the turns it starts by itself; any other is the user's.
+const AUTOMATIC_PROMPTS: [&str; 9] = [
+    "task-completed-",
+    "subagent-completed-",
+    "workflow-completed-",
+    "notifications-",
+    "goal-summary-",
+    "goal-classifier-nudge-",
+    "scheduler-fired-",
+    "plan-resume-",
+    "parent-agent-message-",
+];
+
 /// The tasks around one turn's end.
 struct TurnWork {
     /// Still running, or finished with their wake-up turn yet to come.
     pending: Vec<Box<str>>,
+    /// One of those holds the completion.
+    waits: bool,
     /// Those whose news started this turn.
     woken: Vec<Box<str>>,
 }
@@ -234,7 +252,12 @@ struct TurnWork {
 struct Ledger {
     running: HashSet<Box<str>>,
     waking: Vec<Box<str>>,
-    /// When the last task ended.
+    /// The position that first named each task.
+    started: HashMap<Box<str>, u64>,
+    /// The position where the user last spoke: a completion waits only for the
+    /// tasks started since.
+    asked: u64,
+    /// When the last such task ended.
     ended_ms: i64,
     /// When the user, or a wake-up prompt, last wrote.
     user_ms: i64,
@@ -248,20 +271,29 @@ impl Ledger {
         let mut named: Vec<Box<str>> = Vec::new();
         // Wake-ups queued before the current turn's prompt.
         let mut queued = None;
+        // The latest prompt, until the end of its turn tells who wrote it.
+        let mut prompted = None;
         for row in updates {
             let at = row.at.unwrap_or_default();
             match &row.kind {
-                Kind::User { tasks } => {
+                Kind::User { tasks, interjected } => {
+                    if *interjected {
+                        ledger.asked = row.position;
+                    } else {
+                        prompted = Some(row.position);
+                    }
                     ledger.user_ms = at;
                     queued.get_or_insert(ledger.waking.len());
                     named.extend(tasks.iter().cloned());
                 }
                 Kind::Backgrounded(task) => {
-                    ledger.running.insert(task.clone());
+                    ledger.start(task, row.position);
                 }
                 Kind::TaskCompleted { task, wakes } => {
                     ledger.running.remove(task);
-                    ledger.ended_ms = at;
+                    if ledger.waits_for(task) {
+                        ledger.ended_ms = at;
+                    }
                     if *wakes && !ledger.waking.contains(task) {
                         ledger.waking.push(task.clone());
                     }
@@ -273,18 +305,28 @@ impl Ledger {
                     }
                     for (task, running) in listed {
                         if *running {
-                            ledger.running.insert(task.clone());
+                            ledger.start(task, row.position);
                         } else {
                             ledger.running.remove(task);
                         }
                     }
-                    if !before.is_subset(&ledger.running) {
+                    let mut ended = before.difference(&ledger.running);
+                    if ended.any(|task| ledger.waits_for(task)) {
                         ledger.ended_ms = at;
                     }
                 }
                 Kind::Completed { prompt, .. } => {
+                    let prompt = prompt.as_deref().unwrap_or_default();
+                    let prompted = prompted.take().unwrap_or_default();
+                    if !prompt.is_empty()
+                        && !AUTOMATIC_PROMPTS
+                            .iter()
+                            .any(|kind| prompt.starts_with(kind))
+                    {
+                        ledger.asked = ledger.asked.max(prompted);
+                    }
                     let named = std::mem::take(&mut named);
-                    let woken = match prompt.as_deref().unwrap_or_default() {
+                    let woken = match prompt {
                         prompt if prompt.starts_with("notifications-") => named,
                         prompt => prompt
                             .strip_prefix("task-completed-")
@@ -300,14 +342,27 @@ impl Ledger {
                         ledger.waking.retain(|task| !woken.contains(task));
                     }
                     let pending = ledger.running.iter().chain(&ledger.waking);
-                    let pending = pending.cloned().collect();
-                    let work = TurnWork { pending, woken };
+                    let work = TurnWork {
+                        waits: pending.clone().any(|task| ledger.waits_for(task)),
+                        pending: pending.cloned().collect(),
+                        woken,
+                    };
                     ledger.turns.insert(row.position, work);
                 }
                 _ => {}
             }
         }
         ledger
+    }
+
+    fn start(&mut self, task: &str, position: u64) {
+        self.running.insert(task.into());
+        self.started.entry(task.into()).or_insert(position);
+    }
+
+    /// A task whose start is unknown counts as started since the user spoke.
+    fn waits_for(&self, task: &str) -> bool {
+        self.started.get(task).is_none_or(|at| *at > self.asked)
     }
 }
 
@@ -441,7 +496,7 @@ fn finished_turns(
         if kind == "completion" && crate::codex::assistant_feedback_request(&body).is_some() {
             kind = "reply_needed";
         }
-        let background = kind == "completion" && !work.pending.is_empty();
+        let background = kind == "completion" && work.waits;
         result.push(NativeTurnEvent {
             prompt_id: None,
             position: event.position,
@@ -471,7 +526,8 @@ struct Probe {
     ended: bool,
     /// Position of the last turn boundary.
     last_turn: u64,
-    /// Tasks still run, when the last one ended, when the user last wrote.
+    /// Tasks started since the user spoke still run, when the last of them
+    /// ended, when anything last prompted a turn.
     running: bool,
     ended_ms: i64,
     user_ms: i64,
@@ -566,7 +622,7 @@ fn read_probe(root: &Path, id: &str, dirs: &[std::path::PathBuf]) -> Result<Opti
         },
         ended: last.is_some_and(|row| matches!(row.kind, Kind::Ended { .. })),
         last_turn: last.map_or(0, |row| row.position),
-        running: !ledger.running.is_empty(),
+        running: ledger.running.iter().any(|task| ledger.waits_for(task)),
         ended_ms: ledger.ended_ms,
         user_ms: ledger.user_ms,
     };

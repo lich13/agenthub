@@ -484,9 +484,11 @@ struct PendingTaskRecord {
     log_uri: Option<String>,
     command_line: Option<String>,
     step_running: bool,
+    /// The user has spoken since it started, so no later completion waits for it.
+    before_input: bool,
 }
 
-/// What the commands a conversation moved to the background are doing.
+/// What the commands moved to the background since the user last spoke are doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskWork {
     /// None were started, or each has reported its end.
@@ -681,13 +683,13 @@ impl TurnPendingWork {
             .collect()
     }
 
-    /// Commands whose log says nothing about whether they still run.
+    /// Commands a completion waits for whose log says nothing about whether
+    /// they still run.
     pub fn untracked_commands(
         &self,
         tracked_tasks: &BTreeMap<String, TaskLiveness>,
     ) -> Vec<UntrackedCommandSpec> {
-        self.pending_tasks
-            .iter()
+        self.awaited_tasks()
             .filter(|(task_id, rec)| {
                 !tracked_tasks.get(*task_id).is_some_and(|t| t.active)
                     && rec.expected_deadline_ms.is_none()
@@ -703,16 +705,46 @@ impl TurnPendingWork {
             .collect()
     }
 
-    pub(crate) fn has_tasks(&self) -> bool {
-        !self.pending_tasks.is_empty()
+    /// The unfinished commands started since the user last spoke.
+    fn awaited_tasks(&self) -> impl Iterator<Item = (&String, &PendingTaskRecord)> {
+        self.pending_tasks
+            .iter()
+            .filter(|(_, rec)| !rec.before_input)
+    }
+
+    pub(crate) fn awaits_tasks(&self) -> bool {
+        self.awaited_tasks().next().is_some()
+    }
+
+    /// Whether a command from before that still runs, as far as its step and log
+    /// tell. The app reports itself busy with it, but no completion waits for it.
+    pub(crate) fn runs_earlier_tasks(&self, tasks: &BTreeMap<String, TaskLiveness>) -> bool {
+        self.pending_tasks.iter().any(|(task_id, rec)| {
+            rec.before_input
+                && (rec.step_running || tasks.get(task_id).is_some_and(|log| log.active))
+        })
+    }
+
+    pub(crate) fn note_user_input(&mut self) {
+        for rec in self.pending_tasks.values_mut() {
+            rec.before_input = true;
+        }
     }
 
     pub(crate) fn weight(&self) -> u64 {
         self.pending_tasks.len() as u64 * 512
     }
 
-    pub(crate) fn has_task(&self, task_id: &str) -> bool {
-        self.pending_tasks.contains_key(task_id)
+    /// Takes over what the database records of a command already known.
+    pub(crate) fn update_task(&mut self, step: &Value) {
+        let task_id = step["taskDetails"]["id"].as_str().unwrap_or("");
+        let Some(before_input) = self.pending_tasks.get(task_id).map(|rec| rec.before_input) else {
+            return;
+        };
+        self.note_task_step(step);
+        if let Some(rec) = self.pending_tasks.get_mut(task_id) {
+            rec.before_input = before_input;
+        }
     }
 
     /// Follows commands through a transcript, whose rows never change: a
@@ -764,6 +796,10 @@ impl TurnPendingWork {
     }
 
     fn note_task_step(&mut self, step: &Value) {
+        if step["type"] == "CORTEX_STEP_TYPE_USER_INPUT" {
+            self.note_user_input();
+            return;
+        }
         if step["type"] == "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" {
             self.note_message(
                 system_message_sender(step).unwrap_or(""),
@@ -826,6 +862,7 @@ impl TurnPendingWork {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
                 step_running,
+                before_input: false,
             },
         );
     }
@@ -876,7 +913,7 @@ impl TurnPendingWork {
         now_ms: Option<i64>,
         as_of_ms: Option<i64>,
     ) -> TaskWork {
-        if self.pending_tasks.is_empty() {
+        if !self.awaits_tasks() {
             return TaskWork::Settled;
         }
         let Some(now_ms) = now_ms else {
@@ -886,7 +923,7 @@ impl TurnPendingWork {
             return TaskWork::Running;
         }
         let mut last_end_ms = None;
-        for (task_id, rec) in &self.pending_tasks {
+        for (task_id, rec) in self.awaited_tasks() {
             let log = tasks.get(task_id);
             let log_ms = log.and_then(|t| t.last_activity_ms);
             // A step the app never got to close stays open for good, so on its
@@ -990,7 +1027,8 @@ pub fn background_work(
     if moved_on {
         return Ok(BackgroundWork::Superseded);
     }
-    let work = collect_turn_pending_work(id, trajectory_id, &ctx.earlier_tasks, steps).task_work(
+    let pending = collect_turn_pending_work(id, trajectory_id, &ctx.earlier_tasks, steps);
+    let work = pending.task_work(
         &ctx.tasks,
         ctx.has_active_child_processes,
         ctx.now_ms,
@@ -998,7 +1036,7 @@ pub fn background_work(
     );
     // An event withheld for now means the turn is busy again without a new step.
     if work == TaskWork::Running
-        || summary["notFullyIdle"] == true
+        || (summary["notFullyIdle"] == true && !pending.runs_earlier_tasks(&ctx.tasks))
         || !snapshot
             .events
             .iter()
