@@ -1,7 +1,7 @@
 //! Hooks answer their host at once; a helper of the same build delivers.
 use agenthub_core::{
     config::Config,
-    db::PanelDb,
+    db::{PanelDb, CODEX_COMPLETION_BASELINE},
     native_probe::{NativeProvider, NativeScan},
     platform::PlatformKind,
 };
@@ -102,13 +102,8 @@ impl Fixture {
     /// Runs the hook as the leader of its own process group and, once it
     /// returned, takes that group down as a closing host would.
     fn hook(&self, args: &[&str], input: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_agenthub-webd"))
-            .arg("--config")
-            .arg(self.root.join("config.toml"))
-            .args(args)
-            .env("HOME", self.root.join("home"))
-            .env("GROK_HOME", self.root.join("grok"))
-            .env_remove("GROK_SESSION_ID")
+        let mut child = self
+            .command(args)
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -125,6 +120,58 @@ impl Fixture {
             .stderr(Stdio::null())
             .status();
         output
+    }
+
+    /// One main thread whose rollout holds `rows`; returns its Stop hook input.
+    fn codex_thread(&self, rows: &[Value]) -> Value {
+        let rollout = self.root.join("codex/sessions/rollout-fixture.jsonl");
+        let mut all = vec![
+            json!({"type":"session_meta","payload":{"id":THREAD,"timestamp":"2026-01-01T00:00:00Z","cwd":"/fixture"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-fixture"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Fixture finished"}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-fixture"}}}),
+        ];
+        all.extend_from_slice(rows);
+        fs::write(&rollout, lines(&all)).unwrap();
+        let state = Connection::open(self.config.codex.home.join("state_5.sqlite")).unwrap();
+        state
+            .execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, first_user_message TEXT, source TEXT, thread_source TEXT, updated_at INTEGER, rollout_path TEXT);")
+            .unwrap();
+        state
+            .execute(
+                "INSERT INTO threads VALUES (?1, 'Fixture', 'Fixture', 'cli', 'user', 0, ?2)",
+                params![THREAD, rollout.to_str().unwrap()],
+            )
+            .unwrap();
+        json!({
+            "hook_event_name": "Stop",
+            "session_id": THREAD,
+            "turn_id": "turn-fixture",
+            "transcript_path": rollout,
+            "last_assistant_message": "Fixture finished",
+        })
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agenthub-webd"));
+        command
+            .arg("--config")
+            .arg(self.root.join("config.toml"))
+            .args(args)
+            .env_remove("GROK_SESSION_ID");
+        // Every provider root the CLI may read stays inside the fixture.
+        for (name, directory) in [
+            ("HOME", "home"),
+            ("GROK_HOME", "grok"),
+            ("CLAUDE_CONFIG_DIR", "claude"),
+            ("DSH_HOME", "dsh"),
+            ("PI_CODING_AGENT_DIR", "pi-agent"),
+            ("PI_CODING_AGENT_SESSION_DIR", "pi-agent/sessions"),
+            ("ANTIGRAVITY_HOME", "antigravity"),
+            ("ANTIGRAVITY_CLI_HOME", "antigravity-cli"),
+        ] {
+            command.env(name, self.root.join(directory));
+        }
+        command
     }
 
     fn pushed(&self) -> Value {
@@ -246,33 +293,7 @@ fn codex_stop_hook_answers_before_the_push_server_does() {
         config.probe.notifications.notify_codex = true;
         config.probe.notifications.notify_completion = true;
     });
-    let rollout = fixture.root.join("codex/sessions/rollout-fixture.jsonl");
-    fs::write(
-        &rollout,
-        lines(&[
-            json!({"type":"session_meta","payload":{"id":THREAD,"cwd":"/fixture"}}),
-            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-fixture"}}),
-            json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Fixture finished"}],"internal_chat_message_metadata_passthrough":{"turn_id":"turn-fixture"}}}),
-        ]),
-    )
-    .unwrap();
-    let state = Connection::open(fixture.config.codex.home.join("state_5.sqlite")).unwrap();
-    state
-        .execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, first_user_message TEXT, source TEXT, thread_source TEXT, updated_at INTEGER, rollout_path TEXT);")
-        .unwrap();
-    state
-        .execute(
-            "INSERT INTO threads VALUES (?1, 'Fixture', 'Fixture', 'cli', 'user', 0, ?2)",
-            params![THREAD, rollout.to_str().unwrap()],
-        )
-        .unwrap();
-    let payload = json!({
-        "hook_event_name": "Stop",
-        "session_id": THREAD,
-        "turn_id": "turn-fixture",
-        "transcript_path": rollout,
-        "last_assistant_message": "Fixture finished",
-    });
+    let payload = fixture.codex_thread(&[]);
 
     let output = fixture.hook(&["probe", "hook-stop"], &payload.to_string());
     assert!(output.status.success());
@@ -308,5 +329,42 @@ fn codex_stop_hook_answers_when_it_cannot_deliver() {
         assert!(String::from_utf8_lossy(&output.stderr)
             .contains(r#"{"error":"probe_hook_stop_failed","ok":false}"#));
     }
+    fixture.finish();
+}
+
+#[test]
+fn the_monitor_reports_a_codex_turn_whose_hook_never_ran() {
+    let fixture = Fixture::new(|config| {
+        config.probe.notifications.notify_codex = true;
+        config.probe.notifications.notify_completion = true;
+    });
+    let now = jiff::Timestamp::now().as_millisecond();
+    let payload = fixture.codex_thread(&[json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-fixture","last_agent_message":"Fixture finished","completed_at":now / 1_000 - 10}})]);
+    // Notifications were on before the turn ended.
+    fixture
+        .db
+        .set_setting(
+            CODEX_COMPLETION_BASELINE,
+            &json!({"enabled":true,"since_ms":now - 60_000}).to_string(),
+        )
+        .unwrap();
+    Connection::open(fixture.db.path())
+        .unwrap()
+        .execute("UPDATE probe_notification_channels SET activated_ms=0", [])
+        .unwrap();
+    fixture.answer();
+    let mut monitor = fixture
+        .command(&["probe", "monitor-errors"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pushed = fixture.requests.recv_timeout(Duration::from_secs(12));
+    // A hook that comes late finds the turn already reported.
+    let late = fixture.hook(&["probe", "hook-stop"], &payload.to_string());
+    monitor.kill().unwrap();
+    monitor.wait().unwrap();
+    assert!(pushed.unwrap().to_string().contains("Fixture finished"));
+    assert!(late.status.success());
     fixture.finish();
 }

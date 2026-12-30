@@ -12,6 +12,7 @@ use monitor_start::*;
 mod api;
 mod async_question_monitor;
 mod bark;
+mod codex_completion_monitor;
 mod github_ci_monitor;
 mod linux_adapter;
 mod notification_delivery;
@@ -161,8 +162,8 @@ async fn run(cli: Cli) -> Result<()> {
             Command::GrokHook {
                 detached: false, ..
             } => {
-                // Grok shows its user anything the hook prints, so a helper that
-                // cannot start stays silent; the monitor finds the turn itself.
+                // Grok takes what a Stop hook prints for its decision, so even a
+                // helper that cannot start stays silent; the monitor finds the turn.
                 let payload = read_hook_stdin().await;
                 let session = grok_hook_session(payload.as_ref(), env::var("GROK_SESSION_ID").ok());
                 spawn_detached_provider_hook(
@@ -1321,6 +1322,15 @@ async fn run_probe_error_monitor_once(
             {
                 tracing::warn!(
                     "Codex feedback monitor failed: {}",
+                    safe_probe_monitor_error(&error.to_string())
+                );
+            }
+            if let Err(error) =
+                codex_completion_monitor::run_with_threads(&tick_loader, load_config, db, &threads)
+                    .await
+            {
+                tracing::warn!(
+                    "Codex completion monitor failed: {}",
                     safe_probe_monitor_error(&error.to_string())
                 );
             }

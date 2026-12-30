@@ -175,12 +175,11 @@ pub fn apply_probe_settings_save_plan(
                 write.secret_value.as_bytes(),
             )?;
         }
-        db.native_notification_settings_changed(
-            tx,
-            &before,
-            &config,
-            jiff::Timestamp::now().as_millisecond(),
-        )?;
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        db.native_notification_settings_changed(tx, &before, &config, now_ms)?;
+        for config in [&before, &config] {
+            crate::db::PanelDb::sync_completion_baseline(tx, config, now_ms)?;
+        }
         crate::github_ci::settings_changed(tx, &before, &config)?;
         Ok(config)
     })

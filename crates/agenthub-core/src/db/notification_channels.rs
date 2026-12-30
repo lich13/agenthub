@@ -37,6 +37,17 @@ pub struct CodexStage<'a> {
     pub held: bool,
 }
 
+/// The claim on one finished Codex turn. Its Stop hook and the monitor that
+/// makes up for a missed one can read different bodies, so their dedupe keys
+/// alone would let both report it.
+pub struct CodexTurnClaim {
+    pub key: String,
+    pub monitor: bool,
+}
+
+/// Settings key of the time from which the completion monitor reports turns.
+pub const CODEX_COMPLETION_BASELINE: &str = "probe_completion_baseline";
+
 /// How long after its first real send a delivery may still be retried.
 pub const NOTIFICATION_LIFETIME_MS: i64 = 7_200_000;
 /// How long a delivery waits for its source to become ready, from its staging
@@ -288,6 +299,7 @@ impl PanelDb {
             let now = Timestamp::now().as_millisecond();
             self.sync_notification_channels_in_transaction(tx, &config, now)?;
             Self::sync_question_baselines(tx, &config, now)?;
+            Self::sync_completion_baseline(tx, &config, now)?;
             Ok(config)
         })
     }
@@ -298,13 +310,18 @@ impl PanelDb {
     ) -> Result<bool> {
         let questions_enabled = config.probe.codex_questions_enabled();
         let mut settings_stmt = conn.prepare_cached("SELECT value FROM settings WHERE key=?1")?;
-        for key in ["probe_feedback_baseline", "probe_async_question_baseline"] {
+        for (key, wanted) in [
+            ("probe_feedback_baseline", questions_enabled),
+            ("probe_async_question_baseline", questions_enabled),
+            (
+                CODEX_COMPLETION_BASELINE,
+                config.probe.codex_completions_enabled(),
+            ),
+        ] {
             let raw: Option<String> = settings_stmt.query_row([key], |r| r.get(0)).optional()?;
             let ok = raw
                 .and_then(|v| serde_json::from_str::<Value>(&v).ok())
-                .is_some_and(|v| {
-                    v["enabled"].as_bool() == Some(questions_enabled) && v["since_ms"].is_i64()
-                });
+                .is_some_and(|v| v["enabled"].as_bool() == Some(wanted) && v["since_ms"].is_i64());
             if !ok {
                 return Ok(false);
             }
@@ -430,6 +447,7 @@ impl PanelDb {
     pub fn claim_and_stage_codex_delivery(
         &self,
         feedback_key: Option<&str>,
+        turn: Option<&CodexTurnClaim>,
         dedupe_namespace: &str,
         dedupe_key: &str,
         ttl_seconds: i64,
@@ -461,21 +479,40 @@ impl PanelDb {
             }
             None => true,
         };
-        let dedupe_claimed = tx.execute(
-            r#"
+        let turn_claimed = match turn {
+            // A turn another Stop hook kept going stops again, and only the
+            // dedupe key tells those reports apart. The monitor shares a turn
+            // with nobody.
+            Some(turn) => {
+                tx.execute(
+                    "INSERT INTO settings(key,value,updated_at) VALUES(?1,?2,?3)
+                     ON CONFLICT(key) DO UPDATE SET updated_at=excluded.updated_at
+                     WHERE settings.value='hook' AND excluded.value='hook'",
+                    params![
+                        turn.key,
+                        if turn.monitor { "monitor" } else { "hook" },
+                        now_sec
+                    ],
+                )? > 0
+            }
+            None => true,
+        };
+        let dedupe_claimed = turn_claimed
+            && tx.execute(
+                r#"
             INSERT INTO probe_dedupe(namespace, dedupe_key, expires_at, created_at)
             VALUES(?1, ?2, ?3, ?4)
             ON CONFLICT(namespace, dedupe_key) DO UPDATE
             SET expires_at = excluded.expires_at, created_at = excluded.created_at
             WHERE probe_dedupe.expires_at <= excluded.created_at
             "#,
-            params![
-                dedupe_namespace,
-                dedupe_key,
-                now_sec + ttl_seconds.max(1),
-                now_sec
-            ],
-        )? > 0;
+                params![
+                    dedupe_namespace,
+                    dedupe_key,
+                    now_sec + ttl_seconds.max(1),
+                    now_sec
+                ],
+            )? > 0;
         let mut staged = false;
         if feedback_claimed && dedupe_claimed {
             if let Some((stage, ciphertext, nonce)) = stage {
