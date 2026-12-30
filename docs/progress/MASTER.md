@@ -5,16 +5,19 @@
 ## 现况
 
 - 当前源码版本 **2.1.48**，API 协议 2，数据库 schema 3。
-- 两台 Linux 主机的主服务与账号实例均为 `agenthub-webd 2.1.47`，状态 `active`，健康检查 `ok`；Mac App 为 2.1.47。
+- 两台 Linux 主机的主服务与账号实例均为 `agenthub-webd 2.1.48`，状态 `active`，健康检查 `ok`；Mac App 与本机监控为 2.1.48。
 - 两台主机的服务账号已装好可用的 Hook：一台为 Claude Code，另一台为 Grok Build。两台的 Pi、Antigravity、DSH 通知开关为关闭。
 
 ## 最近一版：v2.1.48
+
+[提交 042a17c](https://github.com/lich13/agenthub/commit/042a17c8967c) · [Release](https://github.com/lich13/agenthub/releases/tag/v2.1.48) · [Release CI](https://github.com/lich13/agenthub/actions/runs/52686411659)
 
 - 修复 DSH 0.4.0 起会话无法读取：读取不再依赖 `workspace.json` 的版本，写入接受版本 2 与 3；识别 `side`、`rewind` 与新版图片附件，未知事件与结束原因跳过。
 - 监控改为每 2 秒比对会话文件、有变动才读，扫描与发送分成两个循环，至少每 5 分钟完整对账，见[通知与监测](../ARCHITECTURE.md#通知与监测)。
 - 完成通知只等最后一则真人消息之后启动的后台命令；Bark 断线重试 2 小时，来源未就绪不占发送次数。
 - Grok 与 Codex 的 Stop Hook 立即返回，由脱离的子进程取证与投递；漏掉的 Codex 完成由对账补上；Claude 完成一律等已核验登记离开 `busy`，换主版本不再停止通知。
 - 同一合成负载（24 个事件，回环 Bark，未装 Hook）与 2.1.47 并行实测：事件落盘到送出的 p50 由 9.35 秒降到 1.30 秒，p90 由 15.24 秒降到 1.87 秒，两版都全部送达且无重复；监控 CPU 空闲时由 0.36 降到 0.23 毫秒／秒，会话持续写入时由 1.26 升到 2.49 毫秒／秒。
+- 验证：README 开发清单通过（Swift release 构建由标签 CI 完成），标签 CI 通过；用最终源码只读核对本机 DSH 0.4.0 的 3 个会话，列表、详情与通知扫描无错误。两台主机部署后健康检查正常、无警告日志。
 - 未覆盖：DSH 的 fork、`side`、`rewind`、`interrupted` 与 Grok 的终态写入顺序只有官方源码与文档依据；Antigravity 桌面端、真实 Bark 与手机实收未测。
 - 已知限制：普通账号运行的服务仍声明 App 内「远程服务更新」「清理备份」能力，这两项会以作业失败结束，此类主机使用命令行部署。Claude 登记一直停在 `busy` 时，完成最多晚 10 分钟。Pi 在 `agent_start` 之前打开的对话框不通知。DSH 工具结果内的图片不在历史中显示。Codex 用 `shell &` 自行放到后台的进程没有原生记录，不会暂缓。
 
