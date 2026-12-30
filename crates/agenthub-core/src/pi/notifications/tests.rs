@@ -652,7 +652,7 @@ fn a_dialog_the_user_opens_while_pi_is_idle_is_not_reported() {
     // The menu of an extension command, after a run and before the first one.
     f.register(dialog(t + 11, settled.clone()));
     let stream = f.stream();
-    assert_eq!(summary(&stream), [turn.clone()]);
+    assert_eq!(summary(&stream), std::slice::from_ref(&turn));
     assert_eq!(stream.settled_count, 2);
     f.register(dialog(t + 11, Value::Null));
     assert!(f.stream().events.is_empty());
