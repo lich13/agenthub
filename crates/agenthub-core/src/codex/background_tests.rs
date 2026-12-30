@@ -63,6 +63,10 @@ impl Fixture {
         self.append(json!({"type":"event_msg","payload":{"type":"task_started","turn_id":turn}}));
     }
 
+    fn ask(&self, text: &str) {
+        self.append(json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}}));
+    }
+
     fn sessions(&self, sessions: Value) {
         self.append(world_state(sessions));
     }
@@ -135,22 +139,72 @@ fn a_completed_turn_waits_for_its_commands_until_they_end_or_another_turn_starts
 }
 
 #[test]
-fn every_command_running_at_the_end_of_a_turn_counts_whichever_turn_started_it() {
+fn a_completion_waits_only_for_commands_started_since_the_user_last_spoke() {
     let fixture = Fixture::new();
+    let ended = |turn: &str| unfinished_turn_ended_ms(&fixture.paths, THREAD, Some(turn)).unwrap();
     fixture.start("turn-1");
+    fixture.ask("开着服务");
     fixture.sessions(running("10"));
     fixture.complete("turn-1");
+    assert_eq!(fixture.work("turn-1").unwrap(), BackgroundWork::Running);
+
+    // Only the start of the next turn lists a command its predecessor left unrecorded.
     fixture.start("turn-2");
-    fixture.sessions(running("20"));
+    fixture.sessions(running("11"));
+    fixture.ask("改一处文案");
     fixture.complete("turn-2");
-    assert_eq!(fixture.work("turn-2").unwrap(), BackgroundWork::Running);
-    fixture.append(command_ended("turn-2", "20", 5));
-    assert_eq!(fixture.work("turn-2").unwrap(), BackgroundWork::Running);
-    fixture.append(command_ended("turn-1", "10", 9));
+    assert_eq!(ended("turn-2"), None);
     assert_eq!(
         fixture.work("turn-2").unwrap(),
-        BackgroundWork::Finished { at_ms: 9 }
+        BackgroundWork::Finished {
+            at_ms: COMPLETED_MS
+        }
     );
+
+    // Compaction lists every command again without starting any, also from a cached scan.
+    fixture.start("turn-3");
+    fixture.ask("跑一遍测试");
+    fixture.sessions(running("20"));
+    let mut every = running("10");
+    for id in ["11", "20"] {
+        every[id] = running(id)[id].clone();
+    }
+    fixture.append(json!({"type":"world_state","payload":{"full":true,"state":{"command_sessions":{"sessions":every}}}}));
+    fixture.complete("turn-3");
+    assert_eq!(ended("turn-3"), Some(COMPLETED_MS));
+    fixture.append(command_ended("turn-1", "10", COMPLETED_MS + 5_000));
+    assert_eq!(fixture.work("turn-3").unwrap(), BackgroundWork::Running);
+    fixture.append(command_ended("turn-3", "20", COMPLETED_MS + 9_000));
+    // The service left over from the first turn neither holds the completion nor delays it.
+    let finished = BackgroundWork::Finished {
+        at_ms: COMPLETED_MS + 9_000,
+    };
+    assert_eq!(fixture.work("turn-3").unwrap(), finished);
+    fixture.append(command_ended("turn-1", "11", COMPLETED_MS + 60_000));
+    assert_eq!(fixture.work("turn-3").unwrap(), finished);
+}
+
+#[test]
+fn an_automatic_continuation_keeps_waiting_for_what_the_user_started() {
+    for prompt in [
+        "<hook_prompt hook_run_id=\"run-1\">继续检查</hook_prompt>",
+        "<subagent_notification>{\"status\":{\"completed\":\"done\"}}</subagent_notification>",
+        "<heartbeat>\n  <automation_id>nightly</automation_id>\n</heartbeat>",
+    ] {
+        let fixture = Fixture::new();
+        fixture.start("turn-1");
+        fixture.ask("跑一遍测试");
+        fixture.sessions(running("10"));
+        fixture.complete("turn-1");
+        fixture.start("turn-2");
+        fixture.ask(prompt);
+        fixture.complete("turn-2");
+        assert_eq!(
+            fixture.work("turn-2").unwrap(),
+            BackgroundWork::Running,
+            "{prompt}"
+        );
+    }
 }
 
 #[test]
