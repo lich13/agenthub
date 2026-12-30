@@ -658,7 +658,18 @@ impl PanelDb {
         if changed > 0 {
             let summary = delivery.event.body.chars().take(240).collect::<String>();
             let payload = json!({"provider":delivery.provider,"session_key":delivery.session_key,"thread_id":delivery.thread_id,"turn_id":delivery.event.turn_id,"thread_title":delivery.title,"event_type":delivery.event.kind,"body_summary":summary,"body_source":"native_terminal_turn","bark":bark,"bark_status":status,"notification_event_key":format!("native:{}",delivery.event_key)});
-            tx.execute("INSERT INTO probe_events(id,kind,thread_id,title,message,dedupe_key,source,payload_json,created_at) VALUES(?1,?2,?3,?4,?5,?6,'native_provider_monitor',?7,?8)",params![uuid::Uuid::new_v4().to_string(),delivery.event.kind,delivery.thread_id,delivery.title,summary,delivery.event_key,payload.to_string(),Self::now()])?;
+            super::record_probe_event_in(
+                &tx,
+                super::NewProbeEvent {
+                    kind: &delivery.event.kind,
+                    thread_id: Some(&delivery.thread_id),
+                    title: Some(&delivery.title),
+                    message: Some(&summary),
+                    dedupe_key: Some(&delivery.event_key),
+                    source: "native_provider_monitor",
+                    payload,
+                },
+            )?;
         }
         tx.commit()?;
         Ok(())

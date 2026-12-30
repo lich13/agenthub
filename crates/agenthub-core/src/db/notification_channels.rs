@@ -37,7 +37,14 @@ pub struct CodexStage<'a> {
     pub held: bool,
 }
 
-pub const NOTIFICATION_LIFETIME_MS: i64 = 600_000;
+/// How long after its first real send a delivery may still be retried.
+pub const NOTIFICATION_LIFETIME_MS: i64 = 7_200_000;
+/// How long a delivery waits for its source to become ready, from its staging
+/// or from the release of its hold.
+pub const NOTIFICATION_SOURCE_WAIT_MS: i64 = 600_000;
+/// Just under two seconds, so a loop that wakes every two finds a waiting
+/// source due on each round.
+const SOURCE_RECHECK_MS: i64 = 1_800;
 /// How long past its cap a held delivery may still be released. The monitor
 /// reviews held deliveries at least once per poll interval (one hour at
 /// most), so an older one was left by a service that had stopped.
@@ -45,7 +52,13 @@ const HELD_REVIEW_GRACE_MS: i64 = 3_600_000;
 const LEASE_MS: i64 = 30_000;
 
 pub fn notification_retry_delay_ms(attempt: usize) -> i64 {
-    let base = if attempt <= 1 { 15_000 } else { 60_000 };
+    let base = match attempt {
+        0 | 1 => 15_000,
+        2 => 60_000,
+        3 => 120_000,
+        4 => 300_000,
+        _ => 600_000,
+    };
     let spread = base * 40 / 100 + 1;
     base * 80 / 100 + i64::from(OsRng.next_u32()) % spread
 }
@@ -109,7 +122,8 @@ fn settle_held(
             key,
             released,
             now,
-            json!({"sent":false,"skipped":!released,"status":if released {"waiting_retry"} else {"skipped"},"reason":reason,"next_retry_ms":released.then_some(now)})
+            // The source gets its whole wait after the hold.
+            json!({"sent":false,"skipped":!released,"status":if released {"waiting_retry"} else {"skipped"},"reason":reason,"next_retry_ms":released.then_some(now),"source_since_ms":released.then_some(now)})
                 .to_string()
         ],
     )?;
@@ -118,6 +132,89 @@ fn settle_held(
     }
     publish_outcome(tx, key, now)?;
     Ok(true)
+}
+
+/// A sender's report with the delivery's progress in place of the sender's
+/// private hints; `next_ms` is set while the delivery stays queued.
+fn progress_outcome(
+    report: &Value,
+    status: &str,
+    (attempts, requests): (usize, usize),
+    (confirmed, chunks): (usize, usize),
+    next_ms: Option<i64>,
+) -> Value {
+    let mut value = report.clone();
+    value["status"] = json!(if status == "pending" {
+        "waiting_retry"
+    } else {
+        status
+    });
+    value["sent"] = json!(status == "sent");
+    value["attempts"] = json!(attempts);
+    value["request_count"] = json!(requests);
+    value["chunk_count"] = json!(chunks);
+    value["confirmed_chunks"] = json!(confirmed);
+    value["next_retry_ms"] = json!(next_ms);
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("retryable");
+        obj.remove("retry_after_ms");
+        obj.remove("uncertain");
+    }
+    value
+}
+
+/// Takes back a claim that ended before its request was sent. It does not
+/// count, and the lifetime still starts with the first real send.
+fn return_unsent(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    report: &Value,
+    now: i64,
+) -> Result<Value> {
+    let (attempts, requests, confirmed, chunks, created_ms, since_ms) = tx
+        .prepare_cached(
+            "SELECT chunk_attempts-1,attempts-1,chunk_index,chunk_count,created_ms,
+             json_extract(outcome_json,'$.source_since_ms')
+             FROM probe_notification_deliveries WHERE event_key=?1 AND channel='bark'",
+        )?
+        .query_row([key], |r| {
+            Ok((
+                r.get::<_, usize>(0)?,
+                r.get::<_, usize>(1)?,
+                r.get::<_, usize>(2)?,
+                r.get::<_, usize>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+    let next = now + SOURCE_RECHECK_MS;
+    let mut value = progress_outcome(
+        report,
+        "pending",
+        (attempts, requests),
+        (confirmed, chunks),
+        Some(next),
+    );
+    value["error_category"] = json!("source_pending");
+    // A source that was ready for an earlier send only starts waiting now.
+    value["source_since_ms"] =
+        json!(since_ms.unwrap_or(if requests == 0 { created_ms } else { now }));
+    tx.prepare_cached(
+        "UPDATE probe_notification_deliveries SET status='pending',chunk_attempts=?2,attempts=?3,
+            first_attempt_ms=CASE WHEN ?3>0 THEN first_attempt_ms END,next_ms=?4,updated_ms=?5,outcome_json=?6,
+            lease_owner=NULL,lease_until_ms=0
+         WHERE event_key=?1 AND channel='bark'",
+    )?
+    .execute(params![
+        key,
+        attempts,
+        requests,
+        next,
+        now,
+        value.to_string()
+    ])?;
+    publish_outcome(tx, key, now)?;
+    Ok(value)
 }
 
 fn publish_outcome(tx: &rusqlite::Transaction<'_>, key: &str, now: i64) -> Result<()> {
@@ -417,6 +514,9 @@ impl PanelDb {
             .transpose()
     }
 
+    /// Takes a due delivery. The claim counts as an attempt unless
+    /// [`Self::defer_notification_delivery`] returns it, or it is interrupted
+    /// before [`Self::begin_notification_send`]; until then it is `checking`.
     pub fn claim_notification_delivery(&self, key: &str) -> Result<Option<NotificationLease>> {
         let owner = Uuid::new_v4().to_string();
         let mut conn = self.conn.lock().expect("db mutex");
@@ -425,7 +525,7 @@ impl PanelDb {
         let changed = tx.execute("UPDATE probe_notification_deliveries SET status='delivering',attempts=attempts+1,chunk_attempts=chunk_attempts+1,
             first_attempt_ms=coalesce(first_attempt_ms,?2),lease_owner=?3,lease_until_ms=?2+?4,updated_ms=?2
             WHERE event_key=?1 AND channel='bark' AND status='pending' AND queue_version=1 AND next_ms<=?2
-            AND chunk_attempts<3 AND ciphertext IS NOT NULL AND (first_attempt_ms IS NULL OR first_attempt_ms+?5>?2)",
+            AND ciphertext IS NOT NULL AND (first_attempt_ms IS NULL OR first_attempt_ms+?5>?2)",
             params![key,now,owner,LEASE_MS,NOTIFICATION_LIFETIME_MS])?;
         if changed == 0 {
             return Ok(None);
@@ -435,32 +535,70 @@ impl PanelDb {
         tx.execute("UPDATE probe_notification_deliveries SET outcome_json=json_set(coalesce(outcome_json,'{}'),
             '$.sent',json('false'),'$.skipped',json('false'),'$.status','retrying',
             '$.attempts',chunk_attempts,'$.request_count',attempts,'$.chunk_count',chunk_count,
-            '$.confirmed_chunks',chunk_index,'$.next_retry_ms',NULL)
+            '$.confirmed_chunks',chunk_index,'$.next_retry_ms',NULL,'$.checking',json('true'))
             WHERE event_key=?1 AND channel='bark'",[key])?;
         publish_outcome(&tx, key, now)?;
         tx.commit()?;
         Ok(Some(lease))
     }
 
-    /// Recheck ownership after source validation and bound the request by both deadlines.
-    pub fn notification_delivery_lease_remaining_ms(
+    /// Replaces the payload of a delivery this sender has claimed.
+    pub fn update_notification_payload(
         &self,
         lease: &NotificationLease,
-    ) -> Result<Option<i64>> {
+        payload: &Value,
+    ) -> Result<()> {
+        let (ciphertext, nonce) = self.encrypt_notification(&lease.event_key, payload)?;
         let conn = self.conn.lock().expect("db mutex");
-        let now = Timestamp::now().as_millisecond();
-        let mut stmt = conn.prepare_cached(
-            "SELECT min(lease_until_ms,first_attempt_ms+?4)-?3 FROM probe_notification_deliveries
-             WHERE event_key=?1 AND channel='bark' AND status='delivering' AND lease_owner=?2
-             AND lease_until_ms>?3 AND first_attempt_ms+?4>?3 AND ciphertext IS NOT NULL
-             AND EXISTS(SELECT 1 FROM probe_notification_channels WHERE channel='bark' AND enabled=1)",
+        conn.execute(
+            "UPDATE probe_notification_deliveries SET ciphertext=?3,nonce=?4
+             WHERE event_key=?1 AND channel='bark' AND status='delivering' AND lease_owner=?2",
+            params![lease.event_key, lease.owner, ciphertext, nonce],
         )?;
-        Ok(stmt
-            .query_row(
-                params![lease.event_key, lease.owner, now, NOTIFICATION_LIFETIME_MS],
-                |r| r.get(0),
-            )
-            .optional()?)
+        Ok(())
+    }
+
+    /// Puts back a claim whose source is not ready, to be checked again in
+    /// about two seconds; see [`NOTIFICATION_SOURCE_WAIT_MS`].
+    pub fn defer_notification_delivery(
+        &self,
+        lease: &NotificationLease,
+        report: &Value,
+    ) -> Result<Option<Value>> {
+        self.with_transaction(|tx| {
+            let now = Timestamp::now().as_millisecond();
+            let owned: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM probe_notification_deliveries WHERE event_key=?1 AND channel='bark'
+                     AND status='delivering' AND lease_owner=?2 AND lease_until_ms>?3)",
+                )?
+                .query_row(params![lease.event_key, lease.owner, now], |r| r.get(0))?;
+            owned
+                .then(|| return_unsent(tx, &lease.event_key, report, now))
+                .transpose()
+        })
+    }
+
+    /// Marks a claim as sending: from here on an interruption may have reached
+    /// Bark. Rechecks ownership after source validation and returns the time
+    /// left before the nearer of both deadlines.
+    pub fn begin_notification_send(&self, lease: &NotificationLease) -> Result<Option<i64>> {
+        self.with_transaction(|tx| {
+            let now = Timestamp::now().as_millisecond();
+            Ok(tx
+                .prepare_cached(
+                    "UPDATE probe_notification_deliveries SET outcome_json=json_remove(outcome_json,'$.checking')
+                     WHERE event_key=?1 AND channel='bark' AND status='delivering' AND lease_owner=?2
+                     AND lease_until_ms>?3 AND first_attempt_ms+?4>?3 AND ciphertext IS NOT NULL
+                     AND EXISTS(SELECT 1 FROM probe_notification_channels WHERE channel='bark' AND enabled=1)
+                     RETURNING min(lease_until_ms,first_attempt_ms+?4)-?3",
+                )?
+                .query_row(
+                    params![lease.event_key, lease.owner, now, NOTIFICATION_LIFETIME_MS],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
     }
 
     /// Acknowledges exactly one chunk, only while this sender still owns the lease.
@@ -482,7 +620,6 @@ impl PanelDb {
         let retry = !sent
             && !skipped
             && outcome["retryable"].as_bool() == Some(true)
-            && lease.chunk_attempts < 3
             && now.saturating_add(delay) < lease.deadline_ms;
         let more = sent && confirmed < lease.chunk_count && now < lease.deadline_ms;
         let status = if sent && confirmed == lease.chunk_count {
@@ -501,29 +638,15 @@ impl PanelDb {
         } else {
             now
         };
-        let mut value = outcome.clone();
-        value["status"] = json!(if status == "pending" {
-            "waiting_retry"
-        } else {
-            status
-        });
-        value["sent"] = json!(status == "sent");
+        let mut value = progress_outcome(
+            outcome,
+            status,
+            (lease.chunk_attempts, lease.attempts),
+            (confirmed, lease.chunk_count),
+            (status == "pending").then_some(next),
+        );
         if sent && status == "failed" {
             value["reason"] = json!("retry_deadline_exceeded");
-        }
-        value["attempts"] = json!(lease.chunk_attempts);
-        value["request_count"] = json!(lease.attempts);
-        value["chunk_count"] = json!(lease.chunk_count);
-        value["confirmed_chunks"] = json!(confirmed);
-        value["next_retry_ms"] = if status == "pending" {
-            json!(next)
-        } else {
-            Value::Null
-        };
-        if let Some(obj) = value.as_object_mut() {
-            obj.remove("retryable");
-            obj.remove("retry_after_ms");
-            obj.remove("uncertain");
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed=tx.execute("UPDATE probe_notification_deliveries SET status=?3,outcome_json=?4,updated_ms=?5,next_ms=?6,chunk_index=?7,
@@ -547,9 +670,10 @@ impl PanelDb {
         let now = {
             let mut conn = self.conn.lock().expect("db mutex");
             let now = Timestamp::now().as_millisecond();
+            // A source wait that ran out is due as well.
             let has_work: bool = {
                 let mut pre = conn.prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM probe_notification_deliveries WHERE queue_version=1 AND ((status='delivering' AND lease_until_ms<=?1) OR (status='pending' AND first_attempt_ms+?2<=?1) OR (channel='bark' AND status='pending' AND next_ms<=?1 AND chunk_attempts<3 AND ciphertext IS NOT NULL)))",
+                    "SELECT EXISTS(SELECT 1 FROM probe_notification_deliveries WHERE queue_version=1 AND ((status='delivering' AND lease_until_ms<=?1) OR (status='pending' AND first_attempt_ms+?2<=?1) OR (channel='bark' AND status='pending' AND next_ms<=?1 AND ciphertext IS NOT NULL)))",
                 )?;
                 pre.query_row(params![now, NOTIFICATION_LIFETIME_MS], |r| r.get(0))?
             };
@@ -559,19 +683,28 @@ impl PanelDb {
             }
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut changed_keys = Vec::new();
-            // An expired attempt may already have reached Bark. Recover only its unconfirmed chunk.
-            let interrupted: Vec<(String, usize, i64)> = {
+            let interrupted: Vec<(String, usize, i64, bool)> = {
                 let mut stmt = tx.prepare_cached(
-                    "SELECT event_key,chunk_attempts,first_attempt_ms FROM probe_notification_deliveries WHERE queue_version=1 AND status='delivering' AND lease_until_ms<=?1",
+                    "SELECT event_key,chunk_attempts,first_attempt_ms,json_extract(outcome_json,'$.checking') IS 1 FROM probe_notification_deliveries WHERE queue_version=1 AND status='delivering' AND lease_until_ms<=?1",
                 )?;
                 let rows = stmt
-                    .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             };
-            for (key, attempt, first) in interrupted {
+            for (key, attempt, first, checking) in interrupted {
+                if checking {
+                    return_unsent(
+                        &tx,
+                        &key,
+                        &json!({"sent":false,"skipped":false,"reason":"source_check_interrupted"}),
+                        now,
+                    )?;
+                    continue;
+                }
+                // The request may have reached Bark. Recover only its unconfirmed chunk.
                 let next = now + notification_retry_delay_ms(attempt);
-                let retry = attempt < 3 && next < first + NOTIFICATION_LIFETIME_MS;
+                let retry = next < first + NOTIFICATION_LIFETIME_MS;
                 tx.prepare_cached("UPDATE probe_notification_deliveries SET status=?2,lease_owner=NULL,lease_until_ms=0,next_ms=?3,chunk_uncertain=1,
                     outcome_json=json_set(?4,'$.request_count',attempts,'$.chunk_count',chunk_count,'$.confirmed_chunks',chunk_index),
                     updated_ms=?6,ciphertext=CASE WHEN ?5 THEN ciphertext ELSE NULL END,nonce=CASE WHEN ?5 THEN nonce ELSE NULL END
@@ -581,9 +714,11 @@ impl PanelDb {
                 changed_keys.push(key);
             }
             changed_keys.extend(tx.prepare_cached("UPDATE probe_notification_deliveries SET status=CASE WHEN chunk_uncertain=1 THEN 'unknown' ELSE 'failed' END,ciphertext=NULL,nonce=NULL,lease_owner=NULL,lease_until_ms=0,updated_ms=?1,
-                outcome_json=json_set(coalesce(outcome_json,'{}'),'$.sent',json('false'),'$.status',CASE WHEN chunk_uncertain=1 THEN 'unknown' ELSE 'failed' END,'$.reason','retry_deadline_exceeded','$.next_retry_ms',NULL)
-                WHERE queue_version=1 AND status='pending' AND first_attempt_ms+?2<=?1 RETURNING event_key")?
-                .query_map(params![now,NOTIFICATION_LIFETIME_MS], |row| row.get::<_,String>(0))?
+                outcome_json=json_set(coalesce(outcome_json,'{}'),'$.sent',json('false'),'$.status',CASE WHEN chunk_uncertain=1 THEN 'unknown' ELSE 'failed' END,
+                    '$.reason',CASE WHEN first_attempt_ms+?2<=?1 THEN 'retry_deadline_exceeded' ELSE json_extract(outcome_json,'$.reason') END,'$.next_retry_ms',NULL)
+                WHERE queue_version=1 AND status='pending' AND (first_attempt_ms+?2<=?1
+                    OR (json_extract(outcome_json,'$.error_category')='source_pending' AND json_extract(outcome_json,'$.source_since_ms')+?3<=?1)) RETURNING event_key")?
+                .query_map(params![now,NOTIFICATION_LIFETIME_MS,NOTIFICATION_SOURCE_WAIT_MS], |row| row.get::<_,String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?);
             for key in changed_keys {
                 publish_outcome(&tx, &key, now)?;
@@ -618,7 +753,7 @@ impl PanelDb {
                 let mut stmt = conn.prepare_cached(
                     "SELECT created_ms,event_key,ciphertext,nonce FROM probe_notification_deliveries
                      WHERE channel='bark' AND queue_version=1 AND status='pending'
-                       AND next_ms<=?1 AND chunk_attempts<3 AND ciphertext IS NOT NULL
+                       AND next_ms<=?1 AND ciphertext IS NOT NULL
                        AND (?2 IS NULL OR (created_ms,event_key)>(?2,?3))
                        AND (?4 IS NULL OR (created_ms,event_key)<=(?4,?5))
                      ORDER BY created_ms,event_key LIMIT ?6",
